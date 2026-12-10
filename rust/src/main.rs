@@ -1,8 +1,8 @@
 //! jack-rs binary entry point.
 //!
 //! Parse the CLI and rc layers, resolve the TOC, find/create the workdir,
-//! then run the rip/encode pipeline and print a summary. (The TUI/web UIs
-//! come in later slices; for now a plain summary is printed.)
+//! then run the rip/encode pipeline with a live UI (dumb/curses TUI and/or
+//! the web UI via --serve) and print a summary.
 
 use anyhow::Result;
 use clap::Parser;
@@ -141,5 +141,12 @@ async fn main() -> Result<()> {
     let report = pipe.run().await?;
     let _ = rep_tx.send(report);
     ui_task.await.ok();
+
+    // With --serve, keep the web UI alive after the rip so it can be browsed
+    // at leisure (the track table and settings stay usable); Ctrl-C exits.
+    if opts.serve.is_some() {
+        println!("web UI still serving — press Ctrl-C to exit");
+        let _ = tokio::signal::ctrl_c().await;
+    }
     Ok(())
 }

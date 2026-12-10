@@ -6,6 +6,9 @@
 //! - `GET /` serves a self-contained page (inline CSS/JS, no external assets)
 //!   with the live ripping view and an editable settings form.
 //! - `GET /events` streams JSON snapshots over SSE.
+//! - `GET /api/status` returns the latest snapshot as JSON (`null` before the
+//!   first one), so clients connecting mid-run or after completion still see
+//!   current state without waiting for the next SSE update.
 //! - `GET /cover` serves the fetched cover art (404 when none was fetched).
 //! - `GET /api/settings` / `POST /api/settings` read and update the ripping
 //!   settings; edits are validated with the same [`Options::apply_rc`] used by
@@ -65,6 +68,9 @@ pub struct WebState {
     opts: Mutex<Options>,
     /// Cover art to serve at `GET /cover` (if fetched); `None` → 404.
     album_art: Option<AlbumArt>,
+    /// Latest status snapshot, kept current by [`track_latest`] so
+    /// `GET /api/status` can serve it to clients connecting at any time.
+    latest: Mutex<Option<StatusSnapshot>>,
 }
 
 /// Parse `[ip:]port` into a [`SocketAddr`].
@@ -104,16 +110,26 @@ pub fn spawn(
     let listener = std::net::TcpListener::bind(addr)?;
     listener.set_nonblocking(true)?;
     let listener = tokio::net::TcpListener::from_std(listener)?;
+    let latest_rx = status_tx.subscribe();
     let state = std::sync::Arc::new(WebState {
         status_tx,
         rc_path,
         opts: Mutex::new(opts),
         album_art,
+        latest: Mutex::new(None),
+    });
+    // Keep the latest snapshot available for clients connecting after the
+    // pipeline has started (or already finished); the SSE stream alone only
+    // delivers updates emitted after a client subscribes.
+    let tracker = state.clone();
+    tokio::spawn(async move {
+        track_latest(latest_rx, &tracker.latest).await;
     });
     let app = Router::new()
         .route("/", get(index))
         .route("/events", get(events))
         .route("/cover", get(cover))
+        .route("/api/status", get(get_status))
         .route(
             "/api/settings",
             get(get_settings).post(post_settings),
@@ -172,6 +188,27 @@ async fn events(
         })
         .map(Ok);
     Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+/// The latest status snapshot as JSON (`null` until the first snapshot is
+/// emitted), so the page can render current state immediately instead of
+/// waiting for the next SSE update.
+async fn get_status(State(state): State<std::sync::Arc<WebState>>) -> Json<Value> {
+    match state.latest.lock().unwrap().as_ref() {
+        Some(snap) => Json(serde_json::to_value(snap).unwrap_or(Value::Null)),
+        None => Json(Value::Null),
+    }
+}
+
+/// Store each snapshot from `rx` into `latest` as it arrives, so
+/// [`get_status`] can serve current state to clients connecting at any time.
+async fn track_latest(
+    mut rx: broadcast::Receiver<StatusSnapshot>,
+    latest: &Mutex<Option<StatusSnapshot>>,
+) {
+    while let Ok(snap) = rx.recv().await {
+        *latest.lock().unwrap() = Some(snap);
+    }
 }
 
 /// Current settings as a JSON object (rc key → string value).
@@ -331,6 +368,11 @@ button { background: #1d4d8f; color: #fff; border: 0; padding: .4rem .8rem;
 </form>
 
 <script>
+// render current state immediately (the pipeline may have started — or
+// finished — before this page was opened), then follow live SSE updates
+fetch('/api/status').then(r => r.json()).then(s => {
+  if (s && s.tracks) render(s);
+}).catch(() => {});
 // live ripping view over SSE
 const es = new EventSource('/events');
 es.onmessage = e => render(JSON.parse(e.data));
@@ -488,6 +530,44 @@ mod tests {
             dae: DaeStatus::Done,
             enc: EncStatus::Done,
         };
+    }
+
+    #[tokio::test]
+    async fn status_endpoint_serves_latest_snapshot() {
+        let (tx, rx) = broadcast::channel(4);
+        let send_tx = tx.clone();
+        let state = std::sync::Arc::new(WebState {
+            status_tx: tx,
+            rc_path: PathBuf::from("/tmp/jackrs-web-status-test"),
+            opts: Mutex::new(Options::default()),
+            album_art: None,
+            latest: Mutex::new(None),
+        });
+        // nothing streamed yet → null
+        let Json(v) = get_status(State(state.clone())).await;
+        assert!(v.is_null());
+        // the tracker stores each snapshot as it arrives
+        let tracker = state.clone();
+        tokio::spawn(async move {
+            track_latest(rx, &tracker.latest).await;
+        });
+        send_tx
+            .send(StatusSnapshot {
+                workdir: "/w".into(),
+                disc_id: "p1.STATUS".into(),
+                release: None,
+                tracks: vec![],
+            })
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while state.latest.lock().unwrap().is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("snapshot not stored within 2s");
+        let Json(v) = get_status(State(state.clone())).await;
+        assert_eq!(v["disc_id"], "p1.STATUS");
     }
 
     #[test]
