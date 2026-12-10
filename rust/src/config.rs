@@ -155,6 +155,12 @@ pub struct Cli {
     #[arg(long)]
     pub rename_fmt: Option<String>,
 
+    /// Directory template for subdirectories (same placeholders as the naming
+    /// template, `/` separates levels); empty keeps files flat in the workdir
+    /// [default: %a/%l]
+    #[arg(long)]
+    pub dir_template: Option<String>,
+
     /// Write metadata tags to encoded files [default: true]
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     pub set_tag: Option<bool>,
@@ -388,6 +394,9 @@ pub struct Options {
     // naming & tagging
     /// Naming template for track files (placeholders %a/%l/%n/%t/%y/%g).
     pub rename_fmt: String,
+    /// Directory template for subdirectories (`/` separates levels); empty
+    /// keeps files flat in the workdir.
+    pub dir_template: String,
     pub set_tag: bool,
     pub fetch_albumart: bool,
     pub embed_albumart: bool,
@@ -431,6 +440,7 @@ impl Default for Options {
             otf: false,
             create_dirs: true,
             rename_fmt: "%a - %l - %n - %t".to_string(),
+            dir_template: "%a/%l".to_string(),
             set_tag: true,
             fetch_albumart: true,
             embed_albumart: true,
@@ -526,6 +536,7 @@ impl Options {
             "otf" => self.otf = need_bool(key, value)?,
             "create_dirs" => self.create_dirs = need_bool(key, value)?,
             "rename_fmt" => self.rename_fmt = need_value(key, value)?.to_string(),
+            "dir_template" => self.dir_template = need_value(key, value)?.to_string(),
             "set_tag" => self.set_tag = need_bool(key, value)?,
             "fetch_albumart" => self.fetch_albumart = need_bool(key, value)?,
             "embed_albumart" => self.embed_albumart = need_bool(key, value)?,
@@ -616,6 +627,9 @@ impl Options {
         if let Some(v) = &cli.rename_fmt {
             self.rename_fmt = v.clone();
         }
+        if let Some(v) = &cli.dir_template {
+            self.dir_template = v.clone();
+        }
         if let Some(v) = cli.set_tag {
             self.set_tag = v;
         }
@@ -704,6 +718,7 @@ impl Options {
         add("otf", self.otf.to_string());
         add("create_dirs", self.create_dirs.to_string());
         add("rename_fmt", self.rename_fmt.clone());
+        add("dir_template", self.dir_template.clone());
         add("set_tag", self.set_tag.to_string());
         add("fetch_albumart", self.fetch_albumart.to_string());
         add("embed_albumart", self.embed_albumart.to_string());
@@ -921,6 +936,7 @@ quality: 7
             RcEntry::new("terminal", Some("DUMB".into())), // case-insensitive
             RcEntry::new("search", Some("a b,c".into())),
             RcEntry::new("rename_fmt", Some("%l - %n - %t".into())),
+            RcEntry::new("dir_template", Some("%a/%l/%n".into())),
             RcEntry::new("set_tag", Some("false".into())),
         ];
         for entry in &cases {
@@ -942,6 +958,7 @@ quality: 7
             vec!["a".to_string(), "b".to_string(), "c".to_string()]
         );
         assert_eq!(opts.rename_fmt, "%l - %n - %t");
+        assert_eq!(opts.dir_template, "%a/%l/%n");
         assert!(!opts.set_tag);
     }
 

@@ -74,6 +74,45 @@ pub fn file_stem(template: &str, meta: &TrackMeta, number: u32) -> String {
     }
 }
 
+/// Apply a directory template to a track's metadata, returning the relative
+/// directory path components. The template is split on `/` into directory
+/// levels; each level is rendered with the same placeholders as
+/// [`track_stem`] and sanitized (so a `/` *inside* a metadata value becomes
+/// `-`, not a level break); empty levels are dropped (so a missing artist or
+/// album simply collapses the path). An empty template (or all-empty
+/// metadata) yields no components → files stay flat in the workdir.
+pub fn dir_parts(template: &str, meta: &TrackMeta, number: u32) -> Vec<String> {
+    template
+        .split('/')
+        .map(|level| sanitize(&track_stem(level, meta, number)))
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+/// The final relative path (from the workdir) for a track's file:
+/// `<dir parts>/<stem>.<ext>`. `ext` has no leading dot. This is the single
+/// place where the directory template and the naming template combine, so
+/// the pipeline (rename + resume) and any UI stay consistent.
+pub fn track_rel_path(
+    dir_template: &str,
+    rename_fmt: &str,
+    meta: &TrackMeta,
+    number: u32,
+    ext: &str,
+) -> String {
+    let parts = dir_parts(dir_template, meta, number);
+    let stem = file_stem(rename_fmt, meta, number);
+    let mut path = String::new();
+    if !parts.is_empty() {
+        path.push_str(&parts.join("/"));
+        path.push('/');
+    }
+    path.push_str(&stem);
+    path.push('.');
+    path.push_str(ext);
+    path
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,5 +185,74 @@ mod tests {
         // fall back to track_%02d
         let m = TrackMeta::default();
         assert_eq!(file_stem("%a - %t", &m, 4), "track_04");
+    }
+
+    #[test]
+    fn dir_parts_default_template() {
+        let parts = dir_parts("%a/%l", &meta(), 1);
+        assert_eq!(parts, vec!["Front 242".to_string(), "Headhunter 2000".to_string()]);
+    }
+
+    #[test]
+    fn dir_parts_empty_template_is_flat() {
+        assert!(dir_parts("", &meta(), 1).is_empty());
+    }
+
+    #[test]
+    fn dir_parts_drops_empty_components() {
+        // no metadata → all components empty → flat
+        let m = TrackMeta::default();
+        assert!(dir_parts("%a/%l", &m, 1).is_empty());
+        // partial metadata: empty artist collapses, album kept
+        let m2 = TrackMeta {
+            artist: String::new(),
+            album: "Greatest Hits".into(),
+            ..meta()
+        };
+        assert_eq!(dir_parts("%a/%l", &m2, 1), vec!["Greatest Hits".to_string()]);
+    }
+
+    #[test]
+    fn dir_parts_sanitizes_each_component() {
+        let m = TrackMeta {
+            artist: "AC/DC".into(), // "/" inside a component becomes "-"
+            album: "Rock: Best".into(),
+            ..meta()
+        };
+        assert_eq!(dir_parts("%a/%l", &m, 1), vec!["AC-DC".to_string(), "Rock- Best".to_string()]);
+    }
+
+    #[test]
+    fn dir_parts_multi_level() {
+        // a deeper template (e.g. year/artist/album) works too
+        let parts = dir_parts("%y/%a/%l", &meta(), 1);
+        assert_eq!(
+            parts,
+            vec!["1999".to_string(), "Front 242".to_string(), "Headhunter 2000".to_string()]
+        );
+    }
+
+    #[test]
+    fn track_rel_path_combines_dir_and_stem() {
+        let rel = track_rel_path("%a/%l", "%a - %l - %n - %t", &meta(), 1, "flac");
+        assert_eq!(
+            rel,
+            "Front 242/Headhunter 2000/Front 242 - Headhunter 2000 - 01 - Headhunter 2000 (Empirion mix).flac"
+        );
+    }
+
+    #[test]
+    fn track_rel_path_flat_when_no_dir() {
+        let rel = track_rel_path("", "%n - %t", &meta(), 3, "wav");
+        assert_eq!(rel, "03 - Headhunter 2000 (Empirion mix).wav");
+    }
+
+    #[test]
+    fn track_rel_path_fallback_stem() {
+        // no metadata + a metadata-only template → dir parts collapse and the
+        // stem falls back to track_NN
+        let m = TrackMeta::default();
+        let rel = track_rel_path("%a/%l", "%a - %t", &m, 2, "flac");
+        assert_eq!(rel, "track_02.flac");
     }
 }

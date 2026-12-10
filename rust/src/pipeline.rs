@@ -412,13 +412,17 @@ impl<'a> Pipeline<'a> {
         // Check both the pre-metadata working name and the templated name, since
         // a previous run may have renamed the files.
         if !self.opts.overwrite {
+            let ext = spec.ext.trim_start_matches('.');
             for item in &mut items {
                 let meta = track_meta(self.release.as_ref(), item.number);
-                let stem = naming::file_stem(&self.opts.rename_fmt, &meta, item.number);
                 let working = item.encoded_path(self.workdir, spec.ext);
-                let templated = self
-                    .workdir
-                    .join(format!("{}.{}", stem, spec.ext.trim_start_matches('.')));
+                let templated = self.workdir.join(naming::track_rel_path(
+                    &self.opts.dir_template,
+                    &self.opts.rename_fmt,
+                    &meta,
+                    item.number,
+                    ext,
+                ));
                 if todo::is_encoded_complete(&working) || todo::is_encoded_complete(&templated) {
                     item.dae = DaeStatus::Done;
                     item.enc = EncStatus::Done;
@@ -429,7 +433,16 @@ impl<'a> Pipeline<'a> {
                     .find(|e| e.number == item.number)
                 {
                     let wav = item.wav_path(self.workdir);
-                    if todo::is_wav_complete(&wav, e.pregap, e.length) {
+                    let wav_templated = self.workdir.join(naming::track_rel_path(
+                        &self.opts.dir_template,
+                        &self.opts.rename_fmt,
+                        &meta,
+                        item.number,
+                        "wav",
+                    ));
+                    if todo::is_wav_complete(&wav, e.pregap, e.length)
+                        || todo::is_wav_complete(&wav_templated, e.pregap, e.length)
+                    {
                         item.dae = DaeStatus::Done;
                     }
                 }
@@ -695,11 +708,13 @@ async fn do_enc(
     Ok(())
 }
 
-/// Post-encode finalize: rename the track's artifacts from the working name
-/// (`track_%02d`) to the templated name, and write metadata tags. Renaming is
-/// collision-checked (an existing destination is left alone, so we never
-/// clobber); a `ren` progress event (`old-->new`) is emitted per rename. WAVs
-/// are renamed too when present (keep_wavs or only_dae) but are not tagged.
+/// Post-encode finalize: move the track's artifacts from the working name
+/// (`track_%02d`, flat in the workdir) to their templated relative path
+/// (`<dir parts>/<stem>.<ext>`), creating subdirectories as needed, and write
+/// metadata tags. Renaming is collision-checked (an existing destination is
+/// left alone, so we never clobber); a `ren` progress event
+/// (`old-->new-relative-path`) is emitted per rename. WAVs are renamed too
+/// when present (keep_wavs or only_dae) but are not tagged.
 async fn finalize_track(
     item: &TodoItem,
     spec: &EncoderSpec,
@@ -712,29 +727,31 @@ async fn finalize_track(
 ) -> Result<(), PipelineError> {
     // cover art is embedded only when `embed_albumart` is set
     let embed_art = if opts.embed_albumart { art } else { None };
-    let stem = naming::file_stem(&opts.rename_fmt, meta, item.number);
-    if stem == item.name {
-        // Templated name equals the working name: nothing to rename, but still
-        // tag the encoded file if one was produced.
-        let encoded = item.encoded_path(workdir, spec.ext);
-        if opts.set_tag && encoded.exists() {
-            tagging::tag_file(&encoded, meta, item.number, total, embed_art)
-                .map_err(|e| PipelineError::Tag(e.to_string()))?;
-        }
-        return Ok(());
+    let ext = spec.ext.trim_start_matches('.');
+    // final relative path from the workdir: `<dir parts>/<stem>.<ext>`
+    let rel = naming::track_rel_path(&opts.dir_template, &opts.rename_fmt, meta, item.number, ext);
+    let wav_rel =
+        naming::track_rel_path(&opts.dir_template, &opts.rename_fmt, meta, item.number, "wav");
+    let working_rel = format!("{}.{}", item.name, ext);
+
+    // ensure the destination subdirectory exists (idempotent; a no-op for a
+    // flat layout where the parent is the workdir itself)
+    if let Some(parent) = workdir.join(&rel).parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| PipelineError::Io {
+                path: parent.to_path_buf(),
+                source: e,
+            })?;
     }
 
     let mut renamed = false;
 
-    // Rename the encoded file (if it exists) to the templated name.
+    // Rename the encoded file (if it exists) to the templated relative path.
     let encoded_src = item.encoded_path(workdir, spec.ext);
     let mut target = encoded_src.clone();
-    if encoded_src.exists() {
-        let dst = workdir.join(format!(
-            "{}.{}",
-            stem,
-            spec.ext.trim_start_matches('.')
-        ));
+    if encoded_src.exists() && rel != working_rel {
+        let dst = workdir.join(&rel);
         if !dst.exists() {
             tokio::fs::rename(&encoded_src, &dst)
                 .await
@@ -749,20 +766,21 @@ async fn finalize_track(
 
     // Rename the WAV too when it exists as an artifact (keep_wavs / only_dae).
     let wav_src = item.wav_path(workdir);
-    let wav_dst = workdir.join(format!("{stem}.wav"));
-    if wav_src.exists() && !wav_dst.exists() {
+    let wav_dst = workdir.join(&wav_rel);
+    if wav_src.exists() && wav_rel != format!("{}.wav", item.name) && !wav_dst.exists() {
         let _ = tokio::fs::rename(&wav_src, &wav_dst).await;
         renamed = true;
     }
 
-    // Emit a ren progress event when we renamed an artifact.
+    // Emit a ren progress event when we renamed an artifact: the working name
+    // becomes the new workdir-relative path.
     if renamed {
         let _ = progress::append(
             progress_path,
             &ProgressEvent::new(
                 TrackKey::Track(item.number),
                 What::Ren,
-                format!("{}-->{stem}", item.name),
+                format!("{}-->{rel}", item.name),
             ),
         );
     }

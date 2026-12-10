@@ -49,6 +49,7 @@ const EDITABLE: &[&str] = &[
     "otf",
     "create_dirs",
     "rename_fmt",
+    "dir_template",
     "set_tag",
     "fetch_albumart",
     "embed_albumart",
@@ -318,6 +319,8 @@ button { background: #1d4d8f; color: #fff; border: 0; padding: .4rem .8rem;
   <input id="f-embed_albumart" name="embed_albumart" type="checkbox">
   <label for="f-rename_fmt" class="wide">naming template (%a artist, %l album, %n number, %t title, %y year, %g genre)</label>
   <input id="f-rename_fmt" name="rename_fmt" type="text" class="wide">
+  <label for="f-dir_template" class="wide">directory template (%a artist, %l album; / separates levels, empty = flat)</label>
+  <input id="f-dir_template" name="dir_template" type="text" class="wide">
   <div class="wide">
     <button type="submit">Save settings</button>
     <span id="settings-status"></span>
