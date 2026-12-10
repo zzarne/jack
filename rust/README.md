@@ -10,8 +10,9 @@ domain logic, pipeline, and user interfaces. Correctness and Rust best
 practices take precedence over compatibility with the Python original; features
 that make no sense today are dropped.
 
-**Status:** early implementation. See `PROGRESS.md` (gitignored) for the
-current state.
+**Status:** feature-complete for the core scope (rip → metadata → name/tag →
+album art, with TUI + web UIs). See `PROGRESS.md` (gitignored) for the current
+state.
 
 ## Architecture
 
@@ -89,7 +90,7 @@ domain/      TOC model · cdrdao TOC parser · CDTime · disc IDs ·
   `dumb` (line-based output per update interval; the good early step) and
   `curses` (ratatui; the final reference).
 
-  TUI reference (captured from the original against `~/workspace/rip/`,
+  TUI reference (captured from the original against `~/workspace/jack/rip/`,
   80×24):
 
   - **Top line** (reverse video): options string —
@@ -142,14 +143,14 @@ original. Dropped/renamed where the Python original's semantics were unclear
 Toolchain lives in the workspace (no system installs):
 
 ```sh
-source ~/workspace/.cargo/env        # rustup 1.100, RUSTUP_HOME/CARGO_HOME in workspace
-cd ~/workspace/jack/rust
+source ~/workspace/jack/.cargo/env   # rustup 1.100, RUSTUP_HOME/CARGO_HOME in the jack container
+cd ~/workspace/jack/jack/rust
 cargo test && cargo run -- --help
 ```
 
 Testbed for the original Python implementation (for TUI comparison):
-`~/workspace/testbed-orig/` (venv + deps/local with libdiscid, cdparanoia,
-flac). Disc image: `~/workspace/rip/` (`data.toc` cdrdao-style + `data.bin`).
+`~/workspace/jack/testbed-orig/` (venv + deps/local with libdiscid, cdparanoia,
+flac). Disc image: `~/workspace/jack/rip/` (`data.toc` cdrdao-style + `data.bin`).
 
 ## Testing
 
