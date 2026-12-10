@@ -20,6 +20,12 @@ use crate::pipeline::TrackMeta;
 pub struct NamingRules {
     /// Directory template (`/` separates levels); empty keeps files flat.
     pub dir_template: String,
+    /// String appended to the directory name for the year (the original's
+    /// `append_year`). `%Y` in any template expands to this when a year is
+    /// known (empty otherwise); if it is set and a template does not already
+    /// use `%Y`, it is auto-appended to the last directory level. Default
+    /// empty → `%Y` renders nothing unless a year format is given here.
+    pub append_year: String,
     /// Naming template for regular albums.
     pub rename_fmt: String,
     /// Naming template for Various Artists compilations.
@@ -40,6 +46,7 @@ impl Default for NamingRules {
     fn default() -> Self {
         Self {
             dir_template: "%a/%l".into(),
+            append_year: String::new(),
             rename_fmt: "%a - %l - %n - %t".into(),
             rename_fmt_va: "%l - %n - %a - %t".into(),
             various: false,
@@ -82,13 +89,25 @@ pub fn is_various_artist(artist: &str) -> bool {
 /// - `%l` album
 /// - `%n` track number (two-digit zero-padded, the original's `%02d` default)
 /// - `%t` track title
-/// - `%y` / `%Y` year (both accepted; the original used `%Y` in dir
-///   templates and `%y` elsewhere)
+/// - `%y` year (direct)
+/// - `%Y` smart year — expands to the `append_year` template when a year is
+///   known (empty otherwise); the inserted template is itself processed for
+///   placeholders, so `append_year` may use `%y`, `%a`, etc.
 /// - `%g` genre
 /// - `%%` a literal percent
 ///
 /// An unknown `%x` token is passed through unchanged (as in the original).
-pub fn track_stem(template: &str, meta: &TrackMeta, number: u32) -> String {
+pub fn track_stem(template: &str, meta: &TrackMeta, number: u32, append_year: &str) -> String {
+    // %Y is the original's "smart year": it stands for the append_year
+    // template, expanded when a year is known (empty otherwise). The inserted
+    // template is processed for placeholders in the pass below.
+    let year_template = if meta.year.is_empty() {
+        String::new()
+    } else {
+        append_year.to_string()
+    };
+    let template = template.replace("%Y", &year_template);
+
     let mut out = String::with_capacity(template.len() + meta.artist.len());
     let mut chars = template.chars().peekable();
     while let Some(c) = chars.next() {
@@ -101,9 +120,8 @@ pub fn track_stem(template: &str, meta: &TrackMeta, number: u32) -> String {
             Some('l') => out.push_str(&meta.album),
             Some('n') => out.push_str(&format!("{number:02}")),
             Some('t') => out.push_str(&meta.title),
-            // %y and %Y both mean year (the original used %Y in dir
-            // templates and %y in others; accept both)
-            Some('y') | Some('Y') => out.push_str(&meta.year),
+            // %y is the direct year token (%Y is pre-expanded above)
+            Some('y') => out.push_str(&meta.year),
             Some('g') => out.push_str(&meta.genre),
             Some('%') => out.push('%'),
             // unknown token: pass through unchanged
@@ -224,7 +242,7 @@ pub fn file_stem(
     number: u32,
     rules: &NamingRules,
 ) -> String {
-    let stem = sanitize(&track_stem(template, meta, number), rules);
+    let stem = sanitize(&track_stem(template, meta, number, &rules.append_year), rules);
     if stem.chars().all(|c| !c.is_alphanumeric()) {
         format!("track_{number:02}")
     } else {
@@ -239,17 +257,38 @@ pub fn file_stem(
 /// `-`, not a level break); empty levels are dropped (so a missing artist or
 /// album simply collapses the path). An empty template (or all-empty
 /// metadata) yields no components → files stay flat in the workdir.
+///
+/// Smart year (the original's `append_year`): if `append_year` is set, a year
+/// is known, and the template does not already place the year via `%Y`, the
+/// (expanded) `append_year` is appended to the last directory level — so a
+/// year format can be added without editing every template.
 pub fn dir_parts(
     template: &str,
     meta: &TrackMeta,
     number: u32,
     rules: &NamingRules,
 ) -> Vec<String> {
-    template
+    let mut parts: Vec<String> = template
         .split('/')
-        .map(|level| sanitize(&track_stem(level, meta, number), rules))
+        .map(|level| {
+            sanitize(&track_stem(level, meta, number, &rules.append_year), rules)
+        })
         .filter(|part| !part.is_empty())
-        .collect()
+        .collect();
+    // auto-append the year when the template does not use %Y itself
+    if !rules.append_year.is_empty() && !meta.year.is_empty() && !template.contains("%Y") {
+        let year_dir = sanitize(
+            &track_stem(&rules.append_year, meta, number, &rules.append_year),
+            rules,
+        );
+        if !year_dir.is_empty() {
+            match parts.last_mut() {
+                Some(last) => last.push_str(&year_dir),
+                None => parts.push(year_dir),
+            }
+        }
+    }
+    parts
 }
 
 /// The final relative path (from the workdir) for a track's file:
@@ -294,38 +333,57 @@ mod tests {
 
     #[test]
     fn default_template() {
-        let stem = track_stem("%a - %l - %n - %t", &meta(), 1);
+        let stem = track_stem("%a - %l - %n - %t", &meta(), 1, "");
         assert_eq!(stem, "Front 242 - Headhunter 2000 - 01 - Headhunter 2000 (Empirion mix)");
     }
 
     #[test]
     fn track_number_zero_padded() {
         let m = TrackMeta::default();
-        assert!(track_stem("%n", &m, 1).contains("01"));
-        assert!(track_stem("%n", &m, 12).contains("12"));
+        assert!(track_stem("%n", &m, 1, "").contains("01"));
+        assert!(track_stem("%n", &m, 12, "").contains("12"));
     }
 
     #[test]
     fn all_placeholders() {
-        let stem = track_stem("%y %g %a %l %n %t", &meta(), 3);
+        let stem = track_stem("%y %g %a %l %n %t", &meta(), 3, "");
         assert_eq!(stem, "1999 Electro Front 242 Headhunter 2000 03 Headhunter 2000 (Empirion mix)");
     }
 
     #[test]
-    fn upper_year_alias() {
-        // %Y is the original's year token in dir templates; same as %y
-        assert_eq!(track_stem("%a -%Y %l", &meta(), 1), "Front 242 -1999 Headhunter 2000");
-        assert_eq!(track_stem("%Y", &meta(), 1), track_stem("%y", &meta(), 1));
+    fn smart_year_default_append_empty() {
+        // %Y is the original's "smart year": it expands to the append_year
+        // template when a year is known. With the default empty append_year,
+        // %Y renders nothing (matches the original's default dir naming).
+        assert_eq!(track_stem("%a -%Y %l", &meta(), 1, ""), "Front 242 - Headhunter 2000");
+        // %y is still the direct year token
+        assert_eq!(track_stem("%a -%y %l", &meta(), 1, ""), "Front 242 -1999 Headhunter 2000");
+    }
+
+    #[test]
+    fn smart_year_uses_append_template() {
+        // %Y expands to the append_year template, which is itself processed
+        // for placeholders
+        assert_eq!(
+            track_stem("%a -%Y %l", &meta(), 1, "(%y)"),
+            "Front 242 -(1999) Headhunter 2000"
+        );
+        // with no year known, %Y renders empty regardless of append_year
+        let m = TrackMeta {
+            year: String::new(),
+            ..meta()
+        };
+        assert_eq!(track_stem("%a -%Y %l", &m, 1, "(%y)"), "Front 242 - Headhunter 2000");
     }
 
     #[test]
     fn escaped_percent() {
-        assert_eq!(track_stem("100%% %a", &meta(), 1), "100% Front 242");
+        assert_eq!(track_stem("100%% %a", &meta(), 1, ""), "100% Front 242");
     }
 
     #[test]
     fn unknown_token_passthrough() {
-        assert_eq!(track_stem("%q %a", &meta(), 1), "%q Front 242");
+        assert_eq!(track_stem("%q %a", &meta(), 1, ""), "%q Front 242");
     }
 
     #[test]
@@ -531,6 +589,48 @@ mod tests {
         assert_eq!(
             parts,
             vec!["1999".to_string(), "Front 242".to_string(), "Headhunter 2000".to_string()]
+        );
+    }
+
+    #[test]
+    fn dir_parts_auto_appends_year_when_template_lacks_pct_y() {
+        // append_year set + a year known + template without %Y → the
+        // (expanded) append_year is appended to the last directory level
+        let rules = NamingRules {
+            dir_template: "%a/%l".into(),
+            append_year: "(%y)".into(),
+            ..NamingRules::default()
+        };
+        let parts = dir_parts(&rules.dir_template, &meta(), 1, &rules);
+        assert_eq!(
+            parts,
+            vec!["Front 242".to_string(), "Headhunter 2000(1999)".to_string()]
+        );
+    }
+
+    #[test]
+    fn dir_parts_no_auto_append_when_template_uses_pct_y() {
+        // template already places the year via %Y → no auto-append
+        let rules = NamingRules {
+            dir_template: "%a/%Y %l".into(),
+            append_year: "(%y)".into(),
+            ..NamingRules::default()
+        };
+        let parts = dir_parts(&rules.dir_template, &meta(), 1, &rules);
+        // %Y → "(1999)" inline in the album level; nothing appended (trimmed)
+        assert_eq!(
+            parts,
+            vec!["Front 242".to_string(), "(1999) Headhunter 2000".to_string()]
+        );
+    }
+
+    #[test]
+    fn dir_parts_no_auto_append_when_append_year_empty() {
+        // default empty append_year → no auto-append (year only via %Y/%y)
+        let parts = dir_parts("%a/%l", &meta(), 1, &NamingRules::default());
+        assert_eq!(
+            parts,
+            vec!["Front 242".to_string(), "Headhunter 2000".to_string()]
         );
     }
 

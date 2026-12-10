@@ -180,7 +180,8 @@ pub struct Cli {
 
     // -- naming & tagging --
     /// Naming template for track files; placeholders %a artist, %l album,
-    /// %n track number, %t title, %y year, %g genre [default: %a - %l - %n - %t]
+    /// %n track number, %t title, %y year, %Y smart year (see append_year),
+    /// %g genre [default: %a - %l - %n - %t]
     #[arg(long)]
     pub rename_fmt: Option<String>,
 
@@ -189,6 +190,12 @@ pub struct Cli {
     /// [default: %a/%l]
     #[arg(long)]
     pub dir_template: Option<String>,
+
+    /// String appended to the directory name for the year; %Y in a template
+    /// expands to this when a year is known (and if set without %Y it is
+    /// auto-appended to the last directory level) [default: ""]
+    #[arg(long)]
+    pub append_year: Option<String>,
 
     /// Naming template for Various Artists compilations
     /// [default: %l - %n - %a - %t]
@@ -554,6 +561,11 @@ pub struct Options {
     /// Directory template for subdirectories (`/` separates levels); empty
     /// keeps files flat in the workdir.
     pub dir_template: String,
+    /// String appended to the directory name for the year; `%Y` in any
+    /// template expands to this when a year is known (empty otherwise), and
+    /// if set it is auto-appended to the last directory level when a template
+    /// does not already use `%Y`. Empty by default.
+    pub append_year: String,
     /// Naming template for Various Artists compilations.
     pub rename_fmt_va: String,
     /// Force Various-Artists naming regardless of the album artist.
@@ -612,6 +624,7 @@ impl Default for Options {
             create_dirs: true,
             rename_fmt: "%a - %l - %n - %t".to_string(),
             dir_template: "%a/%l".to_string(),
+            append_year: String::new(),
             rename_fmt_va: "%l - %n - %a - %t".to_string(),
             various: false,
             // preserve the port's current sanitization as the default: the 9
@@ -671,6 +684,7 @@ impl Options {
     pub fn naming_rules(&self) -> NamingRules {
         NamingRules {
             dir_template: self.dir_template.clone(),
+            append_year: self.append_year.clone(),
             rename_fmt: self.rename_fmt.clone(),
             rename_fmt_va: self.rename_fmt_va.clone(),
             various: self.various,
@@ -747,6 +761,7 @@ impl Options {
             "create_dirs" => self.create_dirs = need_bool(key, value)?,
             "rename_fmt" => self.rename_fmt = need_value(key, value)?.to_string(),
             "dir_template" => self.dir_template = need_value(key, value)?.to_string(),
+            "append_year" => self.append_year = need_value(key, value)?.to_string(),
             "rename_fmt_va" => self.rename_fmt_va = need_value(key, value)?.to_string(),
             "various" => self.various = need_bool(key, value)?,
             "unusable_chars" => self.unusable_chars = parse_list(need_value(key, value)?),
@@ -850,6 +865,9 @@ impl Options {
         }
         if let Some(v) = &cli.dir_template {
             self.dir_template = v.clone();
+        }
+        if let Some(v) = &cli.append_year {
+            self.append_year = v.clone();
         }
         if let Some(v) = &cli.rename_fmt_va {
             self.rename_fmt_va = v.clone();
@@ -956,6 +974,7 @@ impl Options {
         add("create_dirs", self.create_dirs.to_string());
         add("rename_fmt", self.rename_fmt.clone());
         add("dir_template", self.dir_template.clone());
+        add("append_year", self.append_year.clone());
         add("rename_fmt_va", self.rename_fmt_va.clone());
         add("various", self.various.to_string());
         add("unusable_chars", format_list(&self.unusable_chars));

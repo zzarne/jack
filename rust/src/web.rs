@@ -59,6 +59,7 @@ const EDITABLE: &[&str] = &[
     "create_dirs",
     "rename_fmt",
     "dir_template",
+    "append_year",
     "rename_fmt_va",
     "various",
     "unusable_chars",
@@ -441,10 +442,12 @@ button { background: #1d4d8f; color: #fff; border: 0; padding: .4rem .8rem;
   <input id="f-embed_albumart" name="embed_albumart" type="checkbox">
   <label for="f-discogs_token" class="wide">Discogs token (cover-art fallback; empty disables)</label>
   <input id="f-discogs_token" name="discogs_token" type="text" class="wide">
-  <label for="f-rename_fmt" class="wide">naming template (%a artist, %l album, %n number, %t title, %y year, %g genre)</label>
+  <label for="f-rename_fmt" class="wide">naming template (%a artist, %l album, %n number, %t title, %y year, %Y smart year, %g genre)</label>
   <input id="f-rename_fmt" name="rename_fmt" type="text" class="wide">
   <label for="f-dir_template" class="wide">directory template (%a artist, %l album; / separates levels, empty = flat)</label>
   <input id="f-dir_template" name="dir_template" type="text" class="wide">
+  <label for="f-append_year" class="wide">append year (string %Y expands to when a year is known; empty = no year)</label>
+  <input id="f-append_year" name="append_year" type="text" class="wide">
   <label for="f-rename_fmt_va" class="wide">VA naming template (Various Artists compilations; same placeholders)</label>
   <input id="f-rename_fmt_va" name="rename_fmt_va" type="text" class="wide">
   <label for="f-various">various artists (force VA naming)</label>
