@@ -209,6 +209,109 @@ pub enum TocError {
     Malformed { line: String, reason: String },
     #[error("TOC file contains no tracks")]
     NoTracks,
+    #[error("cannot read TOC from device '{device}': {reason}")]
+    Device { device: String, reason: String },
+}
+
+/// Parse `cdparanoia -d <device> -Q` output into a [`Toc`] (device mode).
+///
+/// cdparanoia's quick-query TOC table lists, per audio track: number,
+/// length (blocks), begin (blocks), copy, pre-emphasis and channel count
+/// (the `[MM:SS.cc]` time annotations are ignored). Device mode has no
+/// image file, so entries carry [`Media::Cd`], no pregap (cdparanoia
+/// handles the disc layout when ripping each track) and no image offset.
+pub fn parse_cdparanoia_toc(output: &str) -> Result<Toc, TocError> {
+    let mut entries = Vec::new();
+    for line in output.lines() {
+        // drop the [MM:SS.cc] time annotations; keep number/length/begin/flags
+        let tokens: Vec<&str> = line
+            .split_whitespace()
+            .filter(|t| !t.starts_with('['))
+            .collect();
+        // a track line starts with "N." (e.g. "1."); anything else is skipped
+        let Some(num) = tokens.first().and_then(|t| t.strip_suffix('.')) else {
+            continue;
+        };
+        let Ok(number) = num.parse::<u32>() else {
+            continue;
+        };
+        if tokens.len() < 3 {
+            return Err(TocError::Malformed {
+                line: line.to_string(),
+                reason: "track line missing length/begin".to_string(),
+            });
+        }
+        let length = tokens[1].parse::<u64>().map_err(|_| TocError::Malformed {
+            line: line.to_string(),
+            reason: format!("bad length '{}'", tokens[1]),
+        })?;
+        let start = tokens[2].parse::<u64>().map_err(|_| TocError::Malformed {
+            line: line.to_string(),
+            reason: format!("bad begin '{}'", tokens[2]),
+        })?;
+        let copy = tokens
+            .get(3)
+            .map(|c| !c.eq_ignore_ascii_case("NO"))
+            .unwrap_or(true);
+        let preemphasis = tokens
+            .get(4)
+            .map(|p| p.eq_ignore_ascii_case("yes"))
+            .unwrap_or(false);
+        let channels = tokens
+            .get(5)
+            .and_then(|c| c.parse::<u8>().ok())
+            .unwrap_or(2);
+        entries.push(TocEntry {
+            number,
+            track_type: TrackType::Audio,
+            copy,
+            preemphasis,
+            channels,
+            media: Media::Cd,
+            image_name: None,
+            image_offset: 0,
+            start,
+            length,
+            pregap: 0,
+            mcn: None,
+            isrc: None,
+        });
+    }
+    if entries.is_empty() {
+        return Err(TocError::NoTracks);
+    }
+    let end_pos = entries.iter().map(|e| e.region_length()).sum();
+    Ok(Toc { entries, end_pos })
+}
+
+/// Read the TOC from a CD device by querying it with cdparanoia
+/// (`cdparanoia -d <device> -Q`). The device-mode counterpart of
+/// [`parse_cdrdao_toc`]: used when no `--from-tocfile` is given.
+pub fn read_device_toc(device: &str) -> Result<Toc, TocError> {
+    let output = std::process::Command::new("cdparanoia")
+        .args(["-d", device, "-Q"])
+        .output()
+        .map_err(|e| TocError::Device {
+            device: device.to_string(),
+            reason: format!("cannot run cdparanoia: {e}"),
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(TocError::Device {
+            device: device.to_string(),
+            reason: format!(
+                "cdparanoia -Q exited with {}: {}",
+                output.status,
+                stderr.trim()
+            ),
+        });
+    }
+    // cdparanoia writes the -Q query results (the TOC) to stderr; parse both
+    // streams defensively in case a version uses stdout.
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push('\n');
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    parse_cdparanoia_toc(&text)
 }
 
 /// Parse a cdrdao-style TOC file.
@@ -696,5 +799,47 @@ FILE "img.bin" 0 03:00:00
             }
             assert_eq!(toc.end_pos, expected_pos);
         });
+    }
+
+    #[test]
+    fn parse_cdparanoia_device_toc() {
+        // real `cdparanoia -d /dev/cdrom -Q` output (Front 242 – Headhunter 2000)
+        let output = r#"cdparanoia III release 10.2 (September 11, 2008)
+
+Table of contents (audio tracks only):
+track        length               begin        copy pre ch
+============================================================
+  1.    32637 [07:15.12]        0 [00:00.00]    OK   no  2
+  2.    25682 [05:42.32]    32637 [07:15.12]    OK   no  2
+  3.    22588 [05:01.13]    58319 [12:57.44]    OK   no  2
+  4.    23038 [05:07.13]    80907 [17:58.57]    OK   no  2
+TOTAL  103945 [23:05.70]    (audio only)
+"#;
+        let toc = parse_cdparanoia_toc(output).unwrap();
+        assert_eq!(toc.entries.len(), 4);
+        assert_eq!(toc.entries[0].number, 1);
+        assert_eq!(toc.entries[0].start, 0);
+        assert_eq!(toc.entries[0].length, 32637);
+        assert_eq!(toc.entries[0].media, Media::Cd);
+        assert_eq!(toc.entries[0].pregap, 0);
+        assert_eq!(toc.entries[0].channels, 2);
+        assert_eq!(toc.entries[1].start, 32637);
+        assert_eq!(toc.entries[1].length, 25682);
+        assert_eq!(toc.entries[3].start, 80907);
+        assert_eq!(toc.entries[3].length, 23038);
+        assert_eq!(toc.end_pos, 103945);
+        // disc ids compute from the device toc (well-formed)
+        let ids = crate::discid::from_toc(&toc);
+        assert!(ids.musicbrainz.starts_with("p1."));
+        assert!(!ids.freedb.is_empty());
+    }
+
+    #[test]
+    fn parse_cdparanoia_no_tracks() {
+        // a "cannot open device" style message yields no tracks
+        assert!(matches!(
+            parse_cdparanoia_toc("cdparanoia: cannot open device /dev/sr0"),
+            Err(TocError::NoTracks)
+        ));
     }
 }

@@ -48,20 +48,22 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    // resolve the TOC (device TOC reading is postponed — see POSTPONED.md)
+    // resolve the TOC: from a cdrdao file, or (device mode) by querying the drive
     let toc = match &opts.from_tocfile {
         Some(path) => toc::parse_cdrdao_toc(path)?,
-        None => anyhow::bail!(
-            "no --from-tocfile given; reading the TOC from a device is postponed (no cdrom drive)"
-        ),
+        None => toc::read_device_toc(&opts.device)?,
     };
     let ids = discid::from_toc(&toc);
 
-    // report the TOC
-    let image = toc
-        .image_file()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "mixed".to_string());
+    // report the TOC (device mode shows the device; image mode the shared
+    // image file, or "mixed" when tracks span several images)
+    let image = match &opts.from_image {
+        None => opts.device.clone(),
+        Some(_) => toc
+            .image_file()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "mixed".to_string()),
+    };
     println!(
         "{} tracks, {} blocks total, image: {}",
         toc.entries.len(),
