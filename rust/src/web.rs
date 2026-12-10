@@ -49,6 +49,7 @@ const EDITABLE: &[&str] = &[
     "bitrate",
     "encoders",
     "rippers",
+    "ripper_mode",
     "read_ahead",
     "nice",
     "max_load",
@@ -352,7 +353,7 @@ td, th { padding: .3rem .5rem; border-bottom: 1px solid #333; text-align: left; 
 form { display: grid; grid-template-columns: max-content 1fr; gap: .4rem .8rem;
        align-items: center; }
 form label { color: #bbb; }
-form input[type=text], form input[type=number] {
+form input[type=text], form input[type=number], form select {
        background: #222; color: #ddd; border: 1px solid #444; padding: .2rem .4rem;
        font: inherit; width: 12rem; }
 form .wide { grid-column: 1 / -1; }
@@ -415,6 +416,11 @@ button { background: #1d4d8f; color: #fff; border: 0; padding: .4rem .8rem;
   <input id="f-encoders" name="encoders" type="number" min="1">
   <label for="f-rippers">rippers (parallel)</label>
   <input id="f-rippers" name="rippers" type="number" min="1">
+  <label for="f-ripper_mode">ripper backend</label>
+  <select id="f-ripper_mode" name="ripper_mode">
+    <option value="lib">lib (in-process)</option>
+    <option value="binary">binary (external program)</option>
+  </select>
   <label for="f-nice">nice level</label>
   <input id="f-nice" name="nice" type="number">
   <label for="f-max_load">max load</label>

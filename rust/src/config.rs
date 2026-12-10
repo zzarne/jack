@@ -78,6 +78,29 @@ impl std::str::FromStr for TerminalBackend {
     }
 }
 
+/// Ripper backend choice: in-process library vs external program. The port
+/// offers both ways and defaults to the library (in-process) backend.
+#[derive(Clone, Debug, PartialEq, Eq, Default, ValueEnum)]
+pub enum RipperMode {
+    /// In-process extraction (library): image sources use the pure-Rust
+    /// reader; device sources read the disc directly. No external binary.
+    #[default]
+    Lib,
+    /// Shell out to the external ripper program (e.g. cdparanoia).
+    Binary,
+}
+
+impl std::str::FromStr for RipperMode {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "lib" => Ok(Self::Lib),
+            "binary" => Ok(Self::Binary),
+            other => Err(format!("unknown ripper mode '{other}' (lib, binary)")),
+        }
+    }
+}
+
 /// Raw CLI surface. All option fields are `Option<T>`: `None` means "not
 /// given on the command line", so rc files and defaults can fill them.
 #[derive(Parser, Clone, Debug)]
@@ -96,6 +119,10 @@ pub struct Cli {
     /// Which device to use for ripping [default: /dev/cdrom]
     #[arg(long)]
     pub device: Option<String>,
+
+    /// Ripper backend: lib (in-process, default) or binary (external program)
+    #[arg(long, value_enum)]
+    pub ripper_mode: Option<RipperMode>,
 
     /// Which encoder to use [default: oggenc]
     #[arg(short = 'E', long)]
@@ -383,6 +410,8 @@ pub struct Options {
     // ripping & encoding
     pub ripper: String,
     pub device: String,
+    /// Ripper backend: lib (in-process) or binary (external program).
+    pub ripper_mode: RipperMode,
     pub encoder_name: String,
     pub vbr: bool,
     pub quality: i32,
@@ -434,6 +463,7 @@ impl Default for Options {
         Self {
             ripper: "cdparanoia".to_string(),
             device: "/dev/cdrom".to_string(),
+            ripper_mode: RipperMode::Lib,
             encoder_name: "oggenc".to_string(),
             vbr: true,
             quality: 6,
@@ -499,6 +529,11 @@ impl Options {
         match key {
             "ripper" => self.ripper = need_value(key, value)?.to_string(),
             "device" => self.device = need_value(key, value)?.to_string(),
+            "ripper_mode" => {
+                self.ripper_mode = need_value(key, value)?
+                    .parse()
+                    .map_err(|e| format!("option '{key}': {e}"))?
+            }
             // `encoder` is the original's key for the encoder name
             "encoder_name" | "encoder" => {
                 self.encoder_name = need_value(key, value)?.to_string()
@@ -604,6 +639,9 @@ impl Options {
         }
         if let Some(v) = &cli.device {
             self.device.clone_from(v);
+        }
+        if let Some(v) = &cli.ripper_mode {
+            self.ripper_mode = v.clone();
         }
         if let Some(v) = &cli.encoder_name {
             self.encoder_name.clone_from(v);
@@ -727,6 +765,7 @@ impl Options {
         let mut add = |key: &str, value: String| entries.push(RcEntry::new(key, Some(value)));
         add("ripper", self.ripper.clone());
         add("device", self.device.clone());
+        add("ripper_mode", format!("{:?}", self.ripper_mode).to_lowercase());
         add("encoder_name", self.encoder_name.clone());
         add("vbr", self.vbr.to_string());
         add("quality", self.quality.to_string());
@@ -1009,6 +1048,26 @@ quality: 7
             ))
             .is_ok());
         assert_eq!(opts.discogs_token, "tok");
+    }
+
+    #[test]
+    fn ripper_mode_default_and_from_str() {
+        // lib (in-process) is the default; both ways offered
+        assert_eq!(Options::default().ripper_mode, RipperMode::Lib);
+        assert_eq!("lib".parse::<RipperMode>().unwrap(), RipperMode::Lib);
+        assert_eq!("BINARY".parse::<RipperMode>().unwrap(), RipperMode::Binary);
+        assert!("bogus".parse::<RipperMode>().is_err());
+    }
+
+    #[test]
+    fn apply_rc_ripper_mode() {
+        let mut opts = Options::default();
+        assert_eq!(opts.ripper_mode, RipperMode::Lib);
+        assert!(opts
+            .apply_rc(&RcEntry::new("ripper_mode", Some("binary".into())))
+            .is_ok());
+        assert_eq!(opts.ripper_mode, RipperMode::Binary);
+        assert!(opts.apply_rc(&RcEntry::new("ripper_mode", Some("bogus".into()))).is_err());
     }
 
     #[test]

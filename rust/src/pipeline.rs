@@ -6,6 +6,16 @@
 //! (main_loop.py) with tokio tasks and owned state. Concurrency is bounded by
 //! semaphores (one per stage) plus a read-ahead budget; the run writes typed
 //! progress events to `jack.progress` and returns a [`Report`].
+//!
+//! # Ripping backends
+//!
+//! The DAE stage offers two backends, selected by `ripper_mode` (default
+//! `lib`): the **library** backend extracts in-process — image sources via
+//! [`extract_track_to_wav`] (pure Rust, no external binary), device sources
+//! via [`read_device_track_to_wav`] (reads the block device directly); the
+//! **binary** backend shells out to the external ripper program (cdparanoia).
+//! Both produce the same 44-byte-header PCM WAV via [`wav_from_pcm`], so the
+//! encoded output is backend-independent.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -18,7 +28,7 @@ use tokio::sync::{broadcast, mpsc, Semaphore, watch};
 use tokio::task::JoinSet;
 
 use crate::albumart::AlbumArt;
-use crate::config::Options;
+use crate::config::{Options, RipperMode};
 use crate::discid;
 use crate::metadata::Release;
 use crate::naming;
@@ -289,6 +299,18 @@ pub fn extract_track_to_wav(
         }
     }
 
+    let out = wav_from_pcm(&pcm);
+    std::fs::write(wav, out).map_err(|source| PipelineError::Io {
+        path: wav.to_path_buf(),
+        source,
+    })?;
+    Ok(pcm.len() as u64)
+}
+
+/// Build a standard 44-byte-header PCM WAV (44.1 kHz / 16-bit / stereo) from
+/// little-endian PCM bytes. Shared by the image and device library readers so
+/// both produce identical WAV output.
+pub fn wav_from_pcm(pcm: &[u8]) -> Vec<u8> {
     let data_size = pcm.len() as u32;
     let mut out = Vec::with_capacity(44 + pcm.len());
     out.extend_from_slice(b"RIFF");
@@ -304,8 +326,46 @@ pub fn extract_track_to_wav(
     out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
     out.extend_from_slice(b"data");
     out.extend_from_slice(&data_size.to_le_bytes());
-    out.extend_from_slice(&pcm);
+    out.extend_from_slice(pcm);
+    out
+}
 
+/// Read one track from a CD device (block device) into a standard WAV using
+/// the in-process library backend: seek to the track's start block, read its
+/// CDDA sectors (2352 bytes/block, big-endian 16-bit stereo), byte-swap to
+/// little-endian, and write the WAV via [`wav_from_pcm`]. The library
+/// counterpart of the image reader — no external binary.
+pub fn read_device_track_to_wav(
+    device: &Path,
+    entry: &TocEntry,
+    wav: &Path,
+) -> Result<u64, PipelineError> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::options()
+        .read(true)
+        .open(device)
+        .map_err(|source| PipelineError::Io {
+            path: device.to_path_buf(),
+            source,
+        })?;
+    // each CDDA block is 2352 bytes of audio (44.1 kHz / 16-bit / stereo for
+    // 1/75 s); seek to the track's start block and read its whole region
+    let pcm_bytes = entry.region_length() * todo::CDDA_BLOCKSIZE;
+    let offset = entry.region_start() * todo::CDDA_BLOCKSIZE;
+    f.seek(SeekFrom::Start(offset)).map_err(|source| PipelineError::Io {
+        path: device.to_path_buf(),
+        source,
+    })?;
+    let mut pcm = vec![0u8; pcm_bytes as usize];
+    f.read_exact(&mut pcm).map_err(|source| PipelineError::Io {
+        path: device.to_path_buf(),
+        source,
+    })?;
+    // raw CDDA is big-endian; WAV PCM is little-endian → swap
+    for pair in pcm.chunks_exact_mut(2) {
+        pair.swap(0, 1);
+    }
+    let out = wav_from_pcm(&pcm);
     std::fs::write(wav, out).map_err(|source| PipelineError::Io {
         path: wav.to_path_buf(),
         source,
@@ -765,16 +825,50 @@ async fn do_dae(
             .map_err(|e| PipelineError::Join(e.to_string()))?
             .map(|_| ())
     } else {
-        let args = apply_nice(rip_command(opts, item, workdir, false), opts.nice);
-        let out = run_command(&args).await?;
-        if !out.status.success() {
-            return Err(PipelineError::RipperFailed {
-                track: item.number,
-                status: out.status.to_string(),
-            });
+        // device mode: lib (in-process reader) or binary (external ripper)
+        match &opts.ripper_mode {
+            RipperMode::Lib => {
+                let device = PathBuf::from(&opts.device);
+                let entry = entry.clone();
+                let wav = wav.clone();
+                let lib = tokio::task::spawn_blocking(move || {
+                    read_device_track_to_wav(&device, &entry, &wav)
+                })
+                .await
+                .map_err(|e| PipelineError::Join(e.to_string()))?;
+                match lib {
+                    Ok(_) => Ok(()),
+                    // some drives (virtual / audio-only) reject plain block
+                    // reads and need SCSI/MMC-style reads — fall back to the
+                    // external ripper, which handles those
+                    Err(PipelineError::Io { .. }) => {
+                        rip_with_binary(opts, item, workdir).await
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            RipperMode::Binary => rip_with_binary(opts, item, workdir).await,
         }
-        Ok(())
     }
+}
+
+/// Rip one track with the external ripper program (cdparanoia): the binary
+/// backend, and the fallback when the in-process library read hits an I/O
+/// error (some drives reject plain block reads of an audio disc).
+async fn rip_with_binary(
+    opts: &Options,
+    item: &TodoItem,
+    workdir: &Path,
+) -> Result<(), PipelineError> {
+    let args = apply_nice(rip_command(opts, item, workdir, false), opts.nice);
+    let out = run_command(&args).await?;
+    if !out.status.success() {
+        return Err(PipelineError::RipperFailed {
+            track: item.number,
+            status: out.status.to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// ENC stage: run the encoder on the track's WAV, then clean up the WAV
@@ -1174,6 +1268,77 @@ mod tests {
             extract_track_to_wav(&img, &sample_entry(), &dir.join("o.wav")),
             Err(PipelineError::BadImage(_))
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wav_from_pcm_header() {
+        // the shared WAV builder: 44-byte header (44.1k/16-bit/stereo PCM)
+        let pcm = vec![0x01u8, 0x02, 0x03, 0x04];
+        let wav = wav_from_pcm(&pcm);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes([wav[4], wav[5], wav[6], wav[7]]), 36 + 4);
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[12..16], b"fmt ");
+        assert_eq!(u32::from_le_bytes([wav[16], wav[17], wav[18], wav[19]]), 16);
+        assert_eq!(u16::from_le_bytes([wav[20], wav[21]]), 1); // PCM
+        assert_eq!(u16::from_le_bytes([wav[22], wav[23]]), 2); // channels
+        assert_eq!(u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]), 44100);
+        assert_eq!(&wav[36..40], b"data");
+        assert_eq!(u32::from_le_bytes([wav[40], wav[41], wav[42], wav[43]]), 4);
+        assert_eq!(&wav[44..48], &pcm);
+        assert_eq!(wav.len(), 44 + 4);
+    }
+
+    #[test]
+    fn read_device_track_to_wav_from_fake_device() {
+        let dir = std::env::temp_dir().join("jackrs-pipeline-dev");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // a track with a non-zero region start: pregap 15 + audio 100 blocks
+        let entry = TocEntry {
+            number: 2,
+            track_type: TrackType::Audio,
+            copy: true,
+            preemphasis: false,
+            channels: 2,
+            media: Media::Cd,
+            image_name: None,
+            image_offset: 0,
+            start: 115,
+            length: 100,
+            pregap: 15,
+            mcn: None,
+            isrc: None,
+        };
+        let region_start = entry.region_start(); // 100
+        let region_blocks = entry.region_length(); // 115
+        // a file standing in for the block device: big-endian CDDA, each
+        // sample encodes its block so a wrong seek offset would show up
+        let mut dev = Vec::new();
+        for i in 0..(region_start + region_blocks) {
+            for s in 0..1176u32 {
+                let value = ((i as u32 * 3 + s) as u16) | 0x8000;
+                dev.extend_from_slice(&value.to_be_bytes());
+            }
+        }
+        let device = dir.join("fake_device");
+        std::fs::write(&device, &dev).unwrap();
+
+        let wav = dir.join("track.wav");
+        let written = read_device_track_to_wav(&device, &entry, &wav).unwrap();
+        assert_eq!(written, region_blocks * 2352);
+        let data = std::fs::read(&wav).unwrap();
+        assert_eq!(&data[0..4], b"RIFF");
+        assert_eq!(&data[8..12], b"WAVE");
+        assert_eq!(&data[36..40], b"data");
+        let pcm_size = u32::from_le_bytes([data[40], data[41], data[42], data[43]]) as usize;
+        assert_eq!(pcm_size, written as usize);
+        assert_eq!(data.len(), 44 + pcm_size);
+        // first sample = value(region_start=100, s=0) = (300 as u16)|0x8000 =
+        // 0x812C, byte-swapped BE→LE so the WAV holds the LE bytes [0x2C,0x81]
+        let first = u16::from_le_bytes([data[44], data[45]]);
+        assert_eq!(first, 0x812C);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
