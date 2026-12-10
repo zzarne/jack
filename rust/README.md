@@ -78,8 +78,42 @@ domain/      TOC model · cdrdao TOC parser · CDTime · disc IDs ·
 
 - **TUI** — same overall look as the original. Two backends behind one trait:
   `dumb` (line-based output per update interval; the good early step) and
-  `curses` (ratatui; the final reference — per-track status lines, options
-  line, help window, bottom line with space/queue/ETA/errors).
+  `curses` (ratatui; the final reference).
+
+  TUI reference (captured from the original against `~/workspace/rip/`,
+  80×24):
+
+  - **Top line** (reverse video): options string —
+    `Options: vbr read-ahead=1 id=p1.FR9J… len=23:05 | press Q to quit`
+    (id = disc ID, truncated; len = total disc time).
+  - **Optional disc-name line** when metadata is available.
+  - **Optional special line**: `...waiting for load (13.11) to drop below
+    11.00...` (max-load gating), `...I feel blocked - quit with 'q' if you
+    get bored...`.
+  - **Scrollable pad**, one line per track:
+    `<printable_name>: <dae_status> <enc_status>`
+    - `printable_name` without metadata: `01 07:15:` (number + length);
+      with metadata: `01 03:45 Song Title…:`
+    - DAE status (image mode): `:fAE: waiting for status report...` while
+      reading, then `[99x] [      - read from image -     ]` (speed capped
+      at 99×; cdr images: `[cdr-WARNING, check byteorder !]`)
+    - DAE status (cdparanoia): substrings of its `PROGRESS` line
+    - ENC status: `waiting for encoder.`, `[coding @ 820x done, 960kbit`,
+      `%2i%% done, ETA:%6s, %sx`
+    - NOTE: the original uses these display strings as data (e.g. tag.py
+      tests `"read from image" not in dae_status`); the port uses typed
+      status enums instead.
+  - **Bottom line** (reverse video):
+    `(/) space:74.0GB waiting_WAVs:01 DAE:1+0 ENC:1+0 errors: 0 :-)`,
+    spinner cycles `/-\|`, sad `:-[` on error.
+  - **Help window** (`?`, curses): title `* * * jack <ver> (C)2022 …`,
+    hjkl/cursor scrolling, P/E/R key hints.
+  - **Exit**: curses leaves the alt screen, then prints
+    `The final status was:` + per-track final lines +
+    `All done. Avg. bitrate: 855kbit`.
+  - **Keys**: q/Q quit, p/P pause/resume ripping, c/C resume, e/E
+    pause/resume encoders, r/R pause/resume rippers, U force metadata
+    refresh; hjkl scroll (curses).
 - **Web UI** — `--serve [ip:]port` (e.g. `--serve localhost:2424`): modern
   reactive UI via axum + server-sent events. Minimal features: live view of
   ripping activity and settings editing. Metadata is queried first; artist,
