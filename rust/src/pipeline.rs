@@ -724,6 +724,15 @@ impl<'a> Pipeline<'a> {
         self
     }
 
+    /// Emit status snapshots to an existing broadcast channel instead of a
+    /// fresh one (used by the multi-rip session, where the tab owns the
+    /// channel so the web UI can route per-disc SSE). Without this the
+    /// pipeline creates its own channel in [`Pipeline::new`].
+    pub fn with_status_sender(mut self, status_tx: broadcast::Sender<StatusSnapshot>) -> Self {
+        self.status_tx = status_tx;
+        self
+    }
+
     /// Attach the UI control channel (curses pause/resume/refresh keys). The
     /// receiver is taken by [`Pipeline::run`]; without it the pipeline runs
     /// unattended (no control keys).

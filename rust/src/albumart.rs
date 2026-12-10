@@ -336,6 +336,7 @@ fn urlencode(s: &str) -> String {
 /// A fetched album-art file: the image plus the filename the original saves
 /// it under (`jack.caa.front.original.jpg` etc.) and the provider (its cache
 /// subdirectory).
+#[derive(Clone, Debug)]
 pub struct FetchedArt {
     /// Provider key: `caa`, `itunes`, or `discogs`.
     pub provider: &'static str,

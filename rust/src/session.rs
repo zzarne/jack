@@ -1,0 +1,789 @@
+//! Multi-rip session management for the web UI.
+//!
+//! A session owns the global config plus a list of rip *tabs* — one per disc.
+//! Each tab carries its own TOC, transient options (seeded from the global
+//! config when the tab is created), the matched release + cover art, and a
+//! lifecycle state. Rips run **sequentially**: only one tab is active at a
+//! time, so [`SessionManager::start`] gates on no other tab being active.
+//!
+//! The web UI drives a session: `+` adds a tab (reading the drive's TOC),
+//! Start runs the tab's rip, `x` closes it (cancelling a current rip). The
+//! terminal (non-serve) flow is unchanged — it runs a single rip directly
+//! (see `main`).
+//!
+//! Lifecycle of one tab:
+//!
+//! ```text
+//! Filling ──▶ Ready ──▶ Running ──▶ Finished
+//!                │          │  ▲
+//!                │          ▼  │ (resume)
+//!                │        Paused
+//!                └── (re-rip) ──▶ Running
+//! ```
+//!
+//! - **Filling**: metadata + cover art are being filled (cache-first query);
+//!   Start is disabled ("Preparing…").
+//! - **Ready**: fill done; Start enabled.
+//! - **Running**: the rip pipeline runs; the button shows Pause.
+//! - **Paused**: paused via control; the button shows Resume.
+//! - **Finished / Failed**: the rip ended; Start re-rips.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Map, Value};
+use thiserror::Error;
+use tokio::sync::{broadcast, mpsc};
+
+use crate::albumart::{self, AlbumArt, FetchedArt};
+use crate::config::{Options, RcEntry};
+use crate::discid;
+use crate::metadata::{self, MetadataResult};
+use crate::pipeline::{Control, Pipeline, StatusSnapshot};
+use crate::toc::{self, Toc};
+use crate::workdir;
+
+/// The editable ripping/encoding settings exposed by the web UI (rc keys).
+/// The global tab edits the full set; the CD tab edits [`CD_EDITABLE`].
+pub const EDITABLE: &[&str] = &[
+    "encoder_name",
+    "vbr",
+    "quality",
+    "bitrate",
+    "encoders",
+    "rippers",
+    "ripper_mode",
+    "read_ahead",
+    "nice",
+    "max_load",
+    "keep_wavs",
+    "only_dae",
+    "otf",
+    "create_dirs",
+    "artifacts_with_tracks",
+    "rename_fmt",
+    "dir_template",
+    "append_year",
+    "rename_fmt_va",
+    "various",
+    "unusable_chars",
+    "replacement_chars",
+    "set_tag",
+    "fetch_albumart",
+    "embed_albumart",
+    "discogs_token",
+];
+
+/// The rip-relevant subset of [`EDITABLE`] shown on a per-disc (CD) tab. The
+/// rest (device, workdir search, terminal, …) stay global.
+pub const CD_EDITABLE: &[&str] = &[
+    "encoder_name",
+    "vbr",
+    "quality",
+    "bitrate",
+    "encoders",
+    "rippers",
+    "create_dirs",
+    "artifacts_with_tracks",
+    "dir_template",
+    "rename_fmt",
+    "rename_fmt_va",
+    "append_year",
+    "various",
+    "set_tag",
+    "fetch_albumart",
+    "embed_albumart",
+    "discogs_token",
+];
+
+/// The lifecycle state of one rip (tab).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RipState {
+    /// Preparing: metadata + art are being filled (Start disabled).
+    Filling,
+    /// Ready to start.
+    Ready,
+    /// Rip running.
+    Running,
+    /// Rip paused by the user.
+    Paused,
+    /// Rip finished (Start re-rips).
+    Finished,
+    /// Rip failed (Start retries).
+    Failed,
+}
+
+impl RipState {
+    /// Whether this tab currently has an active rip (running or paused).
+    pub fn is_active(&self) -> bool {
+        matches!(self, RipState::Running | RipState::Paused)
+    }
+}
+
+/// Errors from session operations.
+#[derive(Debug, Error)]
+pub enum SessionError {
+    #[error("cannot read the drive TOC: {0}")]
+    Toc(String),
+    #[error("a rip is already running — finish or close it before starting another")]
+    Busy,
+    #[error("this rip is still preparing (filling metadata/art) — wait for it to be ready")]
+    Preparing,
+    #[error("no tab for disc '{0}'")]
+    UnknownDisc(String),
+}
+
+/// Errors from settings edits.
+#[derive(Debug)]
+pub enum SettingsError {
+    /// A key/value was invalid (one message per bad edit).
+    Invalid(Vec<String>),
+    /// The disc tab was not found.
+    UnknownDisc(String),
+    /// The rc file could not be written (global edits only).
+    Rc(String),
+}
+
+/// One rip = one web-UI tab.
+#[derive(Debug)]
+pub struct RipTab {
+    /// MusicBrainz disc id (the dedup key).
+    pub disc_id: String,
+    /// The disc's TOC (read from the drive when the tab was added).
+    pub toc: Toc,
+    /// Transient options, seeded from the global config at creation; edits
+    /// here do not touch the rc.
+    pub opts: Mutex<Options>,
+    /// The metadata query result (filled during the fill stage); drives the
+    /// album-dir naming, the tags, and the alongside-the-tracks form file.
+    pub query_result: Mutex<Option<MetadataResult>>,
+    /// Fetched cover-art files (filled during the fill stage); saved
+    /// alongside the tracks with the `artifacts_with_tracks` layout.
+    pub art_files: Mutex<Vec<FetchedArt>>,
+    /// Shared cover-art state: seeded during fill, embedded by the pipeline,
+    /// and served at `GET /cover?disc=`. Shared with the pipeline so a
+    /// runtime art refresh updates what is served.
+    pub art: Arc<Mutex<Option<AlbumArt>>>,
+    /// Lifecycle state.
+    pub state: Mutex<RipState>,
+    /// Status stream (the pipeline emits snapshots; the web subscribes per
+    /// tab). Created with the tab so the SSE endpoint always has a sender to
+    /// subscribe to (silent until the rip runs).
+    pub status_tx: broadcast::Sender<StatusSnapshot>,
+    /// The latest snapshot (so `/api/status?disc=` answers clients connecting
+    /// mid-run or after completion), kept current by a tracker task.
+    pub latest: Arc<Mutex<Option<StatusSnapshot>>>,
+    /// Control channel for the running rip (created at start; `None` before).
+    pub control_tx: Mutex<Option<mpsc::UnboundedSender<Control>>>,
+    /// The tab's background task (fill or rip), for cancellation on close.
+    pub handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl RipTab {
+    fn new(toc: Toc, global: Options) -> Self {
+        let (status_tx, _) = broadcast::channel(64);
+        let disc_id = discid::from_toc(&toc).musicbrainz;
+        Self {
+            disc_id,
+            toc,
+            // seeded from the global config at creation (transient thereafter)
+            opts: Mutex::new(global),
+            query_result: Mutex::new(None),
+            art_files: Mutex::new(Vec::new()),
+            art: Arc::new(Mutex::new(None)),
+            state: Mutex::new(RipState::Filling),
+            status_tx,
+            latest: Arc::new(Mutex::new(None)),
+            control_tx: Mutex::new(None),
+            handle: Mutex::new(None),
+        }
+    }
+
+    /// The matched release, if the fill stage found one.
+    pub fn release(&self) -> Option<crate::metadata::Release> {
+        self.query_result
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|r| r.releases.first().cloned())
+    }
+
+    /// A short label for the tab bar (album — artist, or the disc id).
+    pub fn label(&self) -> String {
+        match self.release() {
+            Some(r) if !r.album.is_empty() => {
+                if r.artist.is_empty() {
+                    r.album
+                } else {
+                    format!("{} — {}", r.album, r.artist)
+                }
+            }
+            _ => self.disc_id.clone(),
+        }
+    }
+}
+
+/// A tab as rendered in the web UI's tab bar.
+#[derive(serde::Serialize)]
+pub struct TabInfo {
+    pub disc_id: String,
+    pub state: RipState,
+    pub label: String,
+    pub track_count: usize,
+}
+
+/// Owns the global config and the rip tabs; the web UI drives it.
+pub struct SessionManager {
+    global: Mutex<Options>,
+    rc_path: PathBuf,
+    tabs: Mutex<Vec<Arc<RipTab>>>,
+}
+
+impl SessionManager {
+    /// A new session: `global` is the default config (seeded into every tab at
+    /// creation), `rc_path` is the user rc that global edits persist to.
+    pub fn new(global: Options, rc_path: PathBuf) -> Self {
+        Self {
+            global: Mutex::new(global),
+            rc_path,
+            tabs: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Add a tab for the disc in `toc`. Dedups by disc id: if a tab for this
+    /// disc already exists, returns it (the UI selects it); otherwise creates
+    /// one (seeded from the global config) and kicks off the fill stage.
+    pub fn add_tab(&self, toc: Toc) -> Result<Arc<RipTab>, SessionError> {
+        let disc_id = discid::from_toc(&toc).musicbrainz;
+        let mut tabs = self.tabs.lock().unwrap();
+        if let Some(tab) = tabs.iter().find(|t| t.disc_id == disc_id) {
+            return Ok(tab.clone()); // dedup: select the existing tab
+        }
+        let global = self.global.lock().unwrap().clone();
+        let tab = Arc::new(RipTab::new(toc, global));
+        tabs.push(tab.clone());
+        drop(tabs);
+        // keep the latest snapshot fresh for /api/status (independent of any
+        // SSE client); the task ends when the tab is closed (status_tx drops)
+        let mut rx = tab.status_tx.subscribe();
+        let latest = tab.latest.clone();
+        tokio::spawn(async move {
+            while let Ok(snap) = rx.recv().await {
+                *latest.lock().unwrap() = Some(snap);
+            }
+        });
+        // the fill stage (metadata + art) runs in the background; its handle
+        // is stored so close() can cancel it
+        let fill = tokio::spawn(Self::fill(tab.clone()));
+        *tab.handle.lock().unwrap() = Some(fill);
+        Ok(tab)
+    }
+
+    /// Read the drive's TOC and add a tab for it (the `+` button).
+    pub async fn add_from_device(&self) -> Result<Arc<RipTab>, SessionError> {
+        let device = self.global.lock().unwrap().device.clone();
+        let toc = tokio::task::spawn_blocking(move || toc::read_device_toc(&device))
+            .await
+            .map_err(|e| SessionError::Toc(e.to_string()))?
+            .map_err(|e| SessionError::Toc(e.to_string()))?;
+        self.add_tab(toc)
+    }
+
+    /// Start the rip for `disc_id`. Gates on one active rip at a time: the tab
+    /// must be startable (Ready/Finished/Failed) and no other tab may be
+    /// running/paused. Sets the tab Running and spawns the rip task.
+    pub fn start(&self, disc_id: &str) -> Result<Arc<RipTab>, SessionError> {
+        let tab = self.find(disc_id)?;
+        {
+            let state = *tab.state.lock().unwrap();
+            match state {
+                RipState::Running | RipState::Paused => return Err(SessionError::Busy),
+                RipState::Filling => return Err(SessionError::Preparing),
+                RipState::Ready | RipState::Finished | RipState::Failed => {}
+            }
+        }
+        // one active rip at a time (sequential): no other tab may be active
+        {
+            let tabs = self.tabs.lock().unwrap();
+            if tabs
+                .iter()
+                .any(|t| !Arc::ptr_eq(t, &tab) && t.state.lock().unwrap().is_active())
+            {
+                return Err(SessionError::Busy);
+            }
+        }
+        // a fresh control channel per rip (the old one, if any, is replaced so
+        // the previous rip's control handler winds down)
+        let (control_tx, control_rx) = mpsc::unbounded_channel::<Control>();
+        *tab.control_tx.lock().unwrap() = Some(control_tx);
+        // clone what the rip task needs; the tab keeps its own copies for
+        // display / re-rip
+        let toc = tab.toc.clone();
+        let opts = tab.opts.lock().unwrap().clone();
+        let query_result = tab.query_result.lock().unwrap().clone();
+        let art_files = tab.art_files.lock().unwrap().clone();
+        let art = tab.art.clone();
+        let status_tx = tab.status_tx.clone();
+        // mark Running synchronously so the UI sees it immediately
+        *tab.state.lock().unwrap() = RipState::Running;
+        let tab_for_task = tab.clone();
+        let handle = tokio::spawn(async move {
+            run_rip(tab_for_task, toc, opts, query_result, art_files, art, status_tx, control_rx)
+                .await;
+        });
+        *tab.handle.lock().unwrap() = Some(handle);
+        Ok(tab)
+    }
+
+    /// Close the tab for `disc_id`, cancelling any in-flight fill/rip task.
+    pub fn close(&self, disc_id: &str) -> Result<(), SessionError> {
+        let mut tabs = self.tabs.lock().unwrap();
+        let pos = tabs
+            .iter()
+            .position(|t| t.disc_id == disc_id)
+            .ok_or_else(|| SessionError::UnknownDisc(disc_id.to_string()))?;
+        let tab = tabs.remove(pos);
+        drop(tabs);
+        // cancel the background task (fill or rip) if any
+        if let Some(handle) = tab.handle.lock().unwrap().take() {
+            handle.abort();
+        }
+        Ok(())
+    }
+
+    /// Send a control command to the running rip for `disc_id`.
+    pub fn control(&self, disc_id: &str, cmd: Control) -> Result<(), SessionError> {
+        let tab = self.find(disc_id)?;
+        let guard = tab.control_tx.lock().unwrap();
+        match guard.as_ref() {
+            Some(tx) => tx
+                .send(cmd)
+                .map_err(|_| SessionError::UnknownDisc(disc_id.to_string())),
+            None => Err(SessionError::UnknownDisc(format!(
+                "{disc_id} (no active rip to control)"
+            ))),
+        }
+    }
+
+    /// Find a tab by disc id.
+    pub fn find(&self, disc_id: &str) -> Result<Arc<RipTab>, SessionError> {
+        let tabs = self.tabs.lock().unwrap();
+        tabs.iter()
+            .find(|t| t.disc_id == disc_id)
+            .cloned()
+            .ok_or_else(|| SessionError::UnknownDisc(disc_id.to_string()))
+    }
+
+    /// All tabs, for the tab bar.
+    pub fn list_tabs(&self) -> Vec<TabInfo> {
+        let tabs = self.tabs.lock().unwrap();
+        tabs.iter()
+            .map(|t| TabInfo {
+                disc_id: t.disc_id.clone(),
+                state: *t.state.lock().unwrap(),
+                label: t.label(),
+                track_count: t.toc.entries.iter().filter(|e| e.is_ripped()).count(),
+            })
+            .collect()
+    }
+
+    /// The latest status snapshot for a tab (for `/api/status?disc=`).
+    pub fn get_status(&self, disc_id: &str) -> Result<Option<StatusSnapshot>, SessionError> {
+        let tab = self.find(disc_id)?;
+        Ok(tab.latest.lock().unwrap().clone())
+    }
+
+    /// Subscribe to a tab's status stream (for the per-tab SSE endpoint).
+    pub fn subscribe(&self, disc_id: &str) -> Result<broadcast::Receiver<StatusSnapshot>, SessionError>
+    {
+        let tab = self.find(disc_id)?;
+        Ok(tab.status_tx.subscribe())
+    }
+
+    /// The cover art for a tab (for `/cover?disc=`); `None` when none was
+    /// fetched.
+    pub fn art(&self, disc_id: &str) -> Result<Option<AlbumArt>, SessionError> {
+        let tab = self.find(disc_id)?;
+        Ok(tab.art.lock().unwrap().clone())
+    }
+
+    /// Settings for a context (`None` = global, `Some` = a disc tab).
+    pub fn get_settings(
+        &self,
+        disc_id: Option<&str>,
+    ) -> Result<Map<String, Value>, SessionError> {
+        match disc_id {
+            Some(id) => {
+                let tab = self.find(id)?;
+                let opts = tab.opts.lock().unwrap();
+                Ok(settings_map(&opts, CD_EDITABLE))
+            }
+            None => {
+                let opts = self.global.lock().unwrap();
+                Ok(settings_map(&opts, EDITABLE))
+            }
+        }
+    }
+
+    /// Apply settings edits for a context. Global edits persist to the rc;
+    /// disc-tab edits are transient (seeded from the global, never written to
+    /// the rc). An invalid value rejects the whole batch without committing.
+    pub fn set_settings(
+        &self,
+        disc_id: Option<&str>,
+        edits: &HashMap<String, String>,
+    ) -> Result<Map<String, Value>, SettingsError> {
+        let keys = if disc_id.is_some() { CD_EDITABLE } else { EDITABLE };
+        // validate + apply to a copy; commit only if every edit is valid
+        let mut new_opts = match disc_id {
+            Some(id) => self.find(id).map_err(|_| SettingsError::UnknownDisc(id.to_string()))?.opts.lock().unwrap().clone(),
+            None => self.global.lock().unwrap().clone(),
+        };
+        let mut errors = Vec::new();
+        let mut applied: Vec<RcEntry> = Vec::new();
+        for (key, value) in edits {
+            if !keys.contains(&key.as_str()) {
+                errors.push(format!("unknown option '{key}'"));
+                continue;
+            }
+            match new_opts.apply_rc(&RcEntry::new(key.clone(), Some(value.clone()))) {
+                Ok(()) => applied.push(RcEntry::new(key.clone(), Some(value.clone()))),
+                Err(e) => errors.push(e),
+            }
+        }
+        if !errors.is_empty() {
+            return Err(SettingsError::Invalid(errors));
+        }
+        // persist global edits (merge into the existing rc, preserving others)
+        if disc_id.is_none()
+            && let Err(e) = persist_settings(&self.rc_path, &applied)
+        {
+            return Err(SettingsError::Rc(e.to_string()));
+        }
+        let result = settings_map(&new_opts, keys);
+        // commit
+        match disc_id {
+            Some(id) => {
+                let tab = self
+                    .find(id)
+                    .map_err(|_| SettingsError::UnknownDisc(id.to_string()))?;
+                *tab.opts.lock().unwrap() = new_opts;
+            }
+            None => *self.global.lock().unwrap() = new_opts,
+        }
+        Ok(result)
+    }
+
+    /// The fill stage: query metadata (cache-first) and fetch cover art (per
+    /// the tab's options), seeding the tab's release + art. Best-effort — a
+    /// failed query leaves the tab ready to start with working names.
+    async fn fill(tab: Arc<RipTab>) {
+        let (server, fetch_albumart, discogs_token) = {
+            let opts = tab.opts.lock().unwrap();
+            (
+                opts.server.clone(),
+                opts.fetch_albumart,
+                opts.discogs_token.clone(),
+            )
+        };
+        let ids = discid::from_toc(&tab.toc);
+        let cache = metadata::Cache::xdg();
+        if let Ok(result) = metadata::query(server, &ids, &tab.toc, &cache, false).await
+            && let Some(release) = result.releases.first()
+        {
+            let mut art_files = Vec::new();
+            if fetch_albumart {
+                art_files = albumart::fetch_cover_art_files(release, &discogs_token)
+                    .await
+                    .unwrap_or_default();
+            }
+            // seed the shared art with the first (best) file
+            if let Some(first) = art_files.first() {
+                *tab.art.lock().unwrap() = Some(first.art.clone());
+            }
+            *tab.query_result.lock().unwrap() = Some(result);
+            *tab.art_files.lock().unwrap() = art_files;
+        }
+        // fill done: ready to start (even if the query found nothing)
+        *tab.state.lock().unwrap() = RipState::Ready;
+    }
+}
+
+/// The rip task: finalize the workdir (scratch → album dir), save the
+/// alongside-the-tracks artifacts, then run the pipeline. Marks the tab
+/// Finished (or Failed on a fatal pipeline error) when done.
+#[allow(clippy::too_many_arguments)]
+async fn run_rip(
+    tab: Arc<RipTab>,
+    toc: Toc,
+    opts: Options,
+    query_result: Option<MetadataResult>,
+    art_files: Vec<FetchedArt>,
+    art: Arc<Mutex<Option<AlbumArt>>>,
+    status_tx: broadcast::Sender<StatusSnapshot>,
+    control_rx: mpsc::UnboundedReceiver<Control>,
+) {
+    let ids = discid::from_toc(&toc);
+    // finalize the workdir: a fresh scratch dir is renamed to the album dir
+    // (`<root>/<dir_template>`) once the release is known
+    let wd = match workdir::find_or_create(&toc, &opts) {
+        Ok(wd) => wd,
+        Err(_) => {
+            *tab.state.lock().unwrap() = RipState::Failed;
+            return;
+        }
+    };
+    let release = query_result.as_ref().and_then(|r| r.releases.first().cloned());
+    let out_dir = if wd.created && opts.artifacts_with_tracks {
+        match &release {
+            Some(rel) => workdir::rename_to_template(&opts.workdir, &wd.path, &opts, rel)
+                .unwrap_or_else(|_| wd.path.clone()),
+            None => wd.path.clone(),
+        }
+    } else {
+        wd.path.clone()
+    };
+    // alongside-the-tracks artifacts (the original's layout)
+    if opts.artifacts_with_tracks && let Some(result) = &query_result {
+        let stem = match opts.server {
+            crate::config::MetadataServer::Musicbrainz => "jack.musicbrainz",
+            _ => "jack.freedb",
+        };
+        let _ = metadata::write_form_file(&out_dir, stem, &ids.musicbrainz, result);
+        if !art_files.is_empty() {
+            let _ = albumart::save_art_files(&out_dir, &art_files);
+        }
+    }
+    // build + run the pipeline
+    let mut pipe = Pipeline::new(&toc, &opts, &out_dir)
+        .with_status_sender(status_tx)
+        .with_shared_art(art);
+    if let Some(rel) = &release {
+        pipe = pipe.with_release(rel.clone());
+        // embed the first fetched file (CAA preferred, as the original does)
+        if let Some(first) = art_files.first() {
+            pipe = pipe.with_album_art(first.art.clone());
+        }
+    }
+    pipe = pipe.with_control(control_rx);
+    match pipe.run().await {
+        Ok(_) => *tab.state.lock().unwrap() = RipState::Finished,
+        Err(_) => *tab.state.lock().unwrap() = RipState::Failed,
+    }
+}
+
+/// Build the settings JSON object (the given keys → current values).
+fn settings_map(opts: &Options, keys: &[&str]) -> Map<String, Value> {
+    let mut map = Map::new();
+    for key in keys {
+        if let Some(value) = opts.get(key) {
+            map.insert((*key).to_string(), Value::String(value));
+        }
+    }
+    map
+}
+
+/// Merge edited entries into the existing rc file (creating it if absent),
+/// preserving any other entries already present.
+fn persist_settings(rc_path: &PathBuf, edits: &[RcEntry]) -> Result<(), crate::config::ConfigError> {
+    let mut entries = std::fs::read_to_string(rc_path)
+        .map(|text| crate::config::parse_rc(&text).entries)
+        .unwrap_or_default();
+    for edit in edits {
+        match entries.iter_mut().find(|e| e.key == edit.key) {
+            Some(e) => e.value = edit.value.clone(),
+            None => entries.push(edit.clone()),
+        }
+    }
+    crate::config::write_rc(rc_path, &entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_toc() -> Toc {
+        // `cdparanoia -Q` table: per track "N. length begin" (the [MM:SS.cc]
+        // annotations are ignored by the parser)
+        toc::parse_cdparanoia_toc(
+            r#"cdparanoia III release 10.2 (September 11, 2008)
+
+  1. 19431 0
+  2. 15282 19431
+  3. 13428 34713
+"#,
+        )
+        .unwrap()
+    }
+
+    fn temp_workdir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("jackrs-session-{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn session(name: &str) -> (SessionManager, PathBuf) {
+        let wd = temp_workdir(name);
+        let mut opts = Options::default();
+        opts.workdir = wd.clone();
+        opts.search = vec![wd.display().to_string()];
+        let rc = wd.join("jack4rc");
+        (SessionManager::new(opts, rc.clone()), wd)
+    }
+
+    #[tokio::test]
+    async fn add_tab_dedups_by_disc_id() {
+        let (session, wd) = session("dedup");
+        let toc = sample_toc();
+        let t1 = session.add_tab(toc.clone()).unwrap();
+        let t2 = session.add_tab(toc.clone()).unwrap(); // same disc
+        assert!(Arc::ptr_eq(&t1, &t2), "same disc id must select the same tab");
+        assert_eq!(session.list_tabs().len(), 1);
+        // a different TOC adds a second tab
+        let other = toc::Toc {
+            entries: vec![crate::toc::TocEntry {
+                number: 1,
+                track_type: crate::toc::TrackType::Audio,
+                copy: true,
+                preemphasis: false,
+                channels: 2,
+                media: crate::toc::Media::Cd,
+                image_name: None,
+                image_offset: 0,
+                start: 0,
+                length: 1500,
+                pregap: 0,
+                mcn: None,
+                isrc: None,
+            }],
+            end_pos: 1500,
+        };
+        let t3 = session.add_tab(other).unwrap();
+        assert_ne!(t1.disc_id, t3.disc_id);
+        assert_eq!(session.list_tabs().len(), 2);
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
+    async fn tab_opts_seeded_from_global() {
+        let (_, wd) = session("seed");
+        let mut global = Options::default();
+        global.encoder_name = "flac".into();
+        // rebuild the session with a known global
+        let session = SessionManager::new(global, wd.join("jack4rc"));
+        let tab = session.add_tab(sample_toc()).unwrap();
+        let opts = tab.opts.lock().unwrap();
+        assert_eq!(opts.encoder_name, "flac", "tab opts seed from the global");
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
+    async fn start_is_gated_to_one_active_rip() {
+        let (session, wd) = session("gate");
+        let toc1 = sample_toc();
+        let tab1 = session.add_tab(toc1.clone()).unwrap();
+        let tab2 = session.add_tab(other_toc()).unwrap();
+        // mark both ready (skip the async fill for the test)
+        *tab1.state.lock().unwrap() = RipState::Ready;
+        *tab2.state.lock().unwrap() = RipState::Ready;
+        // start the first → Running
+        session.start(&tab1.disc_id).unwrap();
+        assert_eq!(*tab1.state.lock().unwrap(), RipState::Running);
+        // starting the second while the first is active → Busy
+        let err = session.start(&tab2.disc_id).unwrap_err();
+        assert!(matches!(err, SessionError::Busy), "got {err:?}");
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
+    async fn start_rejects_while_filling() {
+        let (session, wd) = session("filling");
+        let tab = session.add_tab(sample_toc()).unwrap();
+        // a fresh tab is Filling; starting it is rejected
+        let err = session.start(&tab.disc_id).unwrap_err();
+        assert!(matches!(err, SessionError::Preparing), "got {err:?}");
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
+    async fn close_removes_the_tab_and_cancels() {
+        let (session, wd) = session("close");
+        let tab = session.add_tab(sample_toc()).unwrap();
+        let disc = tab.disc_id.clone();
+        assert_eq!(session.list_tabs().len(), 1);
+        session.close(&disc).unwrap();
+        assert_eq!(session.list_tabs().len(), 0);
+        // closing an unknown disc errors
+        assert!(matches!(
+            session.close(&disc).unwrap_err(),
+            SessionError::UnknownDisc(_)
+        ));
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
+    async fn control_routes_to_the_active_rip() {
+        let (session, wd) = session("control");
+        let tab = session.add_tab(sample_toc()).unwrap();
+        *tab.state.lock().unwrap() = RipState::Ready;
+        // before start there is no control channel
+        assert!(session.control(&tab.disc_id, Control::Pause).is_err());
+        session.start(&tab.disc_id).unwrap();
+        // once running, control routes to the rip's channel
+        assert!(session.control(&tab.disc_id, Control::Pause).is_ok());
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
+    async fn global_settings_persist_and_tab_settings_are_transient() {
+        let (session, wd) = session("settings");
+        let tab = session.add_tab(sample_toc()).unwrap();
+        // global edit persists to the rc
+        let mut edits = HashMap::new();
+        edits.insert("encoder_name".to_string(), "flac".to_string());
+        session.set_settings(None, &edits).unwrap();
+        let rc_text = std::fs::read_to_string(wd.join("jack4rc")).unwrap();
+        assert!(rc_text.contains("encoder_name: flac"), "global edit persisted");
+        // tab edit is transient (not written to the rc)
+        let mut tab_edits = HashMap::new();
+        tab_edits.insert("quality".to_string(), "8".to_string());
+        let map = session
+            .set_settings(Some(&tab.disc_id), &tab_edits)
+            .unwrap();
+        assert_eq!(map.get("quality").unwrap(), "8");
+        let rc_text2 = std::fs::read_to_string(wd.join("jack4rc")).unwrap();
+        assert!(!rc_text2.contains("quality"), "tab edit must not touch the rc");
+        // an invalid value rejects the batch
+        let mut bad = HashMap::new();
+        bad.insert("quality".to_string(), "99".to_string()); // out of range
+        assert!(matches!(
+            session.set_settings(None, &bad).unwrap_err(),
+            SettingsError::Invalid(_)
+        ));
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    fn other_toc() -> Toc {
+        Toc {
+            entries: vec![crate::toc::TocEntry {
+                number: 1,
+                track_type: crate::toc::TrackType::Audio,
+                copy: true,
+                preemphasis: false,
+                channels: 2,
+                media: crate::toc::Media::Cd,
+                image_name: None,
+                image_offset: 0,
+                start: 0,
+                length: 2000,
+                pregap: 0,
+                mcn: None,
+                isrc: None,
+            }],
+            end_pos: 2000,
+        }
+    }
+}

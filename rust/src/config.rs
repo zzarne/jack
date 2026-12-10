@@ -290,6 +290,13 @@ pub struct Cli {
     #[arg(long)]
     pub serve: Option<String>,
 
+    /// With --serve, start the first rip immediately instead of booting idle:
+    /// read the drive's TOC and begin ripping without waiting for a Start.
+    /// Transient (serve-mode behavior): not written to the rc by `--save`
+    /// [default: false]
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub start_now: Option<bool>,
+
     // -- misc --
     /// Show debug information [default: false]
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
@@ -616,6 +623,10 @@ pub struct Options {
     // user interfaces
     pub terminal: TerminalBackend,
     pub serve: Option<String>,
+    /// Serve-mode behavior: with `--serve`, start the first rip immediately
+    /// (read the drive's TOC and begin) instead of booting idle. Transient —
+    /// not persisted to rc by `--save`.
+    pub start_now: bool,
     // misc
     pub debug: bool,
     pub force: bool,
@@ -671,6 +682,7 @@ impl Default for Options {
             refresh_metadata: false,
             terminal: TerminalBackend::default(),
             serve: None,
+            start_now: false,
             debug: false,
             force: false,
             overwrite: false,
@@ -823,6 +835,7 @@ impl Options {
                     .map_err(|e| format!("option '{key}': {e}"))?
             }
             "serve" => self.serve = Some(need_value(key, value)?.to_string()),
+            "start_now" => self.start_now = need_bool(key, value)?,
             "debug" => self.debug = need_bool(key, value)?,
             "force" => self.force = need_bool(key, value)?,
             "overwrite" => self.overwrite = need_bool(key, value)?,
@@ -955,6 +968,9 @@ impl Options {
         }
         if cli.serve.is_some() {
             self.serve = cli.serve.clone();
+        }
+        if let Some(v) = cli.start_now {
+            self.start_now = v;
         }
         if let Some(v) = cli.debug {
             self.debug = v;
@@ -1437,6 +1453,37 @@ quality: 7
             .apply_rc(&RcEntry::new("refresh_metadata", Some("true".into())))
             .is_ok());
         assert!(opts.refresh_metadata);
+    }
+
+    #[test]
+    fn start_now_flag_and_not_persisted() {
+        // --start-now begins the first rip immediately with --serve
+        let cli = Cli::parse_from(["jack", "--start-now"]);
+        let (opts, warnings) = Options::from_parts(&cli, &[], &[]);
+        assert!(warnings.is_empty());
+        assert!(opts.start_now);
+        // default is off (serve boots idle)
+        let cli = Cli::parse_from(["jack"]);
+        let (opts, _) = Options::from_parts(&cli, &[], &[]);
+        assert!(!opts.start_now);
+        // transient: `--save` (rc_entries) omits it
+        let opts = Options {
+            start_now: true,
+            ..Default::default()
+        };
+        assert!(
+            !opts
+                .rc_entries()
+                .iter()
+                .any(|e| e.key == "start_now"),
+            "start_now should not be persisted to rc"
+        );
+        // but still accepted as a startup hint from rc / --set
+        let mut opts = Options::default();
+        assert!(opts
+            .apply_rc(&RcEntry::new("start_now", Some("true".into())))
+            .is_ok());
+        assert!(opts.start_now);
     }
 
     #[test]

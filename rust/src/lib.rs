@@ -19,6 +19,7 @@ pub mod metadata;
 pub mod naming;
 pub mod pipeline;
 pub mod progress;
+pub mod session;
 pub mod tagging;
 pub mod todo;
 pub mod toc;
