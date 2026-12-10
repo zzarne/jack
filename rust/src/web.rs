@@ -13,6 +13,8 @@
 //! - `GET /api/settings` / `POST /api/settings` read and update the ripping
 //!   settings; edits are validated with the same [`Options::apply_rc`] used by
 //!   the rc files and persisted to the user rc (merging, not clobbering).
+//! - `POST /api/control` with `{"action": "pause"|"resume"}` steers the running
+//!   pipeline (mirrors the curses control keys) via the shared control channel.
 //!
 //! Bind failures surface synchronously from [`spawn`]; serve errors are logged
 //! by the background task.
@@ -26,7 +28,7 @@ use axum::extract::State;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, Json};
 use axum::http::StatusCode;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Router;
 use serde_json::{json, Map, Value};
 use tokio::sync::broadcast;
@@ -34,7 +36,7 @@ use tokio_stream::{StreamExt, wrappers::BroadcastStream};
 
 use crate::albumart::AlbumArt;
 use crate::config::{Options, RcEntry};
-use crate::pipeline::StatusSnapshot;
+use crate::pipeline::{Control, StatusSnapshot};
 
 /// The editable ripping/encoding settings exposed by the web UI (rc keys).
 const EDITABLE: &[&str] = &[
@@ -71,6 +73,9 @@ pub struct WebState {
     /// Latest status snapshot, kept current by [`track_latest`] so
     /// `GET /api/status` can serve it to clients connecting at any time.
     latest: Mutex<Option<StatusSnapshot>>,
+    /// Pipeline control sender so the web page can pause/resume the rip
+    /// (a clone of the channel the curses UI also sends over).
+    control_tx: tokio::sync::mpsc::UnboundedSender<Control>,
 }
 
 /// Parse `[ip:]port` into a [`SocketAddr`].
@@ -106,6 +111,7 @@ pub fn spawn(
     rc_path: PathBuf,
     opts: Options,
     album_art: Option<AlbumArt>,
+    control_tx: tokio::sync::mpsc::UnboundedSender<Control>,
 ) -> std::io::Result<tokio::task::JoinHandle<()>> {
     let listener = std::net::TcpListener::bind(addr)?;
     listener.set_nonblocking(true)?;
@@ -117,6 +123,7 @@ pub fn spawn(
         opts: Mutex::new(opts),
         album_art,
         latest: Mutex::new(None),
+        control_tx,
     });
     // Keep the latest snapshot available for clients connecting after the
     // pipeline has started (or already finished); the SSE stream alone only
@@ -130,6 +137,7 @@ pub fn spawn(
         .route("/events", get(events))
         .route("/cover", get(cover))
         .route("/api/status", get(get_status))
+        .route("/api/control", post(post_control))
         .route(
             "/api/settings",
             get(get_settings).post(post_settings),
@@ -257,6 +265,35 @@ async fn post_settings(
     Ok(Json(json!({ "ok": true, "settings": settings })))
 }
 
+/// Pipeline control from the web page: `{"action": "pause"|"resume"}` sends
+/// the matching [`Control`] command to the pipeline (mirrors the curses keys).
+async fn post_control(
+    State(state): State<std::sync::Arc<WebState>>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let action = body.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    let cmd = match action {
+        "pause" => Control::Pause,
+        "resume" => Control::Resume,
+        _ => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "errors": ["action must be 'pause' or 'resume'"] })),
+            ))
+        }
+    };
+    state
+        .control_tx
+        .send(cmd)
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "errors": [format!("send: {e}")] })),
+            )
+        })?;
+    Ok(Json(json!({ "ok": true, "action": action })))
+}
+
 /// Build the settings JSON object (editable keys → current values).
 fn settings_map(opts: &Options) -> Map<String, Value> {
     let mut map = Map::new();
@@ -306,6 +343,7 @@ td, th { padding: .3rem .5rem; border-bottom: 1px solid #333; text-align: left; 
 .pulse { animation: pulse 1.2s infinite; }
 @keyframes pulse { 50% { opacity: .5; } }
 #sum { color: #999; }
+.controls { margin: .6rem 0; }
 #cover { display: none; max-width: 300px; max-height: 300px; border-radius: .3rem;
          margin: 1rem 0; }
 form { display: grid; grid-template-columns: max-content 1fr; gap: .4rem .8rem;
@@ -323,6 +361,7 @@ button { background: #1d4d8f; color: #fff; border: 0; padding: .4rem .8rem;
 <body>
 <h1 id="hdr">jack</h1>
 <div id="sum"></div>
+<div class="controls"><button id="btn-control" type="button">Pause</button></div>
 <img id="cover" src="/cover" alt="cover art" onload="this.style.display='block'">
 <table>
 <thead><tr><th>#</th><th>track</th><th>DAE</th><th>ENC</th></tr></thead>
@@ -407,6 +446,24 @@ function render(s) {
     'DAE ' + dae + '/' + s.tracks.length + ' · ENC ' + enc + '/' + s.tracks.length +
     ' · errors ' + err;
 }
+
+// pause/resume toggle (mirrors the curses control keys)
+let paused = false;
+const btnControl = document.getElementById('btn-control');
+btnControl.addEventListener('click', async () => {
+  const action = paused ? 'resume' : 'pause';
+  try {
+    const res = await fetch('/api/control', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action }),
+    });
+    if (res.ok) {
+      paused = !paused;
+      btnControl.textContent = paused ? 'Resume' : 'Pause';
+    }
+  } catch (err) { /* keep current state on network error */ }
+});
 
 // settings form: prefill from the server, submit edits back
 fetch('/api/settings').then(r => r.json()).then(s => {
@@ -536,12 +593,14 @@ mod tests {
     async fn status_endpoint_serves_latest_snapshot() {
         let (tx, rx) = broadcast::channel(4);
         let send_tx = tx.clone();
+        let (control_tx, _control_rx) = tokio::sync::mpsc::unbounded_channel();
         let state = std::sync::Arc::new(WebState {
             status_tx: tx,
             rc_path: PathBuf::from("/tmp/jackrs-web-status-test"),
             opts: Mutex::new(Options::default()),
             album_art: None,
             latest: Mutex::new(None),
+            control_tx,
         });
         // nothing streamed yet → null
         let Json(v) = get_status(State(state.clone())).await;
@@ -568,6 +627,37 @@ mod tests {
         .expect("snapshot not stored within 2s");
         let Json(v) = get_status(State(state.clone())).await;
         assert_eq!(v["disc_id"], "p1.STATUS");
+    }
+
+    #[tokio::test]
+    async fn control_endpoint_sends_commands() {
+        let (tx, _rx) = broadcast::channel(4);
+        let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel();
+        let state = std::sync::Arc::new(WebState {
+            status_tx: tx,
+            rc_path: PathBuf::from("/tmp/jackrs-web-control-test"),
+            opts: Mutex::new(Options::default()),
+            album_art: None,
+            latest: Mutex::new(None),
+            control_tx,
+        });
+        // pause → Control::Pause reaches the pipeline
+        let Json(v) = post_control(State(state.clone()), Json(json!({ "action": "pause" })))
+            .await
+            .unwrap();
+        assert_eq!(v["action"], "pause");
+        assert!(matches!(control_rx.recv().await.unwrap(), Control::Pause));
+        // resume → Control::Resume
+        let Json(v) = post_control(State(state.clone()), Json(json!({ "action": "resume" })))
+            .await
+            .unwrap();
+        assert_eq!(v["action"], "resume");
+        assert!(matches!(control_rx.recv().await.unwrap(), Control::Resume));
+        // unknown action → 400
+        match post_control(State(state.clone()), Json(json!({ "action": "skip" }))).await {
+            Err((status, _)) => assert_eq!(status, StatusCode::BAD_REQUEST),
+            Ok(_) => panic!("unknown action should be rejected"),
+        }
     }
 
     #[test]

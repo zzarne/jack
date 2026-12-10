@@ -110,8 +110,14 @@ async fn main() -> Result<()> {
         }
     }
 
+    // control channel for pipeline control (curses keys + web UI controls):
+    // the UIs send pause/resume/refresh, the pipeline receives them
+    let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel::<pipeline::Control>();
+    pipe = pipe.with_control(control_rx);
+
     // web UI (if --serve given): runs alongside the terminal UI; settings
-    // edits are persisted to the user rc
+    // edits are persisted to the user rc; the cloned control sender lets the
+    // web page pause/resume the pipeline too
     if let Some(spec) = &opts.serve {
         let addr = web::parse_serve_addr(spec)?;
         web::spawn(
@@ -120,13 +126,9 @@ async fn main() -> Result<()> {
             paths.user.clone(),
             opts.clone(),
             album_art,
+            control_tx.clone(),
         )?;
     }
-
-    // control channel for pipeline control keys (curses): the UI sends
-    // pause/resume/refresh, the pipeline receives them
-    let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel::<pipeline::Control>();
-    pipe = pipe.with_control(control_rx);
 
     // run the pipeline with a UI rendering live status (backend chosen by the
     // `terminal` option: auto/curses/dumb)
