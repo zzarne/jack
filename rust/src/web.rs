@@ -1,92 +1,46 @@
-//! Web UI: a minimal reactive page plus a Server-Sent-Events stream.
+//! Web UI: a multi-rip, tab-driven page over a [`SessionManager`].
 //!
-//! `--serve [ip:]port` starts an axum server that renders the same
-//! [`StatusSnapshot`] stream the terminal UIs consume:
+//! `--serve [ip:]port` starts an axum server. The session owns the global
+//! config plus a list of rip tabs (one per disc); the page renders a tab bar
+//! (a global settings tab plus one tab per disc) and drives the session:
 //!
-//! - `GET /` serves a self-contained page (inline CSS/JS, no external assets)
-//!   with the live ripping view and an editable settings form. A view toggle
-//!   switches between the structured progress view and a TUI-emulation view
-//!   (monospace, mirroring the curses layout); both render the same live
-//!   `StatusSnapshot` and the choice persists in localStorage (view-only).
-//! - `GET /events` streams JSON snapshots over SSE.
-//! - `GET /api/status` returns the latest snapshot as JSON (`null` before the
-//!   first one), so clients connecting mid-run or after completion still see
-//!   current state without waiting for the next SSE update.
-//! - `GET /cover` serves the fetched cover art (404 when none was fetched).
-//! - `GET /api/settings` / `POST /api/settings` read and update the ripping
-//!   settings; edits are validated with the same [`Options::apply_rc`] used by
-//!   the rc files and persisted to the user rc (merging, not clobbering).
-//! - `POST /api/control` with `{"action": "pause"|"resume"}` steers the running
-//!   pipeline (mirrors the curses control keys) via the shared control channel.
+//! - `GET /` serves a self-contained page (inline CSS/JS, no external assets).
+//!   The **global** tab edits the full settings set; a **disc** tab shows that
+//!   rip's live view (Progress/TUI toggle) plus its rip-relevant settings.
+//! - `GET /api/tabs` lists the tabs (tab bar); `POST /api/tabs` adds one
+//!   (reads the configured TOC source — the `+` button); `DELETE /api/tabs/{disc}`
+//!   closes one (the `x`, cancelling a current rip).
+//! - `GET /api/status?disc=` returns that tab's latest snapshot (`null` before
+//!   the first); `GET /api/events?disc=` streams snapshots over SSE.
+//! - `GET /cover?disc=` serves the tab's cover art (404 when none).
+//! - `POST /api/control` with `{"action": …, "disc": …}` steers a rip
+//!   (`start`/`pause`/`resume`/`refresh_meta`/`refresh_art`).
+//! - `GET`/`POST /api/settings` (optional `?disc=`) read/update settings; a
+//!   disc edit is transient (seeded from the global), a global edit persists to
+//!   the user rc (merging, not clobbering).
 //!
 //! Bind failures surface synchronously from [`spawn`]; serve errors are logged
 //! by the background task.
 
 use std::collections::HashMap;
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use axum::extract::State;
+use axum::extract::{Path, Query, State};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, Json};
 use axum::http::StatusCode;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::Router;
-use serde_json::{json, Map, Value};
-use tokio::sync::broadcast;
+use serde_json::{json, Value};
 use tokio_stream::{StreamExt, wrappers::BroadcastStream};
 
-use crate::albumart::AlbumArt;
-use crate::config::{Options, RcEntry};
-use crate::pipeline::{Control, StatusSnapshot};
+use crate::pipeline::Control;
+use crate::session::{SessionError, SessionManager, SettingsError};
 
-/// The editable ripping/encoding settings exposed by the web UI (rc keys).
-const EDITABLE: &[&str] = &[
-    "encoder_name",
-    "vbr",
-    "quality",
-    "bitrate",
-    "encoders",
-    "rippers",
-    "ripper_mode",
-    "read_ahead",
-    "nice",
-    "max_load",
-    "keep_wavs",
-    "only_dae",
-    "otf",
-    "create_dirs",
-    "artifacts_with_tracks",
-    "rename_fmt",
-    "dir_template",
-    "append_year",
-    "rename_fmt_va",
-    "various",
-    "unusable_chars",
-    "replacement_chars",
-    "set_tag",
-    "fetch_albumart",
-    "embed_albumart",
-    "discogs_token",
-];
-
-/// Shared state for the web server.
+/// Shared state for the web server: the session it drives.
 pub struct WebState {
-    status_tx: broadcast::Sender<StatusSnapshot>,
-    /// User rc file that settings edits are persisted to.
-    rc_path: PathBuf,
-    /// Current options; edits are applied here and persisted to `rc_path`.
-    opts: Mutex<Options>,
-    /// Shared cover-art state served at `GET /cover` (`None` → 404); shared
-    /// with the pipeline so a runtime art refresh updates what is served.
-    art: Arc<Mutex<Option<AlbumArt>>>,
-    /// Latest status snapshot, kept current by [`track_latest`] so
-    /// `GET /api/status` can serve it to clients connecting at any time.
-    latest: Mutex<Option<StatusSnapshot>>,
-    /// Pipeline control sender so the web page can pause/resume/refresh the
-    /// rip (a clone of the channel the curses UI also sends over).
-    control_tx: tokio::sync::mpsc::UnboundedSender<Control>,
+    pub session: Arc<SessionManager>,
 }
 
 /// Parse `[ip:]port` into a [`SocketAddr`].
@@ -97,8 +51,8 @@ pub struct WebState {
 pub fn parse_serve_addr(spec: &str) -> anyhow::Result<SocketAddr> {
     let (host, port_str) = match spec.rsplit_once(':') {
         Some((host, port)) if !host.is_empty() => (host, port),
-        Some((_, port)) => ("0.0.0.0", port), // ":9000"
-        None => ("0.0.0.0", spec),             // "9000"
+        Some((_, port)) => ("0.0.0.0", port), // ":2424"
+        None => ("0.0.0.0", spec),             // "2424"
     };
     let port: u16 = port_str
         .trim()
@@ -114,46 +68,20 @@ pub fn parse_serve_addr(spec: &str) -> anyhow::Result<SocketAddr> {
 
 /// Bind `addr` and spawn the web server task. Returns the join handle; the
 /// process may exit without awaiting it (the server dies with the process).
-///
-/// `art` (shared with the pipeline) is served at `GET /cover` for the page to
-/// show; a runtime art refresh updates it in place.
-pub fn spawn(
-    addr: SocketAddr,
-    status_tx: broadcast::Sender<StatusSnapshot>,
-    rc_path: PathBuf,
-    opts: Options,
-    art: Arc<Mutex<Option<AlbumArt>>>,
-    control_tx: tokio::sync::mpsc::UnboundedSender<Control>,
-) -> std::io::Result<tokio::task::JoinHandle<()>> {
+pub fn spawn(addr: SocketAddr, session: Arc<SessionManager>) -> std::io::Result<tokio::task::JoinHandle<()>> {
     let listener = std::net::TcpListener::bind(addr)?;
     listener.set_nonblocking(true)?;
     let listener = tokio::net::TcpListener::from_std(listener)?;
-    let latest_rx = status_tx.subscribe();
-    let state = Arc::new(WebState {
-        status_tx,
-        rc_path,
-        opts: Mutex::new(opts),
-        art,
-        latest: Mutex::new(None),
-        control_tx,
-    });
-    // Keep the latest snapshot available for clients connecting after the
-    // pipeline has started (or already finished); the SSE stream alone only
-    // delivers updates emitted after a client subscribes.
-    let tracker = state.clone();
-    tokio::spawn(async move {
-        track_latest(latest_rx, &tracker.latest).await;
-    });
+    let state = Arc::new(WebState { session });
     let app = Router::new()
         .route("/", get(index))
-        .route("/events", get(events))
-        .route("/cover", get(cover))
+        .route("/api/tabs", get(list_tabs).post(add_tab))
+        .route("/api/tabs/{disc}", delete(close_tab))
         .route("/api/status", get(get_status))
+        .route("/api/events", get(events))
+        .route("/cover", get(cover))
         .route("/api/control", post(post_control))
-        .route(
-            "/api/settings",
-            get(get_settings).post(post_settings),
-        )
+        .route("/api/settings", get(get_settings).post(post_settings))
         .with_state(state);
     Ok(tokio::spawn(async move {
         eprintln!("web UI: http://{addr}");
@@ -163,17 +91,94 @@ pub fn spawn(
     }))
 }
 
-/// The self-contained reactive page: live ripping view + settings form.
+/// The self-contained reactive page: tab bar + per-tab views + settings form.
 async fn index() -> Html<&'static str> {
     Html(PAGE)
 }
 
-/// Serve the fetched cover art (if any) with its MIME type; 404 when no art
-/// was fetched, so the page can simply hide the `<img>` on error. Reads the
-/// shared art state, so a runtime art refresh is reflected immediately.
-async fn cover(State(state): State<Arc<WebState>>) -> impl axum::response::IntoResponse {
-    let guard = state.art.lock().unwrap();
-    match guard.as_ref() {
+/// List the tabs (for the tab bar): disc id, lifecycle state, label, track
+/// count.
+async fn list_tabs(State(state): State<Arc<WebState>>) -> Json<Value> {
+    Json(json!(state.session.list_tabs()))
+}
+
+/// Add a tab (the `+` button): read the configured TOC source (`from_tocfile`
+/// if set, otherwise the drive) and create a disc tab (dedup by disc id). A
+/// TOC-read failure is reported as a 400.
+async fn add_tab(State(state): State<Arc<WebState>>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    match state.session.add_new_tab().await {
+        Ok(tab) => Ok(Json(json!({
+            "disc_id": tab.disc_id,
+            "label": tab.label(),
+            "state": *tab.state.lock().unwrap(),
+        }))),
+        Err(e) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "errors": [e.to_string()] })),
+        )),
+    }
+}
+
+/// Close a tab (the `x`): cancel any in-flight fill/rip and remove it.
+async fn close_tab(
+    State(state): State<Arc<WebState>>,
+    Path(disc): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    match state.session.close(&disc) {
+        Ok(()) => Ok(Json(json!({ "ok": true }))),
+        Err(e) => Err(not_found(e)),
+    }
+}
+
+/// The latest status snapshot for a tab (`?disc=`), as JSON (`null` before the
+/// first snapshot or when no disc is given).
+async fn get_status(
+    State(state): State<Arc<WebState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    match params.get("disc") {
+        Some(disc) => match state.session.get_status(disc) {
+            Ok(Some(snap)) => Ok(Json(serde_json::to_value(snap).unwrap_or(Value::Null))),
+            Ok(None) => Ok(Json(Value::Null)),
+            Err(e) => Err(not_found(e)),
+        },
+        None => Ok(Json(Value::Null)),
+    }
+}
+
+/// SSE stream of a tab's status snapshots. Each client gets a fresh receiver so
+/// connections do not compete with each other.
+async fn events(
+    State(state): State<Arc<WebState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Sse<impl tokio_stream::Stream<Item = Result<Event, std::convert::Infallible>>>, (StatusCode, Json<Value>)>
+{
+    let disc = params
+        .get("disc")
+        .ok_or_else(|| bad_request("a 'disc' query parameter is required"))?;
+    let rx = state.session.subscribe(disc).map_err(not_found)?;
+    let stream = BroadcastStream::new(rx)
+        // skip snapshots dropped because the client lagged behind
+        .filter_map(|item| item.ok())
+        .map(|snapshot| {
+            Event::default()
+                .json_data(&snapshot)
+                .unwrap_or_else(|_| Event::default().data("{}"))
+        })
+        .map(Ok);
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+/// Serve a tab's cover art (if any) with its MIME type; 404 when no art was
+/// fetched, so the page can simply hide the `<img>` on error.
+async fn cover(
+    State(state): State<Arc<WebState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> impl axum::response::IntoResponse {
+    let art = params
+        .get("disc")
+        .and_then(|d| state.session.art(d).ok().flatten());
+    match art {
         Some(art) => {
             let mime = if art.mime == "image/png" {
                 "image/png"
@@ -194,151 +199,88 @@ async fn cover(State(state): State<Arc<WebState>>) -> impl axum::response::IntoR
     }
 }
 
-/// SSE stream of status snapshots. Each client gets a fresh receiver so
-/// connections do not compete with each other.
-async fn events(
-    State(state): State<std::sync::Arc<WebState>>,
-) -> Sse<impl tokio_stream::Stream<Item = Result<Event, std::convert::Infallible>>> {
-    let rx = state.status_tx.subscribe();
-    let stream = BroadcastStream::new(rx)
-        // skip snapshots dropped because the client lagged behind
-        .filter_map(|item| item.ok())
-        .map(|snapshot| {
-            Event::default()
-                .json_data(&snapshot)
-                .unwrap_or_else(|_| Event::default().data("{}"))
-        })
-        .map(Ok);
-    Sse::new(stream).keep_alive(KeepAlive::default())
-}
-
-/// The latest status snapshot as JSON (`null` until the first snapshot is
-/// emitted), so the page can render current state immediately instead of
-/// waiting for the next SSE update.
-async fn get_status(State(state): State<std::sync::Arc<WebState>>) -> Json<Value> {
-    match state.latest.lock().unwrap().as_ref() {
-        Some(snap) => Json(serde_json::to_value(snap).unwrap_or(Value::Null)),
-        None => Json(Value::Null),
-    }
-}
-
-/// Store each snapshot from `rx` into `latest` as it arrives, so
-/// [`get_status`] can serve current state to clients connecting at any time.
-async fn track_latest(
-    mut rx: broadcast::Receiver<StatusSnapshot>,
-    latest: &Mutex<Option<StatusSnapshot>>,
-) {
-    while let Ok(snap) = rx.recv().await {
-        *latest.lock().unwrap() = Some(snap);
-    }
-}
-
-/// Current settings as a JSON object (rc key → string value).
-async fn get_settings(State(state): State<std::sync::Arc<WebState>>) -> Json<Value> {
-    let opts = state.opts.lock().unwrap();
-    Json(Value::Object(settings_map(&opts)))
-}
-
-/// Update settings from a JSON object (rc key → string value). Edits are
-/// validated with [`Options::apply_rc`] and persisted to the user rc; an
-/// invalid value rejects the whole batch (400) without changing anything.
-async fn post_settings(
-    State(state): State<std::sync::Arc<WebState>>,
-    Json(edits): Json<HashMap<String, String>>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    // validate + apply to a copy; commit only if every edit is valid
-    let mut new_opts = state.opts.lock().unwrap().clone();
-    let mut errors = Vec::new();
-    let mut applied: Vec<RcEntry> = Vec::new();
-    for (key, value) in &edits {
-        if !EDITABLE.contains(&key.as_str()) {
-            errors.push(format!("unknown option '{key}'"));
-            continue;
-        }
-        match new_opts.apply_rc(&RcEntry::new(key.clone(), Some(value.clone()))) {
-            Ok(()) => applied.push(RcEntry::new(key.clone(), Some(value.clone()))),
-            Err(e) => errors.push(e),
-        }
-    }
-    if !errors.is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "errors": errors })),
-        ));
-    }
-    // persist (merge into the existing rc, preserving other entries)
-    if let Err(e) = persist_settings(&state.rc_path, &applied) {
-        return Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "errors": [format!("rc write: {e}")] })),
-        ));
-    }
-    // commit the new options
-    let settings = Value::Object(settings_map(&new_opts));
-    *state.opts.lock().unwrap() = new_opts;
-    Ok(Json(json!({ "ok": true, "settings": settings })))
-}
-
-/// Pipeline control from the web page: `{"action": "pause"|"resume"|
-/// "refresh_meta"|"refresh_art"}` sends the matching [`Control`] command to the
-/// pipeline (mirrors the curses keys; a refresh forces a fresh query/fetch).
+/// Rip control from the page: `{"action": "start"|"pause"|"resume"|
+/// "refresh_meta"|"refresh_art", "disc": …}`. `start` spawns the tab's rip;
+/// the rest steer the running pipeline (mirroring the curses control keys).
 async fn post_control(
     State(state): State<Arc<WebState>>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let action = body.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    let disc = body.get("disc").and_then(|v| v.as_str()).unwrap_or("");
+    if disc.is_empty() {
+        return Err(bad_request("a 'disc' is required"));
+    }
     let cmd = match action {
+        "start" => {
+            state.session.start(disc).map_err(session_err)?;
+            return Ok(Json(json!({ "ok": true, "action": action })));
+        }
         "pause" => Control::Pause,
         "resume" => Control::Resume,
         "refresh_meta" => Control::RefreshMeta,
         "refresh_art" => Control::RefreshArt,
         _ => {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(json!({
-                    "errors": [
-                        "action must be 'pause', 'resume', 'refresh_meta', or 'refresh_art'"
-                    ]
-                })),
+            return Err(bad_request(
+                "action must be 'start', 'pause', 'resume', 'refresh_meta', or 'refresh_art'",
             ))
         }
     };
-    state
-        .control_tx
-        .send(cmd)
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "errors": [format!("send: {e}")] })),
-            )
-        })?;
+    state.session.control(disc, cmd).map_err(session_err)?;
     Ok(Json(json!({ "ok": true, "action": action })))
 }
 
-/// Build the settings JSON object (editable keys → current values).
-fn settings_map(opts: &Options) -> Map<String, Value> {
-    let mut map = Map::new();
-    for key in EDITABLE {
-        if let Some(value) = opts.get(key) {
-            map.insert((*key).to_string(), Value::String(value));
-        }
+/// Current settings as a JSON object (rc key → string value): the global set
+/// (no `disc`) or a disc tab's rip-relevant subset (`?disc=`).
+async fn get_settings(
+    State(state): State<Arc<WebState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    match state.session.get_settings(params.get("disc").map(|s| s.as_str())) {
+        Ok(map) => Ok(Json(Value::Object(map))),
+        Err(e) => Err(not_found(e)),
     }
-    map
 }
 
-/// Merge edited entries into the existing rc file (creating it if absent),
-/// preserving any other entries already present.
-fn persist_settings(rc_path: &PathBuf, edits: &[RcEntry]) -> Result<(), crate::config::ConfigError> {
-    let mut entries = std::fs::read_to_string(rc_path)
-        .map(|text| crate::config::parse_rc(&text).entries)
-        .unwrap_or_default();
-    for edit in edits {
-        match entries.iter_mut().find(|e| e.key == edit.key) {
-            Some(e) => e.value = edit.value.clone(),
-            None => entries.push(edit.clone()),
-        }
+/// Update settings from a JSON object (rc key → string value). A global edit is
+/// validated with [`Options::apply_rc`] and persisted to the user rc; a disc
+/// edit is transient (never written to the rc). An invalid value rejects the
+/// whole batch (400) without changing anything.
+async fn post_settings(
+    State(state): State<Arc<WebState>>,
+    Query(params): Query<HashMap<String, String>>,
+    Json(edits): Json<HashMap<String, String>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    match state.session.set_settings(params.get("disc").map(|s| s.as_str()), &edits) {
+        Ok(map) => Ok(Json(json!({ "ok": true, "settings": Value::Object(map) }))),
+        Err(SettingsError::Invalid(errors)) => Err((StatusCode::BAD_REQUEST, Json(json!({ "errors": errors })))),
+        Err(SettingsError::UnknownDisc(d)) => Err(not_found(SessionError::UnknownDisc(d))),
+        Err(SettingsError::Rc(e)) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "errors": [format!("rc write: {e}")] })),
+        )),
     }
-    crate::config::write_rc(rc_path, &entries)
+}
+
+/// A 404 JSON error from a [`SessionError`].
+fn not_found(e: SessionError) -> (StatusCode, Json<Value>) {
+    (StatusCode::NOT_FOUND, Json(json!({ "errors": [e.to_string()] })))
+}
+
+/// A 400 JSON error.
+fn bad_request(msg: &str) -> (StatusCode, Json<Value>) {
+    (StatusCode::BAD_REQUEST, Json(json!({ "errors": [msg] })))
+}
+
+/// Map a [`SessionError`] to a 409 (conflict) JSON error — the session errors
+/// are state conflicts (busy/preparing/unknown disc), not server faults.
+fn session_err(e: SessionError) -> (StatusCode, Json<Value>) {
+    let code = match e {
+        SessionError::Busy | SessionError::Preparing => StatusCode::CONFLICT,
+        SessionError::UnknownDisc(_) => StatusCode::NOT_FOUND,
+        SessionError::Toc(_) => StatusCode::BAD_REQUEST,
+    };
+    (code, Json(json!({ "errors": [e.to_string()] })))
 }
 
 /// The page markup. Kept as a const so the web slice has no template assets.
@@ -382,6 +324,7 @@ form input[type=text], form input[type=number], form select {
 form .wide { grid-column: 1 / -1; }
 button { background: #1d4d8f; color: #fff; border: 0; padding: .4rem .8rem;
          font: inherit; cursor: pointer; border-radius: .3rem; }
+button:disabled { background: #333; color: #888; cursor: default; }
 #settings-status { margin-left: .6rem; }
 .topbar { display: flex; justify-content: space-between; align-items: center;
           flex-wrap: wrap; gap: .6rem; margin-bottom: .8rem; }
@@ -397,19 +340,24 @@ button { background: #1d4d8f; color: #fff; border: 0; padding: .4rem .8rem;
 .tui-pad { background: #111; color: #ddd; padding: .4rem .6rem; white-space: pre;
           min-height: 9rem; overflow-x: auto; }
 .tui-pad .active { color: #ffd75e; }
+/* tab bar */
+#tabbar { display: flex; gap: .3rem; flex-wrap: wrap; align-items: center;
+          margin-bottom: .8rem; }
+.tab { background: #222; color: #bbb; border: 1px solid #444; padding: .3rem .7rem;
+          cursor: pointer; border-radius: .3rem; font: inherit; display: inline-flex;
+          align-items: center; gap: .45rem; }
+.tab.active { background: #1d4d8f; color: #fff; border-color: #1d4d8f; }
+.tab .tab-x { opacity: .6; font-weight: 700; }
+.tab .tab-x:hover { opacity: 1; color: #ff7b72; }
+#btn-add { background: #1d4d1d; color: #7ee787; border: 1px solid #444;
+          padding: .3rem .8rem; cursor: pointer; border-radius: .3rem; font: inherit;
+          font-weight: 700; }
 </style>
 </head>
 <body>
-<div class="topbar">
-  <div class="view-toggle" role="group" aria-label="view mode">
-    <button id="btn-view-progress" class="view-btn active" type="button">Progress</button>
-    <button id="btn-view-tui" class="view-btn" type="button">TUI</button>
-  </div>
-  <div class="controls">
-    <button id="btn-control" type="button">Pause</button>
-    <button id="btn-refresh-meta" type="button">Refresh meta</button>
-    <button id="btn-refresh-art" type="button">Refresh art</button>
-  </div>
+<div id="tabbar">
+  <button class="tab active" id="tab-global" type="button">Global</button>
+  <button id="btn-add" type="button" title="Add a rip — reads the drive's TOC">+</button>
 </div>
 
 <div id="banner" class="banner" style="display:none" role="alert">
@@ -417,22 +365,36 @@ button { background: #1d4d8f; color: #fff; border: 0; padding: .4rem .8rem;
   <button id="banner-close" type="button" aria-label="dismiss">&times;</button>
 </div>
 
-<div id="view-progress">
-  <h1 id="hdr">jack</h1>
-  <div id="sum"></div>
-  <img id="cover" src="/cover" alt="cover art" onload="this.style.display='block'">
-  <table>
-  <thead><tr><th>#</th><th>track</th><th>DAE</th><th>ENC</th></tr></thead>
-  <tbody id="tracks"></tbody>
-  </table>
-</div>
+<div id="rip-section" style="display:none">
+  <div class="topbar">
+    <div class="view-toggle" role="group" aria-label="view mode">
+      <button id="btn-view-progress" class="view-btn active" type="button">Progress</button>
+      <button id="btn-view-tui" class="view-btn" type="button">TUI</button>
+    </div>
+    <div class="controls">
+      <button id="btn-rip" type="button">Start</button>
+      <button id="btn-refresh-meta" type="button">Refresh meta</button>
+      <button id="btn-refresh-art" type="button">Refresh art</button>
+    </div>
+  </div>
 
-<div id="view-tui" style="display:none">
-  <div class="tui">
-    <div class="tui-header" id="tui-header">jack</div>
-    <div class="tui-sub" id="tui-sub"></div>
-    <div class="tui-pad" id="tui-pad"></div>
-    <div class="tui-footer" id="tui-footer"></div>
+  <div id="view-progress">
+    <h1 id="hdr">jack</h1>
+    <div id="sum"></div>
+    <img id="cover" src="" alt="cover art">
+    <table>
+    <thead><tr><th>#</th><th>track</th><th>DAE</th><th>ENC</th></tr></thead>
+    <tbody id="tracks"></tbody>
+    </table>
+  </div>
+
+  <div id="view-tui" style="display:none">
+    <div class="tui">
+      <div class="tui-header" id="tui-header">jack</div>
+      <div class="tui-sub" id="tui-sub"></div>
+      <div class="tui-pad" id="tui-pad"></div>
+      <div class="tui-footer" id="tui-footer"></div>
+    </div>
   </div>
 </div>
 
@@ -492,49 +454,173 @@ button { background: #1d4d8f; color: #fff; border: 0; padding: .4rem .8rem;
 </form>
 
 <script>
-// render current state immediately (the pipeline may have started — or
-// finished — before this page was opened), then follow live SSE updates
-fetch('/api/status').then(r => r.json()).then(s => {
-  if (s && s.tracks) render(s);
-}).catch(() => {});
-// live ripping view over SSE
-const es = new EventSource('/events');
-es.onmessage = e => render(JSON.parse(e.data));
-es.onerror = () => {
-  document.getElementById('sum').textContent += ' — stream closed';
-  es.close();
-};
-function badge(s) {
-  const b = document.createElement('span');
-  b.className = 'badge ' + s + ((s === 'reading' || s === 'encoding') ? ' pulse' : '');
-  b.textContent = s;
-  return b;
-}
-
-// view mode: 'progress' (structured table) or 'tui' (terminal emulation);
-// view-only — the toggle changes presentation, not pipeline behaviour
-let viewMode = localStorage.getItem('jack-view-mode') || 'progress';
+// --- state ---
+let selected = 'global';       // 'global' or a disc id
+let tabs = [];                 // [{disc_id, state, label, track_count}]
+let eventSource = null;        // SSE for the selected disc tab
 let lastSnapshot = null;
+let viewMode = localStorage.getItem('jack-view-mode') || 'progress';
 let spinTick = 0;
 const SPINNERS = ['|', '/', '-', '\\'];
 
-function setView(mode) {
-  viewMode = mode;
-  localStorage.setItem('jack-view-mode', mode);
-  document.getElementById('view-progress').style.display = mode === 'progress' ? '' : 'none';
-  document.getElementById('view-tui').style.display = mode === 'tui' ? '' : 'none';
-  document.getElementById('btn-view-progress').classList.toggle('active', mode === 'progress');
-  document.getElementById('btn-view-tui').classList.toggle('active', mode === 'tui');
+// --- tab bar ---
+function renderTabBar() {
+  const bar = document.getElementById('tabbar');
+  const addBtn = document.getElementById('btn-add');
+  const existing = new Map();
+  bar.querySelectorAll('.tab[data-disc]').forEach(el => existing.set(el.dataset.disc, el));
+  // drop tabs that are gone
+  for (const [disc, el] of existing) {
+    if (!tabs.find(t => t.disc_id === disc)) { el.remove(); existing.delete(disc); }
+  }
+  // add / update disc tabs (in place, to avoid flicker on poll)
+  for (const t of tabs) {
+    let btn = existing.get(t.disc_id);
+    if (!btn) {
+      btn = document.createElement('button');
+      btn.className = 'tab';
+      btn.dataset.disc = t.disc_id;
+      btn.type = 'button';
+      const label = document.createElement('span');
+      label.className = 'tab-label';
+      const x = document.createElement('span');
+      x.className = 'tab-x';
+      x.textContent = '\u00d7';
+      x.title = 'Close this rip';
+      x.addEventListener('click', ev => { ev.stopPropagation(); closeTab(t.disc_id); });
+      btn.appendChild(label);
+      btn.appendChild(x);
+      btn.addEventListener('click', () => selectTab(t.disc_id));
+      bar.insertBefore(btn, addBtn);
+    }
+    btn.querySelector('.tab-label').textContent = t.label || t.disc_id;
+    btn.classList.toggle('active', selected === t.disc_id);
+    btn.dataset.state = t.state;
+  }
+  document.getElementById('tab-global').classList.toggle('active', selected === 'global');
+  updateRipButton();
 }
-document.getElementById('btn-view-progress').addEventListener('click', () => setView('progress'));
-document.getElementById('btn-view-tui').addEventListener('click', () => setView('tui'));
-setView(viewMode); // restore the persisted view mode on load
 
-// animate the TUI footer spinner while that view is showing
-setInterval(() => {
-  spinTick++;
-  if (viewMode === 'tui' && lastSnapshot) renderTuiFooter(lastSnapshot);
-}, 150);
+function selectTab(tabId) {
+  selected = tabId;
+  renderTabBar();
+  const ripSection = document.getElementById('rip-section');
+  if (tabId === 'global') {
+    ripSection.style.display = 'none';
+    if (eventSource) { eventSource.close(); eventSource = null; }
+    loadSettings(null);
+  } else {
+    ripSection.style.display = '';
+    loadSettings(tabId);
+    loadRip(tabId);
+  }
+}
+
+async function refreshTabs() {
+  try {
+    const r = await fetch('/api/tabs');
+    tabs = await r.json();
+  } catch (e) { /* keep the previous tabs */ }
+  renderTabBar();
+}
+
+function addTab() {
+  fetch('/api/tabs', { method: 'POST' }).then(async r => {
+    const data = await r.json();
+    if (r.ok) {
+      await refreshTabs();
+      selectTab(data.disc_id);
+    } else {
+      showBanner((data.errors || ['error']).join('; '));
+    }
+  }).catch(err => showBanner(String(err)));
+}
+
+function closeTab(disc) {
+  const t = tabs.find(t => t.disc_id === disc);
+  const state = t ? t.state : 'ready';
+  // a current rip needs confirmation (it will be cancelled)
+  if ((state === 'running' || state === 'paused') &&
+      !confirm('This rip is ' + state + '. Close the tab and cancel it?')) {
+    return;
+  }
+  fetch('/api/tabs/' + encodeURIComponent(disc), { method: 'DELETE' }).then(r => {
+    if (r.ok) {
+      tabs = tabs.filter(t => t.disc_id !== disc);
+      if (selected === disc) selected = tabs.length ? tabs[0].disc_id : 'global';
+      renderTabBar();
+      selectTab(selected);
+    }
+  }).catch(() => {});
+}
+
+// --- settings ---
+function loadSettings(disc) {
+  const url = disc ? '/api/settings?disc=' + encodeURIComponent(disc) : '/api/settings';
+  fetch(url).then(r => r.json()).then(applySettings).catch(() => {});
+}
+
+function applySettings(s) {
+  for (const el of document.querySelectorAll('#settings-form [name]')) {
+    const key = el.name;
+    const show = Object.prototype.hasOwnProperty.call(s, key);
+    const label = document.querySelector('label[for="f-' + key + '"]');
+    el.style.display = show ? '' : 'none';
+    if (label) label.style.display = show ? '' : 'none';
+    if (show) {
+      if (el.type === 'checkbox') el.checked = (s[key] === 'true');
+      else el.value = s[key];
+    }
+  }
+}
+
+document.getElementById('settings-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  const status = document.getElementById('settings-status');
+  const edits = {};
+  for (const el of document.querySelectorAll('#settings-form [name]')) {
+    if (el.style.display === 'none') continue; // skip context-inapplicable fields
+    edits[el.name] = el.type === 'checkbox' ? (el.checked ? 'true' : 'false') : el.value;
+  }
+  const url = selected === 'global' ? '/api/settings'
+    : '/api/settings?disc=' + encodeURIComponent(selected);
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(edits),
+    });
+    const data = await res.json();
+    if (res.ok) {
+      status.textContent = 'saved';
+      status.style.color = '#7ee787';
+    } else {
+      status.textContent = (data.errors || ['error']).join('; ');
+      status.style.color = '#ff7b72';
+    }
+  } catch (err) {
+    status.textContent = String(err);
+    status.style.color = '#ff7b72';
+  }
+});
+
+// --- rip view (disc tabs) ---
+function loadRip(disc) {
+  if (eventSource) { eventSource.close(); eventSource = null; }
+  lastSnapshot = null;
+  // render current state immediately (the rip may have started/finished before)
+  fetch('/api/status?disc=' + encodeURIComponent(disc)).then(r => r.json()).then(s => {
+    if (s && s.tracks) render(s);
+  }).catch(() => {});
+  // cover art (hidden on error — no art fetched)
+  const cover = document.getElementById('cover');
+  cover.style.display = 'none';
+  cover.src = '/cover?disc=' + encodeURIComponent(disc);
+  // live SSE for this disc
+  eventSource = new EventSource('/api/events?disc=' + encodeURIComponent(disc));
+  eventSource.onmessage = e => render(JSON.parse(e.data));
+  eventSource.onerror = () => { /* keep the last state; the poll retries */ };
+}
 
 function render(s) {
   lastSnapshot = s;
@@ -542,6 +628,7 @@ function render(s) {
   renderTui(s);
   renderBanner(s);
 }
+
 // error banner: show `last_error` until dismissed or cleared by a success
 let dismissedError = null;
 function renderBanner(s) {
@@ -557,6 +644,41 @@ function renderBanner(s) {
     banner.style.display = 'none';
   }
 }
+function showBanner(msg) {
+  document.getElementById('banner-msg').textContent = msg;
+  document.getElementById('banner').style.display = 'flex';
+}
+document.getElementById('banner-close').addEventListener('click', () => {
+  dismissedError = lastSnapshot ? lastSnapshot.last_error : null;
+  document.getElementById('banner').style.display = 'none';
+});
+
+function badge(s) {
+  const b = document.createElement('span');
+  b.className = 'badge ' + s + ((s === 'reading' || s === 'encoding') ? ' pulse' : '');
+  b.textContent = s;
+  return b;
+}
+
+// view mode: 'progress' (structured table) or 'tui' (terminal emulation);
+// view-only — the toggle changes presentation, not pipeline behaviour
+function setView(mode) {
+  viewMode = mode;
+  localStorage.setItem('jack-view-mode', mode);
+  document.getElementById('view-progress').style.display = mode === 'progress' ? '' : 'none';
+  document.getElementById('view-tui').style.display = mode === 'tui' ? '' : 'none';
+  document.getElementById('btn-view-progress').classList.toggle('active', mode === 'progress');
+  document.getElementById('btn-view-tui').classList.toggle('active', mode === 'tui');
+}
+document.getElementById('btn-view-progress').addEventListener('click', () => setView('progress'));
+document.getElementById('btn-view-tui').addEventListener('click', () => setView('tui'));
+
+// animate the TUI footer spinner while that view is showing
+setInterval(() => {
+  spinTick++;
+  if (viewMode === 'tui' && lastSnapshot) renderTuiFooter(lastSnapshot);
+}, 150);
+
 function renderProgress(s) {
   document.getElementById('hdr').textContent = s.release
     ? s.release.artist + ' — ' + s.release.album + '  [' + s.disc_id + ']'
@@ -620,83 +742,52 @@ function renderTuiFooter(s) {
   document.getElementById('tui-footer').textContent =
     ' ' + spin + ' DAE:' + dae + '/' + s.tracks.length +
     ' ENC:' + enc + '/' + s.tracks.length +
-    ' errors:' + err + ' ' + face + (paused ? ' PAUSED' : '') +
-    '   [space] pause';
+    ' errors:' + err + ' ' + face;
 }
 
-// pause/resume toggle (mirrors the curses control keys)
-let paused = false;
-const btnControl = document.getElementById('btn-control');
-btnControl.addEventListener('click', async () => {
-  const action = paused ? 'resume' : 'pause';
-  try {
-    const res = await fetch('/api/control', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action }),
-    });
-    if (res.ok) {
-      paused = !paused;
-      btnControl.textContent = paused ? 'Resume' : 'Pause';
-    }
-  } catch (err) { /* keep current state on network error */ }
-});
-
-// refresh buttons: force a fresh metadata query / cover-art fetch (the banner
-// reflects the outcome — an error keeps the previous metadata/art)
-function sendControl(action) {
-  return fetch('/api/control', {
+// --- rip control (state machine) ---
+function ripAction(action) {
+  fetch('/api/control', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ action }),
-  });
+    body: JSON.stringify({ action, disc: selected }),
+  }).then(() => refreshTabs()).catch(() => {});
 }
-document.getElementById('btn-refresh-meta').addEventListener('click', () => {
-  sendControl('refresh_meta').catch(() => {});
-});
-document.getElementById('btn-refresh-art').addEventListener('click', () => {
-  sendControl('refresh_art').catch(() => {});
-});
-document.getElementById('banner-close').addEventListener('click', () => {
-  dismissedError = lastSnapshot ? lastSnapshot.last_error : null;
-  document.getElementById('banner').style.display = 'none';
-});
 
-// settings form: prefill from the server, submit edits back
-fetch('/api/settings').then(r => r.json()).then(s => {
-  for (const [k, v] of Object.entries(s)) {
-    const el = document.getElementById('f-' + k);
-    if (!el) continue;
-    if (el.type === 'checkbox') el.checked = (v === 'true');
-    else el.value = v;
-  }
-}).catch(() => {});
-document.getElementById('settings-form').addEventListener('submit', async e => {
-  e.preventDefault();
-  const status = document.getElementById('settings-status');
-  const edits = {};
-  for (const el of document.querySelectorAll('#settings-form [name]')) {
-    edits[el.name] = el.type === 'checkbox' ? (el.checked ? 'true' : 'false') : el.value;
-  }
-  try {
-    const res = await fetch('/api/settings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(edits),
-    });
-    const data = await res.json();
-    if (res.ok) {
-      status.textContent = 'saved';
-      status.style.color = '#7ee787';
-    } else {
-      status.textContent = (data.errors || ['error']).join('; ');
-      status.style.color = '#ff7b72';
-    }
-  } catch (err) {
-    status.textContent = String(err);
-    status.style.color = '#ff7b72';
-  }
+document.getElementById('btn-rip').addEventListener('click', () => {
+  const t = tabs.find(t => t.disc_id === selected);
+  const state = t ? t.state : 'ready';
+  let action;
+  if (state === 'running') action = 'pause';
+  else if (state === 'paused') action = 'resume';
+  else action = 'start'; // ready / finished / failed
+  ripAction(action);
 });
+document.getElementById('btn-refresh-meta').addEventListener('click', () => ripAction('refresh_meta'));
+document.getElementById('btn-refresh-art').addEventListener('click', () => ripAction('refresh_art'));
+
+// the Start/Pause/Resume button follows the selected tab's lifecycle state
+function updateRipButton() {
+  const btn = document.getElementById('btn-rip');
+  const t = tabs.find(t => t.disc_id === selected);
+  if (selected === 'global' || !t) { btn.textContent = 'Start'; btn.disabled = true; return; }
+  btn.disabled = false;
+  switch (t.state) {
+    case 'filling': btn.textContent = 'Preparing\u2026'; btn.disabled = true; break;
+    case 'ready': btn.textContent = 'Start'; break;
+    case 'running': btn.textContent = 'Pause'; break;
+    case 'paused': btn.textContent = 'Resume'; break;
+    case 'finished': btn.textContent = 'Start'; break; // re-rip
+    case 'failed': btn.textContent = 'Start'; break;   // retry
+    default: btn.textContent = 'Start';
+  }
+}
+
+// --- boot ---
+setView(viewMode); // restore the persisted view mode on load
+refreshTabs().then(() => selectTab('global'));
+// keep the tab bar fresh while backgrounds run (fill / rip transitions)
+setInterval(refreshTabs, 2000);
 </script>
 </body>
 </html>
@@ -748,6 +839,19 @@ mod tests {
     }
 
     #[test]
+    fn page_has_tab_bar_and_add() {
+        // the tab bar (global + disc tabs) and the + (add) button are present
+        assert!(PAGE.contains("id=\"tabbar\""));
+        assert!(PAGE.contains("id=\"tab-global\""));
+        assert!(PAGE.contains("id=\"btn-add\""));
+        // disc tabs carry a close (x) affordance
+        assert!(PAGE.contains("tab-x"));
+        // the tab lifecycle drives the Start/Pause/Resume button
+        assert!(PAGE.contains("id=\"btn-rip\""));
+        assert!(PAGE.contains("function updateRipButton"));
+    }
+
+    #[test]
     fn page_has_view_toggle_and_tui() {
         // the view toggle + TUI-emulation view must be present on the page
         assert!(PAGE.contains("btn-view-progress"));
@@ -778,13 +882,207 @@ mod tests {
     }
 
     #[test]
+    fn page_routes_per_disc() {
+        // status / events / cover / control / settings are disc-scoped
+        assert!(PAGE.contains("/api/status?disc="));
+        assert!(PAGE.contains("/api/events?disc="));
+        assert!(PAGE.contains("/cover?disc="));
+        assert!(PAGE.contains("/api/settings?disc="));
+        // the tabs endpoints (list / add / close)
+        assert!(PAGE.contains("/api/tabs"));
+    }
+
+    // -- endpoint tests (handlers called directly, no server) --
+    // Path/Query/State/Json/json/StatusCode/HashMap/Arc/SessionManager come
+    // from `super::*`; only these need importing:
+    use std::path::PathBuf;
+    use crate::config::Options;
+    use crate::session::RipState;
+    use crate::toc::Toc;
+
+    /// A session over a throwaway workdir, for endpoint tests.
+    fn web_session(name: &str) -> (Arc<SessionManager>, PathBuf) {
+        let wd = std::env::temp_dir().join(format!("jackrs-web-{name}"));
+        let _ = std::fs::remove_dir_all(&wd);
+        std::fs::create_dir_all(&wd).unwrap();
+        let mut opts = Options::default();
+        opts.workdir = wd.clone();
+        opts.search = vec![wd.display().to_string()];
+        (
+            Arc::new(SessionManager::new(opts, wd.join("jack4rc"))),
+            wd,
+        )
+    }
+
+    /// A minimal device-mode TOC (three audio tracks).
+    fn sample_toc() -> Toc {
+        crate::toc::parse_cdparanoia_toc(
+            r#"cdparanoia III release 10.2
+
+  1. 19431 0
+  2. 15282 19431
+  3. 13428 34713
+"#,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn control_endpoint_routes_per_disc() {
+        let (session, wd) = web_session("control");
+        let state = Arc::new(WebState {
+            session: session.clone(),
+        });
+        let tab = session.add_tab(sample_toc()).unwrap();
+        *tab.state.lock().unwrap() = RipState::Ready;
+        // start → spawns the rip (state → Running)
+        let Json(v) = post_control(
+            State(state.clone()),
+            Json(json!({ "action": "start", "disc": tab.disc_id })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(v["action"], "start");
+        assert_eq!(*tab.state.lock().unwrap(), RipState::Running);
+        // pause / resume / refresh route to the rip's control channel
+        for action in ["pause", "resume", "refresh_meta", "refresh_art"] {
+            let Json(v) = post_control(
+                State(state.clone()),
+                Json(json!({ "action": action, "disc": tab.disc_id })),
+            )
+            .await
+            .unwrap();
+            assert_eq!(v["action"], action);
+        }
+        // missing disc → 400
+        match post_control(State(state.clone()), Json(json!({ "action": "pause" }))).await {
+            Err((status, _)) => assert_eq!(status, StatusCode::BAD_REQUEST),
+            Ok(_) => panic!("missing disc should be rejected"),
+        }
+        // unknown action → 400
+        match post_control(
+            State(state.clone()),
+            Json(json!({ "action": "skip", "disc": tab.disc_id })),
+        )
+        .await
+        {
+            Err((status, _)) => assert_eq!(status, StatusCode::BAD_REQUEST),
+            Ok(_) => panic!("unknown action should be rejected"),
+        }
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
+    async fn status_endpoint_is_disc_scoped() {
+        let (session, wd) = web_session("status");
+        let state = Arc::new(WebState {
+            session: session.clone(),
+        });
+        let tab = session.add_tab(sample_toc()).unwrap();
+        // a disc with no snapshot yet → null
+        let Json(v) = get_status(
+            State(state.clone()),
+            Query([("disc".to_string(), tab.disc_id.clone())].into()),
+        )
+        .await
+        .unwrap();
+        assert!(v.is_null());
+        // an unknown disc → 404
+        match get_status(
+            State(state.clone()),
+            Query([("disc".to_string(), "p1.NOPE".to_string())].into()),
+        )
+        .await
+        {
+            Err((status, _)) => assert_eq!(status, StatusCode::NOT_FOUND),
+            Ok(_) => panic!("unknown disc should be rejected"),
+        }
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
+    async fn tabs_endpoints_list_and_close() {
+        let (session, wd) = web_session("tabs");
+        let state = Arc::new(WebState {
+            session: session.clone(),
+        });
+        let tab = session.add_tab(sample_toc()).unwrap();
+        // list → the tab appears
+        let Json(v) = list_tabs(State(state.clone())).await;
+        let arr = v.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["disc_id"], tab.disc_id);
+        // close → the tab is removed
+        let Json(v) = close_tab(
+            State(state.clone()),
+            Path(tab.disc_id.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(v["ok"], true);
+        let Json(v) = list_tabs(State(state.clone())).await;
+        assert_eq!(v.as_array().unwrap().len(), 0);
+        // closing an unknown disc → 404
+        match close_tab(State(state.clone()), Path("p1.NOPE".to_string())).await {
+            Err((status, _)) => assert_eq!(status, StatusCode::NOT_FOUND),
+            Ok(_) => panic!("unknown disc should be rejected"),
+        }
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
+    async fn settings_endpoints_global_vs_disc() {
+        let (session, wd) = web_session("settings");
+        let state = Arc::new(WebState {
+            session: session.clone(),
+        });
+        let tab = session.add_tab(sample_toc()).unwrap();
+        // global get → the full editable set
+        let Json(v) = get_settings(State(state.clone()), Query(HashMap::new())).await.unwrap();
+        assert!(v.get("encoder_name").is_some());
+        assert!(v.get("device").is_none(), "device is not web-editable");
+        // disc get → the rip-relevant subset (no device/workdir/terminal keys)
+        let Json(v) = get_settings(
+            State(state.clone()),
+            Query([("disc".to_string(), tab.disc_id.clone())].into()),
+        )
+        .await
+        .unwrap();
+        assert!(v.get("encoder_name").is_some());
+        // global post → persists; an invalid value → 400
+        let mut edits = HashMap::new();
+        edits.insert("encoder_name".to_string(), "flac".to_string());
+        let Json(v) = post_settings(
+            State(state.clone()),
+            Query(HashMap::new()),
+            Json(edits.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(v["ok"], true);
+        let mut bad = HashMap::new();
+        bad.insert("quality".to_string(), "99".to_string()); // out of range
+        match post_settings(
+            State(state.clone()),
+            Query([("disc".to_string(), tab.disc_id.clone())].into()),
+            Json(bad),
+        )
+        .await
+        {
+            Err((status, _)) => assert_eq!(status, StatusCode::BAD_REQUEST),
+            Ok(_) => panic!("invalid value should be rejected"),
+        }
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[test]
     fn snapshot_serializes_for_sse() {
         use crate::config::MetadataServer;
         use crate::metadata::Release;
         use crate::pipeline::{TrackReport, TrackStatus};
         use crate::todo::{DaeStatus, EncStatus};
 
-        let snap = StatusSnapshot {
+        let snap = crate::pipeline::StatusSnapshot {
             workdir: "/w".into(),
             disc_id: "p1.XXX".into(),
             release: Some(Release {
@@ -801,211 +1099,20 @@ mod tests {
                 number: 1,
                 name: "track_01".into(),
                 dae: DaeStatus::Reading,
-                enc: EncStatus::Queued,
+                enc: EncStatus::Pending,
                 path: None,
             }],
             last_error: None,
         };
-        let text = serde_json::to_string(&snap).unwrap();
-        assert!(text.contains("\"disc_id\":\"p1.XXX\""));
-        assert!(text.contains("\"dae\":\"reading\""));
-        assert!(text.contains("\"enc\":\"queued\""));
-        // the same shape the Report carries to the UIs
+        let json = serde_json::to_string(&snap).unwrap();
+        assert!(json.contains("\"disc_id\":\"p1.XXX\""));
+        assert!(json.contains("\"dae\":\"reading\""));
+        // the unused imports keep the test honest about the types involved
         let _ = TrackReport {
             number: 1,
             name: "track_01".into(),
             dae: DaeStatus::Done,
             enc: EncStatus::Done,
         };
-    }
-
-    #[tokio::test]
-    async fn status_endpoint_serves_latest_snapshot() {
-        let (tx, rx) = broadcast::channel(4);
-        let send_tx = tx.clone();
-        let (control_tx, _control_rx) = tokio::sync::mpsc::unbounded_channel();
-        let state = std::sync::Arc::new(WebState {
-            status_tx: tx,
-            rc_path: PathBuf::from("/tmp/jackrs-web-status-test"),
-            opts: Mutex::new(Options::default()),
-            art: Arc::new(Mutex::new(None)),
-            latest: Mutex::new(None),
-            control_tx,
-        });
-        // nothing streamed yet → null
-        let Json(v) = get_status(State(state.clone())).await;
-        assert!(v.is_null());
-        // the tracker stores each snapshot as it arrives
-        let tracker = state.clone();
-        tokio::spawn(async move {
-            track_latest(rx, &tracker.latest).await;
-        });
-        send_tx
-            .send(StatusSnapshot {
-                workdir: "/w".into(),
-                disc_id: "p1.STATUS".into(),
-                release: None,
-                tracks: vec![],
-                last_error: None,
-            })
-            .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while state.latest.lock().unwrap().is_none() {
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("snapshot not stored within 2s");
-        let Json(v) = get_status(State(state.clone())).await;
-        assert_eq!(v["disc_id"], "p1.STATUS");
-    }
-
-    #[tokio::test]
-    async fn control_endpoint_sends_commands() {
-        let (tx, _rx) = broadcast::channel(4);
-        let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel();
-        let state = std::sync::Arc::new(WebState {
-            status_tx: tx,
-            rc_path: PathBuf::from("/tmp/jackrs-web-control-test"),
-            opts: Mutex::new(Options::default()),
-            art: Arc::new(Mutex::new(None)),
-            latest: Mutex::new(None),
-            control_tx,
-        });
-        // pause → Control::Pause reaches the pipeline
-        let Json(v) = post_control(State(state.clone()), Json(json!({ "action": "pause" })))
-            .await
-            .unwrap();
-        assert_eq!(v["action"], "pause");
-        assert!(matches!(control_rx.recv().await.unwrap(), Control::Pause));
-        // resume → Control::Resume
-        let Json(v) = post_control(State(state.clone()), Json(json!({ "action": "resume" })))
-            .await
-            .unwrap();
-        assert_eq!(v["action"], "resume");
-        assert!(matches!(control_rx.recv().await.unwrap(), Control::Resume));
-        // unknown action → 400
-        match post_control(State(state.clone()), Json(json!({ "action": "skip" }))).await {
-            Err((status, _)) => assert_eq!(status, StatusCode::BAD_REQUEST),
-            Ok(_) => panic!("unknown action should be rejected"),
-        }
-    }
-
-    #[tokio::test]
-    async fn control_endpoint_refresh_actions() {
-        let (tx, _rx) = broadcast::channel(4);
-        let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel();
-        let state = Arc::new(WebState {
-            status_tx: tx,
-            rc_path: PathBuf::from("/tmp/jackrs-web-refresh-test"),
-            opts: Mutex::new(Options::default()),
-            art: Arc::new(Mutex::new(None)),
-            latest: Mutex::new(None),
-            control_tx,
-        });
-        // refresh_meta → Control::RefreshMeta reaches the pipeline
-        let Json(v) =
-            post_control(State(state.clone()), Json(json!({ "action": "refresh_meta" })))
-                .await
-                .unwrap();
-        assert_eq!(v["action"], "refresh_meta");
-        assert!(matches!(
-            control_rx.recv().await.unwrap(),
-            Control::RefreshMeta
-        ));
-        // refresh_art → Control::RefreshArt
-        let Json(v) =
-            post_control(State(state.clone()), Json(json!({ "action": "refresh_art" })))
-                .await
-                .unwrap();
-        assert_eq!(v["action"], "refresh_art");
-        assert!(matches!(
-            control_rx.recv().await.unwrap(),
-            Control::RefreshArt
-        ));
-    }
-
-    #[test]
-    fn settings_map_has_editable_keys() {
-        let opts = Options::default();
-        let map = settings_map(&opts);
-        for key in EDITABLE {
-            assert!(map.contains_key(*key), "missing editable key {key}");
-        }
-        // values are strings (rc format)
-        assert_eq!(map["encoder_name"], Value::String("oggenc".into()));
-    }
-
-    #[test]
-    fn naming_keys_validate_and_apply() {
-        // the four naming keys are exposed by the web UI ...
-        for key in ["rename_fmt_va", "various", "unusable_chars", "replacement_chars"] {
-            assert!(EDITABLE.contains(&key), "missing editable key {key}");
-        }
-        // ... and the post_settings validation path (EDITABLE filter +
-        // apply_rc) accepts representative values, retaining them
-        let mut opts = Options::default();
-        let edits = [
-            ("rename_fmt_va", "%n.%a - %t"),
-            ("various", "true"),
-            ("unusable_chars", "['/', ' ', '/\\s+/']"),
-            ("replacement_chars", "['_', '-', '_']"),
-        ];
-        for (key, value) in edits {
-            opts.apply_rc(&RcEntry::new(key.to_string(), Some(value.to_string())))
-                .unwrap_or_else(|e| panic!("apply_rc failed for {key}: {e}"));
-        }
-        assert_eq!(opts.rename_fmt_va, "%n.%a - %t");
-        assert!(opts.various);
-        assert_eq!(opts.unusable_chars, vec!["/", " ", "/\\s+/"]);
-        assert_eq!(opts.replacement_chars, vec!["_", "-", "_"]);
-    }
-
-    #[test]
-    fn persist_settings_merges_into_existing_rc() {
-        let dir = std::env::temp_dir().join(format!("jackrs-web-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let rc = dir.join("jack4rc");
-        // seed an rc with an unrelated entry that must survive
-        std::fs::write(
-            &rc,
-            "#jackrc-version:31\nripper: cdrdao\nsearch: [music]\n",
-        )
-        .unwrap();
-
-        let edits = vec![
-            RcEntry::new("encoder_name", Some("flac".into())),
-            RcEntry::new("quality", Some("7".into())),
-        ];
-        persist_settings(&rc, &edits).unwrap();
-
-        let text = std::fs::read_to_string(&rc).unwrap();
-        // edited keys present
-        assert!(text.contains("encoder_name: flac"));
-        assert!(text.contains("quality: 7"));
-        // unrelated entries preserved
-        assert!(text.contains("ripper: cdrdao"));
-        assert!(text.contains("search: [music]"));
-        // version line preserved by write_rc
-        assert!(text.contains("#jackrc-version:31"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn persist_settings_updates_existing_key() {
-        let dir = std::env::temp_dir().join(format!("jackrs-web2-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let rc = dir.join("jack4rc");
-        std::fs::write(&rc, "#jackrc-version:31\nencoder_name: oggenc\n").unwrap();
-
-        let edits = vec![RcEntry::new("encoder_name", Some("lame".into()))];
-        persist_settings(&rc, &edits).unwrap();
-
-        let text = std::fs::read_to_string(&rc).unwrap();
-        assert!(text.contains("encoder_name: lame"));
-        assert!(!text.contains("encoder_name: oggenc"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

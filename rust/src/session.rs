@@ -281,14 +281,40 @@ impl SessionManager {
         Ok(tab)
     }
 
-    /// Read the drive's TOC and add a tab for it (the `+` button).
-    pub async fn add_from_device(&self) -> Result<Arc<RipTab>, SessionError> {
-        let device = self.global.lock().unwrap().device.clone();
-        let toc = tokio::task::spawn_blocking(move || toc::read_device_toc(&device))
-            .await
-            .map_err(|e| SessionError::Toc(e.to_string()))?
-            .map_err(|e| SessionError::Toc(e.to_string()))?;
+    /// Add a tab from the configured TOC source (the `+` button): the
+    /// `from_tocfile` if set, otherwise the drive — mirroring how terminal
+    /// mode resolves the TOC.
+    pub async fn add_new_tab(&self) -> Result<Arc<RipTab>, SessionError> {
+        let (from_tocfile, device) = {
+            let opts = self.global.lock().unwrap();
+            (opts.from_tocfile.clone(), opts.device.clone())
+        };
+        let toc = if let Some(path) = from_tocfile {
+            tokio::task::spawn_blocking(move || toc::parse_cdrdao_toc(&path))
+                .await
+                .map_err(|e| SessionError::Toc(e.to_string()))?
+                .map_err(|e| SessionError::Toc(e.to_string()))?
+        } else {
+            tokio::task::spawn_blocking(move || toc::read_device_toc(&device))
+                .await
+                .map_err(|e| SessionError::Toc(e.to_string()))?
+                .map_err(|e| SessionError::Toc(e.to_string()))?
+        };
         self.add_tab(toc)
+    }
+
+    /// Wait until the tab's fill stage is done (its state leaves `Filling`), so
+    /// the rip can be started. Used by `--start-now` (auto-start the first
+    /// rip); the fill stage always completes (best-effort), so this terminates.
+    pub async fn wait_filled(&self, disc_id: &str) -> Result<(), SessionError> {
+        let tab = self.find(disc_id)?;
+        loop {
+            let state = *tab.state.lock().unwrap();
+            if state != RipState::Filling {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
     }
 
     /// Start the rip for `disc_id`. Gates on one active rip at a time: the tab
@@ -296,14 +322,14 @@ impl SessionManager {
     /// running/paused. Sets the tab Running and spawns the rip task.
     pub fn start(&self, disc_id: &str) -> Result<Arc<RipTab>, SessionError> {
         let tab = self.find(disc_id)?;
-        {
-            let state = *tab.state.lock().unwrap();
-            match state {
+        let state = {
+            let s = *tab.state.lock().unwrap();
+            match s {
                 RipState::Running | RipState::Paused => return Err(SessionError::Busy),
                 RipState::Filling => return Err(SessionError::Preparing),
-                RipState::Ready | RipState::Finished | RipState::Failed => {}
+                RipState::Ready | RipState::Finished | RipState::Failed => s,
             }
-        }
+        };
         // one active rip at a time (sequential): no other tab may be active
         {
             let tabs = self.tabs.lock().unwrap();
@@ -319,9 +345,13 @@ impl SessionManager {
         let (control_tx, control_rx) = mpsc::unbounded_channel::<Control>();
         *tab.control_tx.lock().unwrap() = Some(control_tx);
         // clone what the rip task needs; the tab keeps its own copies for
-        // display / re-rip
+        // display / re-rip. A re-rip (from Finished/Failed) overwrites the
+        // previous output — a fresh cycle — instead of resuming past it.
         let toc = tab.toc.clone();
-        let opts = tab.opts.lock().unwrap().clone();
+        let mut opts = tab.opts.lock().unwrap().clone();
+        if matches!(state, RipState::Finished | RipState::Failed) {
+            opts.overwrite = true;
+        }
         let query_result = tab.query_result.lock().unwrap().clone();
         let art_files = tab.art_files.lock().unwrap().clone();
         let art = tab.art.clone();

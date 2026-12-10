@@ -1,8 +1,16 @@
 //! jack-rs binary entry point.
 //!
-//! Parse the CLI and rc layers, resolve the TOC, find/create the workdir,
-//! then run the rip/encode pipeline with a live UI (dumb/curses TUI and/or
-//! the web UI via --serve) and print a summary.
+//! Parse the CLI and rc layers, then run either:
+//! - **serve mode** (`--serve`): a multi-rip web session (tabs), or
+//! - **terminal mode**: a single rip with a live terminal UI (dumb/curses TUI).
+//!
+//! Both resolve settings the same way (defaults < global rc < user rc < CLI)
+//! and print the workdir/output/cache announcement; serve mode hands the rip
+//! lifecycle to a [`SessionManager`] driven by the web UI, while terminal mode
+//! runs one rip directly.
+
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::Result;
 use clap::Parser;
@@ -14,6 +22,7 @@ use jack_rs::{
     discid,
     metadata,
     pipeline,
+    session::SessionManager,
     toc,
     ui::{self, Ui},
     web, workdir,
@@ -48,6 +57,68 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    // --serve: a multi-rip web session; otherwise a single rip with a TUI
+    if opts.serve.is_some() {
+        serve_mode(opts, paths.user).await
+    } else {
+        terminal_mode(opts).await
+    }
+}
+
+/// Serve mode: a multi-rip web session. The session owns the global config
+/// plus a list of rip tabs; the web UI drives it (`+` adds a tab, Start runs a
+/// rip, `x` closes it). With `--start-now`, the first rip is started
+/// immediately instead of booting idle.
+async fn serve_mode(opts: Options, rc_path: PathBuf) -> Result<()> {
+    // startup announcement: where the work goes and which settings influence it
+    let cache = metadata::Cache::xdg();
+    println!(
+        "workdir: {} root — each rip gets its own album dir via dir_template \"{}\"",
+        opts.workdir.display(),
+        opts.dir_template
+    );
+    println!(
+        "output:  artifacts_with_tracks={} — {}",
+        opts.artifacts_with_tracks,
+        if opts.artifacts_with_tracks {
+            "progress/toc/metadata + art jpgs alongside the tracks"
+        } else {
+            "progress/toc at the root, tracks in dir_template subdirs; metadata + art cache-only"
+        }
+    );
+    println!(
+        "cache:   {} — metadata + album art (no re-download after restart)",
+        cache.dir().display()
+    );
+
+    let session = Arc::new(SessionManager::new(opts.clone(), rc_path));
+    let addr = web::parse_serve_addr(opts.serve.as_deref().unwrap())?;
+    web::spawn(addr, session.clone())?;
+
+    // --start-now: read the TOC source and auto-start the first rip (skip idle)
+    if opts.start_now {
+        match session.add_new_tab().await {
+            Ok(tab) => {
+                let disc = tab.disc_id.clone();
+                // wait for the fill stage (metadata + art), then start
+                session.wait_filled(&disc).await.ok();
+                if let Err(e) = session.start(&disc) {
+                    eprintln!(" *warning* --start-now: {e}");
+                }
+            }
+            Err(e) => eprintln!(" *warning* --start-now: {e}"),
+        }
+    }
+
+    println!("web UI serving — press Ctrl-C to exit");
+    let _ = tokio::signal::ctrl_c().await;
+    Ok(())
+}
+
+/// Terminal mode: a single rip with a live terminal UI (backend chosen by the
+/// `terminal` option: auto/curses/dumb). Resolves the TOC, queries metadata,
+/// finalizes the workdir, then runs the rip pipeline.
+async fn terminal_mode(opts: Options) -> Result<()> {
     // resolve the TOC: from a cdrdao file, or (device mode) by querying the drive
     let toc = match &opts.from_tocfile {
         Some(path) => toc::parse_cdrdao_toc(path)?,
@@ -154,7 +225,7 @@ async fn main() -> Result<()> {
 
     // shared cover-art state: the pipeline embeds it into tracks and the web
     // UI serves it at GET /cover; a runtime art refresh updates it in place
-    let art_shared = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let art_shared = Arc::new(std::sync::Mutex::new(None));
     let mut pipe = pipeline::Pipeline::new(&toc, &opts, &out_dir)
         .with_shared_art(art_shared.clone());
     if let Some((release, result)) = &query_result {
@@ -179,25 +250,10 @@ async fn main() -> Result<()> {
             }
         }
     }
-    // control channel for pipeline control (curses keys + web UI controls):
-    // the UIs send pause/resume/refresh, the pipeline receives them
+    // control channel for pipeline control (curses keys): the UI sends
+    // pause/resume/refresh, the pipeline receives them
     let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel::<pipeline::Control>();
     pipe = pipe.with_control(control_rx);
-
-    // web UI (if --serve given): runs alongside the terminal UI; settings
-    // edits are persisted to the user rc; the cloned control sender lets the
-    // web page pause/resume the pipeline too
-    if let Some(spec) = &opts.serve {
-        let addr = web::parse_serve_addr(spec)?;
-        web::spawn(
-            addr,
-            pipe.status_sender(),
-            paths.user.clone(),
-            opts.clone(),
-            art_shared.clone(),
-            control_tx.clone(),
-        )?;
-    }
 
     // run the pipeline with a UI rendering live status (backend chosen by the
     // `terminal` option: auto/curses/dumb)
@@ -213,11 +269,5 @@ async fn main() -> Result<()> {
     let _ = rep_tx.send(report);
     ui_task.await.ok();
 
-    // With --serve, keep the web UI alive after the rip so it can be browsed
-    // at leisure (the track table and settings stay usable); Ctrl-C exits.
-    if opts.serve.is_some() {
-        println!("web UI still serving — press Ctrl-C to exit");
-        let _ = tokio::signal::ctrl_c().await;
-    }
     Ok(())
 }
