@@ -10,10 +10,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::config::TerminalBackend;
-use crate::pipeline::{Report, StatusSnapshot};
+use crate::pipeline::{Control, Report, StatusSnapshot};
 use crate::todo::{DaeStatus, EncStatus};
 
 /// Errors a UI backend can hit while running.
@@ -125,13 +125,18 @@ impl DumbUi {
 
 /// The curses backend: a full-screen ratatui interface mirroring the original's
 /// look — a reverse-video header and footer, a scrollable track pad, and an
-/// animated spinner. Keys: `q` quit, `j`/`k` (or arrows) scroll, `?` help.
+/// animated spinner. Keys: `q` quit, `j`/`k` (or arrows) scroll, `space`/`p`
+/// pause/resume the pipeline, `r` refresh metadata, `?` help.
 pub struct CursesUi {
     snapshot: Option<StatusSnapshot>,
     scroll: u16,
     show_help: bool,
     tick: u32,
     final_report: Option<Report>,
+    /// Pipeline control channel (None → no control keys, e.g. in tests).
+    control_tx: Option<mpsc::UnboundedSender<Control>>,
+    /// Local display of the paused state (toggled by the pause key).
+    paused: bool,
 }
 
 impl CursesUi {
@@ -142,7 +147,15 @@ impl CursesUi {
             show_help: false,
             tick: 0,
             final_report: None,
+            control_tx: None,
+            paused: false,
         }
+    }
+
+    /// Attach the pipeline control channel so control keys reach the pipeline.
+    pub fn with_control(mut self, tx: mpsc::UnboundedSender<Control>) -> Self {
+        self.control_tx = Some(tx);
+        self
     }
 
     /// Handle one key event; returns `true` to quit the UI.
@@ -172,6 +185,25 @@ impl CursesUi {
             }
             KeyCode::Esc => {
                 self.show_help = false;
+                false
+            }
+            // pipeline control: toggle pause/resume, or refresh metadata
+            KeyCode::Char(' ') | KeyCode::Char('p') | KeyCode::Char('P') => {
+                self.paused = !self.paused;
+                let cmd = if self.paused {
+                    Control::Pause
+                } else {
+                    Control::Resume
+                };
+                if let Some(tx) = &self.control_tx {
+                    let _ = tx.send(cmd);
+                }
+                false
+            }
+            KeyCode::Char('r') | KeyCode::Char('R') => {
+                if let Some(tx) = &self.control_tx {
+                    let _ = tx.send(Control::Refresh);
+                }
                 false
             }
             _ => false,
@@ -248,9 +280,10 @@ impl CursesUi {
             None => (0, 0, 0, 0),
         };
         let face = if errors > 0 { ":-[" } else { ":-)" };
+        let paused_mark = if self.paused { " PAUSED" } else { "" };
         let footer = format!(
-            " {} DAE:{}/{} ENC:{}/{} errors:{} {}   [q]uit [?]help ",
-            spinner, dae_done, total, enc_done, total, errors, face
+            " {} DAE:{}/{} ENC:{}/{} errors:{} {}{}   [q]uit [?]help ",
+            spinner, dae_done, total, enc_done, total, errors, face, paused_mark
         );
         frame.render_widget(
             Block::new().style(Style::default().add_modifier(Modifier::REVERSED)),
@@ -267,6 +300,8 @@ impl CursesUi {
                 "j / Down    scroll down",
                 "k / Up      scroll up",
                 "PgDn/PgUp   scroll a page",
+                "space / p   pause / resume",
+                "r           refresh metadata",
                 "?           toggle this help",
                 "Esc         close help",
             ];
@@ -387,13 +422,18 @@ impl Ui for CursesUi {
 
 /// Pick a UI backend from the `terminal` option. `Auto` uses curses on an
 /// interactive terminal (a TTY whose `TERM` is not `dumb`), else dumb.
-pub fn pick_backend(terminal: TerminalBackend) -> UiBackend {
+pub fn pick_backend(
+    terminal: TerminalBackend,
+    control_tx: mpsc::UnboundedSender<Control>,
+) -> UiBackend {
     match terminal {
         TerminalBackend::Dumb => UiBackend::Dumb(DumbUi::new()),
-        TerminalBackend::Curses => UiBackend::Curses(CursesUi::new()),
+        TerminalBackend::Curses => {
+            UiBackend::Curses(CursesUi::new().with_control(control_tx))
+        }
         TerminalBackend::Auto => {
             if interactive_terminal() {
-                UiBackend::Curses(CursesUi::new())
+                UiBackend::Curses(CursesUi::new().with_control(control_tx))
             } else {
                 UiBackend::Dumb(DumbUi::new())
             }
@@ -667,5 +707,47 @@ mod tests {
         let buf = terminal.backend().buffer();
         let text: String = buf.content().iter().map(|c| c.symbol()).collect();
         assert!(text.contains("jack"));
+    }
+
+    #[test]
+    fn curses_pause_key_toggles() {
+        let mut ui = CursesUi::new();
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE);
+        assert!(!ui.handle_key(space));
+        assert!(ui.paused, "space pauses");
+        assert!(!ui.handle_key(space));
+        assert!(!ui.paused, "space again resumes");
+        let p = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE);
+        assert!(!ui.handle_key(p));
+        assert!(ui.paused, "'p' also pauses");
+    }
+
+    #[tokio::test]
+    async fn curses_control_keys_send_commands() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut ui = CursesUi::new().with_control(tx);
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE);
+        ui.handle_key(space);
+        assert_eq!(rx.recv().await.unwrap(), Control::Pause);
+        ui.handle_key(space);
+        assert_eq!(rx.recv().await.unwrap(), Control::Resume);
+        let r = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE);
+        ui.handle_key(r);
+        assert_eq!(rx.recv().await.unwrap(), Control::Refresh);
+    }
+
+    #[test]
+    fn curses_render_shows_paused() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut ui = CursesUi::new();
+        ui.snapshot = Some(snapshot());
+        ui.paused = true;
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| ui.render(frame)).unwrap();
+        let buf = terminal.backend().buffer();
+        let text: String = buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("PAUSED"));
     }
 }

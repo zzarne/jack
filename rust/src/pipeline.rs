@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use thiserror::Error;
 use tokio::process::Command;
-use tokio::sync::{broadcast, Semaphore};
+use tokio::sync::{broadcast, mpsc, Semaphore, watch};
 use tokio::task::JoinSet;
 
 use crate::albumart::AlbumArt;
@@ -348,6 +348,60 @@ pub struct StatusSnapshot {
     pub tracks: Vec<TrackStatus>,
 }
 
+/// Control commands from the UI (curses keys) to the pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Control {
+    /// Stop starting new track work (in-flight stages finish).
+    Pause,
+    /// Resume starting new track work.
+    Resume,
+    /// Re-query metadata (best-effort) and refresh the live snapshot.
+    Refresh,
+}
+
+/// Shared pause state for the pipeline, driven by UI control commands. Uses a
+/// watch channel so tasks can wait race-free while paused.
+#[derive(Clone)]
+pub struct PauseState {
+    tx: watch::Sender<bool>,
+}
+
+impl PauseState {
+    pub fn new() -> Self {
+        let (tx, _) = watch::channel(false);
+        Self { tx }
+    }
+    /// Set the paused state (true = hold off new track starts). Uses
+    /// `send_replace` so the value updates even before any subscriber exists.
+    pub fn set(&self, paused: bool) {
+        self.tx.send_replace(paused);
+    }
+    /// Current paused state.
+    pub fn is_paused(&self) -> bool {
+        *self.tx.borrow()
+    }
+    /// A receiver to gate on (one per task).
+    pub fn subscribe(&self) -> watch::Receiver<bool> {
+        self.tx.subscribe()
+    }
+}
+
+impl Default for PauseState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Wait while the pipeline is paused; returns once resumed (or the pause
+/// channel closes, in which case we proceed rather than hang).
+async fn wait_if_paused(mut rx: watch::Receiver<bool>) {
+    while *rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
 /// The rip/encode pipeline.
 pub struct Pipeline<'a> {
     toc: &'a Toc,
@@ -356,6 +410,8 @@ pub struct Pipeline<'a> {
     release: Option<Release>,
     album_art: Option<AlbumArt>,
     status_tx: broadcast::Sender<StatusSnapshot>,
+    /// UI control channel (curses pause/resume/refresh), taken by `run`.
+    control_rx: Mutex<Option<mpsc::UnboundedReceiver<Control>>>,
 }
 
 impl<'a> Pipeline<'a> {
@@ -368,6 +424,7 @@ impl<'a> Pipeline<'a> {
             release: None,
             album_art: None,
             status_tx,
+            control_rx: Mutex::new(None),
         }
     }
 
@@ -380,6 +437,14 @@ impl<'a> Pipeline<'a> {
     /// Attach cover art to embed into the encoded files (when `embed_albumart`).
     pub fn with_album_art(mut self, art: AlbumArt) -> Self {
         self.album_art = Some(art);
+        self
+    }
+
+    /// Attach the UI control channel (curses pause/resume/refresh keys). The
+    /// receiver is taken by [`Pipeline::run`]; without it the pipeline runs
+    /// unattended (no control keys).
+    pub fn with_control(self, rx: mpsc::UnboundedReceiver<Control>) -> Self {
+        *self.control_rx.lock().unwrap() = Some(rx);
         self
     }
 
@@ -478,6 +543,46 @@ impl<'a> Pipeline<'a> {
         }));
         let _ = self.status_tx.send(shared.lock().unwrap().clone());
 
+        // pipeline control (curses keys): a handler task applies UI commands —
+        // pause/resume gate new track starts; refresh re-queries metadata and
+        // updates the live snapshot. Without a control channel the pipeline
+        // runs unattended.
+        let pause = PauseState::new();
+        if let Some(mut control_rx) = self.control_rx.lock().unwrap().take() {
+            let handler_pause = pause.clone();
+            let handler_shared = shared.clone();
+            let handler_tx = self.status_tx.clone();
+            let handler_toc = self.toc.clone();
+            let handler_server = self.opts.server.clone();
+            tokio::spawn(async move {
+                while let Some(cmd) = control_rx.recv().await {
+                    match cmd {
+                        Control::Pause => handler_pause.set(true),
+                        Control::Resume => handler_pause.set(false),
+                        Control::Refresh => {
+                            let ids = discid::from_toc(&handler_toc);
+                            let cache = crate::metadata::Cache::xdg();
+                            if let Ok(result) = crate::metadata::query(
+                                handler_server.clone(),
+                                &ids,
+                                &handler_toc,
+                                &cache,
+                            )
+                            .await
+                            && let Some(release) = result.releases.first()
+                            {
+                                let mut s = handler_shared.lock().unwrap();
+                                s.release = Some(release.clone());
+                                let snap = s.clone();
+                                drop(s);
+                                let _ = handler_tx.send(snap);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
         // total track count, captured before `items` is consumed by the loop
         let total = items.len() as u32;
         let mut set: JoinSet<Result<TrackReport, PipelineError>> = JoinSet::new();
@@ -498,9 +603,12 @@ impl<'a> Pipeline<'a> {
             let album_art = album_art.clone();
             let status_tx = self.status_tx.clone();
             let shared = shared.clone();
+            let pause_rx = pause.subscribe();
             let (track_sem, dae_sem, enc_sem) =
                 (track_sem.clone(), dae_sem.clone(), enc_sem.clone());
             set.spawn(async move {
+                // pause gate: hold off starting this track until resumed
+                wait_if_paused(pause_rx).await;
                 let _track = track_sem.acquire().await.expect("track semaphore");
                 let mut report = TrackReport {
                     number: item.number,
@@ -1067,5 +1175,43 @@ mod tests {
             Err(PipelineError::BadImage(_))
         ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pause_state_set_and_query() {
+        let pause = PauseState::new();
+        assert!(!pause.is_paused());
+        pause.set(true);
+        assert!(pause.is_paused());
+        // a subscriber sees the current state
+        let mut rx = pause.subscribe();
+        assert!(*rx.borrow_and_update());
+        pause.set(false);
+        assert!(!pause.is_paused());
+    }
+
+    #[tokio::test]
+    async fn wait_if_paused_blocks_until_resume() {
+        let pause = PauseState::new();
+        pause.set(true);
+        let rx = pause.subscribe();
+        let waiter = tokio::spawn(async move {
+            wait_if_paused(rx).await;
+        });
+        // give the waiter a moment to block on the paused state
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished(), "should block while paused");
+        pause.set(false);
+        waiter.await.unwrap(); // completes once resumed
+    }
+
+    #[tokio::test]
+    async fn wait_if_paused_returns_immediately_when_not_paused() {
+        let pause = PauseState::new();
+        let rx = pause.subscribe();
+        // not paused → completes without blocking
+        tokio::time::timeout(Duration::from_millis(50), wait_if_paused(rx))
+            .await
+            .expect("should not block when not paused");
     }
 }

@@ -123,11 +123,16 @@ async fn main() -> Result<()> {
         )?;
     }
 
+    // control channel for pipeline control keys (curses): the UI sends
+    // pause/resume/refresh, the pipeline receives them
+    let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel::<pipeline::Control>();
+    pipe = pipe.with_control(control_rx);
+
     // run the pipeline with a UI rendering live status (backend chosen by the
     // `terminal` option: auto/curses/dumb)
     let status_rx = pipe.subscribe();
     let (rep_tx, rep_rx) = tokio::sync::oneshot::channel();
-    let mut backend = ui::pick_backend(opts.terminal.clone());
+    let mut backend = ui::pick_backend(opts.terminal.clone(), control_tx);
     let ui_task = tokio::spawn(async move {
         if let Err(e) = backend.run(status_rx, rep_rx).await {
             eprintln!(" *warning* UI: {e}");
