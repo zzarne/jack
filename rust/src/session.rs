@@ -510,17 +510,20 @@ impl SessionManager {
     /// the tab's options), seeding the tab's release + art. Best-effort — a
     /// failed query leaves the tab ready to start with working names.
     async fn fill(tab: Arc<RipTab>) {
-        let (server, fetch_albumart, discogs_token) = {
+        let (server, fetch_albumart, discogs_token, force_fresh) = {
             let opts = tab.opts.lock().unwrap();
             (
                 opts.server.clone(),
                 opts.fetch_albumart,
                 opts.discogs_token.clone(),
+                // the tab's initial query honors refresh_metadata (cache-first
+                // by default; fresh when set)
+                opts.refresh_metadata,
             )
         };
         let ids = discid::from_toc(&tab.toc);
         let cache = metadata::Cache::xdg();
-        if let Ok(result) = metadata::query(server, &ids, &tab.toc, &cache, false).await
+        if let Ok(result) = metadata::query(server, &ids, &tab.toc, &cache, force_fresh).await
             && let Some(release) = result.releases.first()
         {
             let mut art_files = Vec::new();
