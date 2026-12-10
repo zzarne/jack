@@ -159,6 +159,14 @@ pub struct Cli {
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     pub set_tag: Option<bool>,
 
+    /// Fetch cover art (Cover Art Archive, then iTunes) [default: true]
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub fetch_albumart: Option<bool>,
+
+    /// Embed cover art into encoded files [default: true]
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub embed_albumart: Option<bool>,
+
     // -- workdir & tracks --
     /// Where to create directories and put the files [default: .]
     #[arg(short = 'w', long)]
@@ -381,6 +389,8 @@ pub struct Options {
     /// Naming template for track files (placeholders %a/%l/%n/%t/%y/%g).
     pub rename_fmt: String,
     pub set_tag: bool,
+    pub fetch_albumart: bool,
+    pub embed_albumart: bool,
     // workdir & tracks
     pub workdir: PathBuf,
     pub scan_dirs: u32,
@@ -422,6 +432,8 @@ impl Default for Options {
             create_dirs: true,
             rename_fmt: "%a - %l - %n - %t".to_string(),
             set_tag: true,
+            fetch_albumart: true,
+            embed_albumart: true,
             workdir: ".".into(),
             scan_dirs: 2,
             search: vec![".".to_string()],
@@ -515,6 +527,8 @@ impl Options {
             "create_dirs" => self.create_dirs = need_bool(key, value)?,
             "rename_fmt" => self.rename_fmt = need_value(key, value)?.to_string(),
             "set_tag" => self.set_tag = need_bool(key, value)?,
+            "fetch_albumart" => self.fetch_albumart = need_bool(key, value)?,
+            "embed_albumart" => self.embed_albumart = need_bool(key, value)?,
             "workdir" => self.workdir = PathBuf::from(need_value(key, value)?),
             "scan_dirs" => {
                 self.scan_dirs = need_value(key, value)?
@@ -605,6 +619,12 @@ impl Options {
         if let Some(v) = cli.set_tag {
             self.set_tag = v;
         }
+        if let Some(v) = cli.fetch_albumart {
+            self.fetch_albumart = v;
+        }
+        if let Some(v) = cli.embed_albumart {
+            self.embed_albumart = v;
+        }
         if let Some(v) = &cli.workdir {
             self.workdir.clone_from(v);
         }
@@ -685,6 +705,8 @@ impl Options {
         add("create_dirs", self.create_dirs.to_string());
         add("rename_fmt", self.rename_fmt.clone());
         add("set_tag", self.set_tag.to_string());
+        add("fetch_albumart", self.fetch_albumart.to_string());
+        add("embed_albumart", self.embed_albumart.to_string());
         add("workdir", self.workdir.display().to_string());
         add("scan_dirs", self.scan_dirs.to_string());
         add("search", self.search.join(" "));

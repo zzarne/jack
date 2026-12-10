@@ -8,6 +8,7 @@ use anyhow::Result;
 use clap::Parser;
 
 use jack_rs::{
+    albumart,
     cdtime::CDTime,
     config::{self, Options},
     discid,
@@ -97,6 +98,12 @@ async fn main() -> Result<()> {
     if let Ok(result) = metadata::query(opts.server.clone(), &ids, &toc, &cache).await {
         if let Some(release) = result.releases.first() {
             pipe = pipe.with_release(release.clone());
+            // fetch cover art (best-effort) when enabled
+            if opts.fetch_albumart {
+                if let Some(art) = albumart::fetch_cover_art(release).await {
+                    pipe = pipe.with_album_art(art);
+                }
+            }
         }
     }
 

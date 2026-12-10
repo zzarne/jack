@@ -10,17 +10,27 @@ use std::path::{Path, PathBuf};
 
 use lofty::config::{ParseOptions, WriteOptions};
 use lofty::file::BoundTaggedFile;
+use lofty::picture::{MimeType, Picture, PictureType};
 use lofty::prelude::{Accessor, ItemKey, TaggedFileExt};
 use lofty::tag::Tag;
 
+use crate::albumart::AlbumArt;
 use crate::pipeline::TrackMeta;
 
-/// Write basic metadata tags to an encoded audio file.
+/// Write basic metadata tags to an encoded audio file, optionally embedding
+/// cover art as the front picture.
 ///
 /// Only non-empty metadata fields are written (so absent values do not
 /// clobber existing tags); the track number and total are always set. The
-/// container is auto-detected from the file.
-pub fn tag_file(path: &Path, meta: &TrackMeta, number: u32, total: u32) -> Result<(), TagError> {
+/// container is auto-detected from the file. When `art` is `Some`, it is
+/// embedded as a front-cover [`Picture`](lofty::picture::Picture).
+pub fn tag_file(
+    path: &Path,
+    meta: &TrackMeta,
+    number: u32,
+    total: u32,
+    art: Option<&AlbumArt>,
+) -> Result<(), TagError> {
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -59,6 +69,14 @@ pub fn tag_file(path: &Path, meta: &TrackMeta, number: u32, total: u32) -> Resul
         }
         tag.set_track(number);
         tag.set_track_total(total);
+        // embed cover art as the front picture (when provided)
+        if let Some(art) = art {
+            let picture = Picture::unchecked(art.data.clone())
+                .pic_type(PictureType::CoverFront)
+                .mime_type(MimeType::from_str(&art.mime))
+                .build();
+            tag.push_picture(picture);
+        }
     }
 
     tagged.save(WriteOptions::default()).map_err(|e| TagError::Write {
@@ -123,7 +141,7 @@ mod tests {
             genre: "Electro".into(),
             year: "1999".into(),
         };
-        tag_file(&path, &meta, 1, 4).unwrap();
+        tag_file(&path, &meta, 1, 4, None).unwrap();
 
         // read back and verify
         let tagged = lofty::read_from_path(&path).unwrap();
@@ -151,7 +169,7 @@ mod tests {
             title: "Title".into(),
             ..Default::default()
         };
-        tag_file(&path, &meta, 2, 2).unwrap();
+        tag_file(&path, &meta, 2, 2, None).unwrap();
 
         let tagged = lofty::read_from_path(&path).unwrap();
         let tag = tagged.primary_tag().unwrap();
@@ -159,6 +177,36 @@ mod tests {
         assert_eq!(tag.title().as_deref(), Some("Title"));
         assert_eq!(tag.album().as_deref(), None); // empty field not written
         assert_eq!(tag.track(), Some(2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tag_file_embeds_cover_art() {
+        let dir = std::env::temp_dir().join(format!("jackrs-tag3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("track.flac");
+        write_minimal_flac(&path);
+
+        // a minimal JPEG-ish payload (magic bytes + some data)
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        jpeg.extend_from_slice(&[0x00; 32]);
+        let art = AlbumArt::from_data(jpeg).unwrap();
+
+        let meta = TrackMeta {
+            artist: "Artist".into(),
+            ..Default::default()
+        };
+        tag_file(&path, &meta, 1, 1, Some(&art)).unwrap();
+
+        let tagged = lofty::read_from_path(&path).unwrap();
+        let tag = tagged.primary_tag().unwrap();
+        // the front-cover picture is embedded
+        let pic = tag
+            .get_picture_type(lofty::picture::PictureType::CoverFront)
+            .expect("front cover picture");
+        assert_eq!(pic.pic_type(), lofty::picture::PictureType::CoverFront);
+        assert_eq!(pic.data(), &art.data[..]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

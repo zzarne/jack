@@ -10,6 +10,7 @@
 //!
 //! See README.md for the full design.
 
+pub mod albumart;
 pub mod cdtime;
 pub mod config;
 pub mod discid;

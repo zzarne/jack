@@ -48,6 +48,8 @@ const EDITABLE: &[&str] = &[
     "create_dirs",
     "rename_fmt",
     "set_tag",
+    "fetch_albumart",
+    "embed_albumart",
 ];
 
 /// Shared state for the web server.
@@ -274,6 +276,10 @@ button { background: #1d4d8f; color: #fff; border: 0; padding: .4rem .8rem;
   <input id="f-keep_wavs" name="keep_wavs" type="checkbox">
   <label for="f-set_tag">write tags</label>
   <input id="f-set_tag" name="set_tag" type="checkbox">
+  <label for="f-fetch_albumart">fetch cover art</label>
+  <input id="f-fetch_albumart" name="fetch_albumart" type="checkbox">
+  <label for="f-embed_albumart">embed cover art</label>
+  <input id="f-embed_albumart" name="embed_albumart" type="checkbox">
   <label for="f-rename_fmt" class="wide">naming template (%a artist, %l album, %n number, %t title, %y year, %g genre)</label>
   <input id="f-rename_fmt" name="rename_fmt" type="text" class="wide">
   <div class="wide">

@@ -17,6 +17,7 @@ use tokio::process::Command;
 use tokio::sync::{broadcast, Semaphore};
 use tokio::task::JoinSet;
 
+use crate::albumart::AlbumArt;
 use crate::config::Options;
 use crate::discid;
 use crate::metadata::Release;
@@ -353,6 +354,7 @@ pub struct Pipeline<'a> {
     opts: &'a Options,
     workdir: &'a Path,
     release: Option<Release>,
+    album_art: Option<AlbumArt>,
     status_tx: broadcast::Sender<StatusSnapshot>,
 }
 
@@ -364,6 +366,7 @@ impl<'a> Pipeline<'a> {
             opts,
             workdir,
             release: None,
+            album_art: None,
             status_tx,
         }
     }
@@ -371,6 +374,12 @@ impl<'a> Pipeline<'a> {
     /// Attach the matched release (for pretags: artist/album/title/genre/year).
     pub fn with_release(mut self, release: Release) -> Self {
         self.release = Some(release);
+        self
+    }
+
+    /// Attach cover art to embed into the encoded files (when `embed_albumart`).
+    pub fn with_album_art(mut self, art: AlbumArt) -> Self {
+        self.album_art = Some(art);
         self
     }
 
@@ -437,6 +446,7 @@ impl<'a> Pipeline<'a> {
         let dae_sem = Arc::new(Semaphore::new(self.opts.rippers.max(1) as usize));
         let enc_sem = Arc::new(Semaphore::new(self.opts.encoders.max(1) as usize));
         let release = self.release.clone();
+        let album_art = self.album_art.clone();
         let disc_id = discid::from_toc(self.toc).musicbrainz;
         // shared live state for UI subscribers
         let shared = Arc::new(Mutex::new(StatusSnapshot {
@@ -472,6 +482,7 @@ impl<'a> Pipeline<'a> {
             let image = image.clone();
             let progress_path = progress_path.clone();
             let release = release.clone();
+            let album_art = album_art.clone();
             let status_tx = self.status_tx.clone();
             let shared = shared.clone();
             let (track_sem, dae_sem, enc_sem) =
@@ -563,9 +574,17 @@ impl<'a> Pipeline<'a> {
                 // Non-fatal: a naming/tagging failure is logged as an `err`
                 // progress event. finalize_track is a no-op when there are no
                 // artifacts (e.g. DAE failed), so this is safe to call always.
-                if let Err(e) =
-                    finalize_track(&item, &spec, &opts, &workdir, &meta, total, &progress_path)
-                        .await
+                if let Err(e) = finalize_track(
+                    &item,
+                    &spec,
+                    &opts,
+                    &workdir,
+                    &meta,
+                    total,
+                    album_art.as_ref(),
+                    &progress_path,
+                )
+                .await
                 {
                     let _ = progress::append(&progress_path, &ev(What::Error, &e.to_string()));
                 }
@@ -688,15 +707,18 @@ async fn finalize_track(
     workdir: &Path,
     meta: &TrackMeta,
     total: u32,
+    art: Option<&AlbumArt>,
     progress_path: &Path,
 ) -> Result<(), PipelineError> {
+    // cover art is embedded only when `embed_albumart` is set
+    let embed_art = if opts.embed_albumart { art } else { None };
     let stem = naming::file_stem(&opts.rename_fmt, meta, item.number);
     if stem == item.name {
         // Templated name equals the working name: nothing to rename, but still
         // tag the encoded file if one was produced.
         let encoded = item.encoded_path(workdir, spec.ext);
         if opts.set_tag && encoded.exists() {
-            tagging::tag_file(&encoded, meta, item.number, total)
+            tagging::tag_file(&encoded, meta, item.number, total, embed_art)
                 .map_err(|e| PipelineError::Tag(e.to_string()))?;
         }
         return Ok(());
@@ -747,7 +769,7 @@ async fn finalize_track(
 
     // Tag the encoded file (when present; WAVs are not tagged here).
     if opts.set_tag && target.exists() {
-        tagging::tag_file(&target, meta, item.number, total)
+        tagging::tag_file(&target, meta, item.number, total, embed_art)
             .map_err(|e| PipelineError::Tag(e.to_string()))?;
     }
     Ok(())
