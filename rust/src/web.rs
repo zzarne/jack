@@ -554,6 +554,11 @@ function closeTab(disc) {
   }).catch(() => {});
 }
 
+// the tab bar's static buttons (Global, +) are not created by renderTabBar, so
+// wire their clicks here; the script runs after the tabbar markup, so they exist
+document.getElementById('tab-global').addEventListener('click', () => selectTab('global'));
+document.getElementById('btn-add').addEventListener('click', () => addTab());
+
 // --- settings ---
 function loadSettings(disc) {
   const url = disc ? '/api/settings?disc=' + encodeURIComponent(disc) : '/api/settings';
@@ -844,6 +849,11 @@ mod tests {
         assert!(PAGE.contains("id=\"tabbar\""));
         assert!(PAGE.contains("id=\"tab-global\""));
         assert!(PAGE.contains("id=\"btn-add\""));
+        // the static tab-bar buttons must be WIRED (a present-but-unwired button
+        // is the exact bug this guards against): Global selects the global tab,
+        // + adds a disc tab
+        assert!(PAGE.contains("getElementById('tab-global').addEventListener('click'"));
+        assert!(PAGE.contains("getElementById('btn-add').addEventListener('click'"));
         // disc tabs carry a close (x) affordance
         assert!(PAGE.contains("tab-x"));
         // the tab lifecycle drives the Start/Pause/Resume button
