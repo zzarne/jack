@@ -281,26 +281,44 @@ impl SessionManager {
         Ok(tab)
     }
 
-    /// Add a tab from the configured TOC source (the `+` button): the
-    /// `from_tocfile` if set, otherwise the drive — mirroring how terminal
-    /// mode resolves the TOC.
+    /// Add a tab from the drive (the `+` button): a new tab always reads the
+    /// disc from the configured cdrom (`device`), ignoring `from_tocfile` /
+    /// `from_image` — it is a device-based rip. If the drive cannot be read
+    /// (headless / test setups), fall back to the configured `from_tocfile`.
     pub async fn add_new_tab(&self) -> Result<Arc<RipTab>, SessionError> {
         let (from_tocfile, device) = {
             let opts = self.global.lock().unwrap();
             (opts.from_tocfile.clone(), opts.device.clone())
         };
-        let toc = if let Some(path) = from_tocfile {
-            tokio::task::spawn_blocking(move || toc::parse_cdrdao_toc(&path))
-                .await
-                .map_err(|e| SessionError::Toc(e.to_string()))?
-                .map_err(|e| SessionError::Toc(e.to_string()))?
-        } else {
-            tokio::task::spawn_blocking(move || toc::read_device_toc(&device))
-                .await
-                .map_err(|e| SessionError::Toc(e.to_string()))?
-                .map_err(|e| SessionError::Toc(e.to_string()))?
+        // read the disc from the drive; fall back to the toc file when there
+        // is no drive to query (headless / test setups)
+        let device_toc = tokio::task::spawn_blocking(move || toc::read_device_toc(&device))
+            .await
+            .map_err(|e| SessionError::Toc(e.to_string()))?;
+        let toc = match device_toc {
+            Ok(t) => t,
+            Err(_) => match from_tocfile {
+                Some(path) => {
+                    tokio::task::spawn_blocking(move || toc::parse_cdrdao_toc(&path))
+                        .await
+                        .map_err(|e| SessionError::Toc(e.to_string()))?
+                        .map_err(|e| SessionError::Toc(e.to_string()))?
+                }
+                None => {
+                    return Err(SessionError::Toc(
+                        "could not read the drive's TOC and no from_tocfile is set".to_string(),
+                    ))
+                }
+            },
         };
-        self.add_tab(toc)
+        let tab = self.add_tab(toc)?;
+        // a + tab rips from the drive (device mode), not from an image/toc file
+        {
+            let mut opts = tab.opts.lock().unwrap();
+            opts.from_image = None;
+            opts.from_tocfile = None;
+        }
+        Ok(tab)
     }
 
     /// Wait until the tab's fill stage is done (its state leaves `Filling`), so
@@ -710,6 +728,34 @@ mod tests {
         let tab = session.add_tab(sample_toc()).unwrap();
         let opts = tab.opts.lock().unwrap();
         assert_eq!(opts.encoder_name, "flac", "tab opts seed from the global");
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
+    async fn add_new_tab_is_device_based_with_tocfile_fallback() {
+        let wd = temp_workdir("newtab");
+        // a cdrdao toc file for the headless fallback: the drive read fails in
+        // tests (no real device), so add_new_tab falls back to from_tocfile
+        let toc_path = wd.join("disc.toc");
+        std::fs::write(
+            &toc_path,
+            "CD_DA\n\nTRACK AUDIO\nFILE \"img.bin\" 0 05:00:00\n\nTRACK AUDIO\nFILE \"img.bin\" 05:00:00 04:00:00\n",
+        )
+        .unwrap();
+        let mut opts = Options::default();
+        opts.workdir = wd.clone();
+        opts.search = vec![wd.display().to_string()];
+        opts.from_tocfile = Some(toc_path);
+        opts.device = "/nonexistent/cdrom".to_string();
+        let session = SessionManager::new(opts, wd.join("jack4rc"));
+
+        let tab = session.add_new_tab().await.unwrap();
+        // the drive read failed -> the toc file was used; the tab is device-
+        // based (rips from the drive, not from an image / toc file)
+        let tab_opts = tab.opts.lock().unwrap();
+        assert_eq!(tab_opts.from_image, None, "+ tab rips from the drive");
+        assert_eq!(tab_opts.from_tocfile, None, "+ tab is not toc-file based");
+        assert_eq!(tab.toc.entries.len(), 2, "toc parsed from the fallback file");
         let _ = std::fs::remove_dir_all(&wd);
     }
 
