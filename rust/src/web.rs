@@ -6,6 +6,7 @@
 //! - `GET /` serves a self-contained page (inline CSS/JS, no external assets)
 //!   with the live ripping view and an editable settings form.
 //! - `GET /events` streams JSON snapshots over SSE.
+//! - `GET /cover` serves the fetched cover art (404 when none was fetched).
 //! - `GET /api/settings` / `POST /api/settings` read and update the ripping
 //!   settings; edits are validated with the same [`Options::apply_rc`] used by
 //!   the rc files and persisted to the user rc (merging, not clobbering).
@@ -28,6 +29,7 @@ use serde_json::{json, Map, Value};
 use tokio::sync::broadcast;
 use tokio_stream::{StreamExt, wrappers::BroadcastStream};
 
+use crate::albumart::AlbumArt;
 use crate::config::{Options, RcEntry};
 use crate::pipeline::StatusSnapshot;
 
@@ -59,6 +61,8 @@ pub struct WebState {
     rc_path: PathBuf,
     /// Current options; edits are applied here and persisted to `rc_path`.
     opts: Mutex<Options>,
+    /// Cover art to serve at `GET /cover` (if fetched); `None` → 404.
+    album_art: Option<AlbumArt>,
 }
 
 /// Parse `[ip:]port` into a [`SocketAddr`].
@@ -86,11 +90,14 @@ pub fn parse_serve_addr(spec: &str) -> anyhow::Result<SocketAddr> {
 
 /// Bind `addr` and spawn the web server task. Returns the join handle; the
 /// process may exit without awaiting it (the server dies with the process).
+///
+/// `album_art` (when fetched) is served at `GET /cover` for the page to show.
 pub fn spawn(
     addr: SocketAddr,
     status_tx: broadcast::Sender<StatusSnapshot>,
     rc_path: PathBuf,
     opts: Options,
+    album_art: Option<AlbumArt>,
 ) -> std::io::Result<tokio::task::JoinHandle<()>> {
     let listener = std::net::TcpListener::bind(addr)?;
     listener.set_nonblocking(true)?;
@@ -99,10 +106,12 @@ pub fn spawn(
         status_tx,
         rc_path,
         opts: Mutex::new(opts),
+        album_art,
     });
     let app = Router::new()
         .route("/", get(index))
         .route("/events", get(events))
+        .route("/cover", get(cover))
         .route(
             "/api/settings",
             get(get_settings).post(post_settings),
@@ -119,6 +128,30 @@ pub fn spawn(
 /// The self-contained reactive page: live ripping view + settings form.
 async fn index() -> Html<&'static str> {
     Html(PAGE)
+}
+
+/// Serve the fetched cover art (if any) with its MIME type; 404 when no art
+/// was fetched, so the page can simply hide the `<img>` on error.
+async fn cover(State(state): State<std::sync::Arc<WebState>>) -> impl axum::response::IntoResponse {
+    match &state.album_art {
+        Some(art) => {
+            let mime = if art.mime == "image/png" {
+                "image/png"
+            } else {
+                "image/jpeg"
+            };
+            (
+                StatusCode::OK,
+                [(axum::http::header::CONTENT_TYPE, mime)],
+                art.data.clone(),
+            )
+        }
+        None => (
+            StatusCode::NOT_FOUND,
+            [(axum::http::header::CONTENT_TYPE, "text/plain")],
+            b"no cover art".to_vec(),
+        ),
+    }
 }
 
 /// SSE stream of status snapshots. Each client gets a fresh receiver so
@@ -234,6 +267,8 @@ td, th { padding: .3rem .5rem; border-bottom: 1px solid #333; text-align: left; 
 .pulse { animation: pulse 1.2s infinite; }
 @keyframes pulse { 50% { opacity: .5; } }
 #sum { color: #999; }
+#cover { display: none; max-width: 300px; max-height: 300px; border-radius: .3rem;
+         margin: 1rem 0; }
 form { display: grid; grid-template-columns: max-content 1fr; gap: .4rem .8rem;
        align-items: center; }
 form label { color: #bbb; }
@@ -249,6 +284,7 @@ button { background: #1d4d8f; color: #fff; border: 0; padding: .4rem .8rem;
 <body>
 <h1 id="hdr">jack</h1>
 <div id="sum"></div>
+<img id="cover" src="/cover" alt="cover art" onload="this.style.display='block'">
 <table>
 <thead><tr><th>#</th><th>track</th><th>DAE</th><th>ENC</th></tr></thead>
 <tbody id="tracks"></tbody>

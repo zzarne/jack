@@ -95,15 +95,18 @@ async fn main() -> Result<()> {
     // query metadata (best-effort); the top match feeds the encoder pretags
     let cache = metadata::Cache::xdg();
     let mut pipe = pipeline::Pipeline::new(&toc, &opts, &wd.path);
-    if let Ok(result) = metadata::query(opts.server.clone(), &ids, &toc, &cache).await {
-        if let Some(release) = result.releases.first() {
-            pipe = pipe.with_release(release.clone());
-            // fetch cover art (best-effort) when enabled
-            if opts.fetch_albumart {
-                if let Some(art) = albumart::fetch_cover_art(release).await {
-                    pipe = pipe.with_album_art(art);
-                }
-            }
+    let mut album_art = None;
+    if let Ok(result) = metadata::query(opts.server.clone(), &ids, &toc, &cache).await
+        && let Some(release) = result.releases.first()
+    {
+        pipe = pipe.with_release(release.clone());
+        // fetch cover art (best-effort) when enabled; it is embedded into
+        // the encoded files and served by the web UI at GET /cover
+        if opts.fetch_albumart
+            && let Some(art) = albumart::fetch_cover_art(release).await
+        {
+            album_art = Some(art.clone());
+            pipe = pipe.with_album_art(art);
         }
     }
 
@@ -111,7 +114,13 @@ async fn main() -> Result<()> {
     // edits are persisted to the user rc
     if let Some(spec) = &opts.serve {
         let addr = web::parse_serve_addr(spec)?;
-        web::spawn(addr, pipe.status_sender(), paths.user.clone(), opts.clone())?;
+        web::spawn(
+            addr,
+            pipe.status_sender(),
+            paths.user.clone(),
+            opts.clone(),
+            album_art,
+        )?;
     }
 
     // run the pipeline with a UI rendering live status (backend chosen by the
