@@ -633,6 +633,14 @@ async fn apply_refresh(
         if let Some(rel) = new_release {
             s.release = Some(rel);
         }
+        // keep the displayed track names in sync with the (possibly new) release
+        let rel = s.release.clone();
+        for t in s.tracks.iter_mut() {
+            let title = track_meta(rel.as_ref(), t.number, &disc_id).title;
+            if !title.is_empty() {
+                t.name = title;
+            }
+        }
         s.last_error = if errors.is_empty() {
             None
         } else {
@@ -825,12 +833,21 @@ impl<'a> Pipeline<'a> {
             release: release.clone(),
             tracks: items
                 .iter()
-                .map(|i| TrackStatus {
-                    number: i.number,
-                    name: i.name.clone(),
-                    dae: i.dae,
-                    enc: i.enc,
-                    path: None,
+                .map(|i| {
+                    // show the resolved track title when a release is known; fall
+                    // back to the pre-metadata working stem otherwise
+                    let title = track_meta(release.as_ref(), i.number, &disc_id).title;
+                    TrackStatus {
+                        number: i.number,
+                        name: if title.is_empty() {
+                            i.name.clone()
+                        } else {
+                            title
+                        },
+                        dae: i.dae,
+                        enc: i.enc,
+                        path: None,
+                    }
                 })
                 .collect(),
             last_error: None,
@@ -923,6 +940,10 @@ impl<'a> Pipeline<'a> {
                     let s = shared.lock().unwrap();
                     track_meta(s.release.as_ref(), item.number, &disc_id)
                 };
+                // the final report shows the resolved title, not the working stem
+                if !meta.title.is_empty() {
+                    report.name = meta.title.clone();
+                }
                 let ev = |what: What, data: &str| {
                     ProgressEvent::new(TrackKey::Track(item.number), what, data)
                 };
