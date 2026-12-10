@@ -607,7 +607,12 @@ impl<'a> Pipeline<'a> {
         // a previous run may have renamed the files.
         if !self.opts.overwrite {
             let ext = spec.ext.trim_start_matches('.');
-            let rules = self.opts.naming_rules();
+            let mut rules = self.opts.naming_rules();
+            if self.opts.artifacts_with_tracks {
+                // the album dir (the renamed template dir) already carries
+                // the template: tracks are placed flat inside it
+                rules.dir_template = String::new();
+            }
             for item in &mut items {
                 let meta = track_meta(self.release.as_ref(), item.number, &disc_id);
                 let working = item.encoded_path(self.workdir, spec.ext);
@@ -992,7 +997,12 @@ async fn finalize_track(
     // cover art is embedded only when `embed_albumart` is set
     let embed_art = if opts.embed_albumart { art } else { None };
     let ext = spec.ext.trim_start_matches('.');
-    let rules = opts.naming_rules();
+    let mut rules = opts.naming_rules();
+    if opts.artifacts_with_tracks {
+        // the album dir (the renamed template dir) already carries the
+        // template: tracks are placed flat inside it
+        rules.dir_template = String::new();
+    }
     // final relative path from the workdir: `<dir parts>/<stem>.<ext>`
     let rel = naming::track_rel_path(&rules, meta, item.number, ext);
     let wav_rel = naming::track_rel_path(&rules, meta, item.number, "wav");

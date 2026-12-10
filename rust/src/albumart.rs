@@ -1,12 +1,20 @@
 //! Album art: fetch cover art from providers and embed it into encoded files.
 //!
-//! Providers are tried in order — the Cover Art Archive (by MusicBrainz
-//! release id), iTunes (by artist + album), then Discogs (by artist + album,
-//! requiring an access token) — and the first hit wins.
-//! Fetching and embedding are gated separately (`fetch_albumart`,
-//! `embed_albumart`), mirroring the original's separation. Only JPEG/PNG are
-//! accepted (as in the original). The fetchers are best-effort: a provider
-//! that fails or has no art simply yields `None`.
+//! Every provider with art contributes its files (the original processes its
+//! provider list in order without an early exit): the Cover Art Archive (by
+//! MusicBrainz release id, front at the original's `original` + `large`
+//! sizes), iTunes (by artist + album, 600x600), then Discogs (by artist +
+//! album, requiring an access token). Files are saved under the original's
+//! filenames (`jack.caa.front.<size>.jpg`, `jack.itunes.<artist> - <album>.jpg`,
+//! `jack.discogs.<image-id>.jpg`) when `artifacts_with_tracks` is on, and
+//! always cached under `$XDG_CACHE_HOME/jack/art` so restarts do not
+//! re-download. Fetching and embedding are gated separately
+//! (`fetch_albumart`, `embed_albumart`), mirroring the original's separation.
+//! Only JPEG/PNG are accepted (as in the original). The fetchers are
+//! best-effort: a provider that fails or has no art simply contributes
+//! nothing.
+
+use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
@@ -46,18 +54,7 @@ impl AlbumArt {
 pub fn parse_caa_image_url(json: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
     let images = v.get("images")?.as_array()?;
-    let front = images
-        .iter()
-        .find(|img| {
-            img.get("types")
-                .and_then(|t| t.as_array())
-                .map(|t| {
-                    t.iter()
-                        .any(|ty| ty.as_str() == Some("Front"))
-                })
-                .unwrap_or(false)
-        })
-        .or_else(|| images.first())?;
+    let front = caa_front(images)?;
     front
         .get("image")
         .and_then(|i| i.as_str())
@@ -68,6 +65,53 @@ pub fn parse_caa_image_url(json: &str) -> Option<String> {
                 .and_then(|i| i.as_str())
         })
         .map(|s| s.to_string())
+}
+
+/// The front-cover image entry: the first `Front`-typed image, or the first
+/// image when none is typed.
+fn caa_front<'a>(images: &'a [serde_json::Value]) -> Option<&'a serde_json::Value> {
+    images
+        .iter()
+        .find(|img| {
+            img.get("types")
+                .and_then(|t| t.as_array())
+                .map(|t| {
+                    t.iter()
+                        .any(|ty| ty.as_str() == Some("Front"))
+                })
+                .unwrap_or(false)
+        })
+        .or_else(|| images.first())
+}
+
+/// The front-cover image's download URLs by size, in the original's default
+/// size order: `original` (the full-size `image` URL) and `large` (the
+/// thumbnail). Only sizes the response actually offers are returned.
+pub fn parse_caa_front_images(json: &str) -> Vec<(String, String)> {
+    let v: serde_json::Value = match serde_json::from_str(json) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    let images = match v.get("images").and_then(|i| i.as_array()) {
+        Some(a) => a,
+        None => return Vec::new(),
+    };
+    let front = match caa_front(images) {
+        Some(f) => f,
+        None => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    if let Some(u) = front.get("image").and_then(|i| i.as_str()) {
+        out.push(("original".to_string(), u.to_string()));
+    }
+    if let Some(u) = front
+        .get("thumbnails")
+        .and_then(|t| t.get("large"))
+        .and_then(|i| i.as_str())
+    {
+        out.push(("large".to_string(), u.to_string()));
+    }
+    out
 }
 
 /// Parse an iTunes search response, returning the first result's artwork URL
@@ -105,8 +149,9 @@ pub fn parse_discogs_search_id(json: &str) -> Option<String> {
 }
 
 /// Parse a Discogs release response, returning the best image URL. Prefers a
-/// `primary`-typed image and its largest size (`uri600`, falling back to
-/// `uri300`, `thumb`, `uri150`).
+/// `primary`-typed image and its full-size `uri` (falling back to `uri600`,
+/// `uri300`, `thumb`, `uri150`) — the original downloads the `uri` full-size
+/// image.
 pub fn parse_discogs_release_image(json: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
     let images = v.get("images")?.as_array()?;
@@ -114,12 +159,118 @@ pub fn parse_discogs_release_image(json: &str) -> Option<String> {
         .iter()
         .find(|img| img.get("type").and_then(|t| t.as_str()) == Some("primary"))
         .or_else(|| images.first())?;
-    for key in ["uri600", "uri300", "thumb", "uri150"] {
+    for key in ["uri", "uri600", "uri300", "thumb", "uri150"] {
         if let Some(url) = primary.get(key).and_then(|u| u.as_str()) {
             return Some(url.to_string());
         }
     }
     None
+}
+
+/// The image id from a signed Discogs image URL, or `None`.
+///
+/// The URL is imgproxy style: after the signature and the processing options,
+/// the trailing path segments hold the source path, base64url encoded (e.g.
+/// `s3://discogs-database-images/R-261718-1449656596-1124.jpeg`). The id is
+/// that basename without its extension — also what Discogs puts in the
+/// Content-Disposition of the download. Mirrors the original's
+/// `discogs_image_id`; callers must cope with `None`.
+pub fn discogs_image_id(url: &str) -> Option<String> {
+    // the URL path: everything after "host/", without query or fragment
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let path = rest
+        .split_once('/')
+        .map_or("", |(_, after_host)| after_host)
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("");
+    let path = strip_ext(path.trim_matches('/'));
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    for start in 0..segments.len() {
+        let blob: String = segments[start..].concat();
+        let decoded = match base64url_decode(&blob) {
+            Some(d) => d,
+            None => continue,
+        };
+        let s = match String::from_utf8(decoded) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        if s.starts_with("s3://") {
+            let base = s.rsplit('/').next().unwrap_or("");
+            return Some(strip_ext(base));
+        }
+    }
+    None
+}
+
+/// Strip a trailing file extension (`.xxx`, 2-5 alphanumeric chars), as the
+/// original's regex does.
+fn strip_ext(s: &str) -> String {
+    if let Some((stem, ext)) = s.rsplit_once('.') {
+        if !ext.is_empty() && ext.len() <= 5 && ext.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return stem.to_string();
+        }
+    }
+    s.to_string()
+}
+
+/// Decode base64url (no padding required), or `None` on an invalid character.
+fn base64url_decode(input: &str) -> Option<Vec<u8>> {
+    const CHARS: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut bits = 0u32;
+    let mut nbits = 0u32;
+    let mut out = Vec::new();
+    for b in input.bytes() {
+        if b == b'=' {
+            continue; // padding
+        }
+        let v = CHARS.iter().position(|&c| c == b)?;
+        bits = (bits << 6) | v as u32;
+        nbits += 6;
+        if nbits >= 8 {
+            nbits -= 8;
+            out.push((bits >> nbits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// A filesystem-safe, length-limited name fragment for art filenames (the
+/// original runs the iTunes name through its unusable-char map + truncation;
+/// the unsafe set matches the port's default naming rules).
+fn safe_art_name(name: &str) -> String {
+    let mut out: String = name
+        .chars()
+        .map(|c| {
+            if "/\\:*?\"<>|´\n\r\t".contains(c) {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    // collapse runs of whitespace to single spaces, trim, cap the length
+    while out.contains("  ") {
+        out = out.replace("  ", " ");
+    }
+    let out = out.trim().to_string();
+    let capped: String = out.chars().take(60).collect();
+    if capped.trim().is_empty() {
+        "albumart".to_string()
+    } else {
+        capped
+    }
+}
+
+/// The file extension of a URL's last path segment (default `jpg`).
+fn url_ext(url: &str) -> String {
+    let path = url.split(['?', '#']).next().unwrap_or("");
+    match path.rsplit_once('.') {
+        Some((_, e)) if !e.is_empty() && e.len() <= 5 => e.to_string(),
+        _ => "jpg".to_string(),
+    }
 }
 
 const USER_AGENT: &str = "jack-rs/0.1 (https://github.com/jack-cli-cd-ripper/jack)";
@@ -182,45 +333,174 @@ fn urlencode(s: &str) -> String {
     out
 }
 
-/// Fetch cover art for a release: try the Cover Art Archive (by MusicBrainz
-/// release id), then iTunes (by artist + album), then Discogs (by artist +
-/// album, requiring `discogs_token`). Best-effort — returns `None` when no
-/// provider has art.
-pub async fn fetch_cover_art(release: &Release, discogs_token: &str) -> Option<AlbumArt> {
+/// A fetched album-art file: the image plus the filename the original saves
+/// it under (`jack.caa.front.original.jpg` etc.) and the provider (its cache
+/// subdirectory).
+pub struct FetchedArt {
+    /// Provider key: `caa`, `itunes`, or `discogs`.
+    pub provider: &'static str,
+    /// The original-style filename (e.g. `jack.caa.front.large.jpg`).
+    pub filename: String,
+    /// The image.
+    pub art: AlbumArt,
+}
+
+/// Persistent album-art cache under `$XDG_CACHE_HOME/jack/art` (default
+/// `~/.cache/jack/art`), keyed by provider subdirectory + filename, so a
+/// restart (or a re-rip of the same disc) does not re-download.
+pub struct ArtCache {
+    dir: PathBuf,
+}
+
+impl ArtCache {
+    /// The cache under the XDG cache dir.
+    pub fn xdg() -> Self {
+        let base = std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(|h| PathBuf::from(h).join(".cache"))
+            })
+            .unwrap_or_else(|| PathBuf::from(".cache"));
+        Self {
+            dir: base.join("jack").join("art"),
+        }
+    }
+
+    /// A cache at an explicit directory (for tests).
+    pub fn new(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+
+    /// Cached bytes for a provider file, if present.
+    pub fn get(&self, provider: &str, filename: &str) -> Option<Vec<u8>> {
+        std::fs::read(self.dir.join(provider).join(filename)).ok()
+    }
+
+    /// Store bytes in the cache (best-effort: write errors are ignored).
+    pub fn put(&self, provider: &str, filename: &str, data: &[u8]) {
+        let dir = self.dir.join(provider);
+        if std::fs::create_dir_all(&dir).is_ok() {
+            let _ = std::fs::write(dir.join(filename), data);
+        }
+    }
+}
+
+/// Fetch one art file: a cache hit returns the bytes, otherwise download and
+/// store in the cache. Best-effort (`None` on failure).
+async fn fetch_cached(
+    cache: &ArtCache,
+    provider: &str,
+    filename: &str,
+    url: &str,
+) -> Option<AlbumArt> {
+    if let Some(data) = cache.get(provider, filename) {
+        if let Some(art) = AlbumArt::from_data(data) {
+            return Some(art);
+        }
+    }
+    let data = http_get_bytes(url).await.ok()?;
+    let art = AlbumArt::from_data(data.clone())?;
+    cache.put(provider, filename, &data);
+    Some(art)
+}
+
+/// Fetch cover art for a release from every provider that has art (the
+/// original processes its provider list in order without an early exit):
+/// CAA (MusicBrainz releases only), then iTunes, then Discogs (needs a
+/// token). The files come back in provider order — the first is the one to
+/// embed (CAA preferred, matching the original's choice of the CAA front
+/// original). Best-effort: `None` only when no provider has art. Downloads
+/// are cached (see [`ArtCache`]) so restarts do not re-fetch.
+pub async fn fetch_cover_art_files(
+    release: &Release,
+    discogs_token: &str,
+) -> Option<Vec<FetchedArt>> {
+    fetch_cover_art_files_with_cache(release, discogs_token, &ArtCache::xdg()).await
+}
+
+/// [`fetch_cover_art_files`] with an explicit cache (for tests).
+pub async fn fetch_cover_art_files_with_cache(
+    release: &Release,
+    discogs_token: &str,
+    cache: &ArtCache,
+) -> Option<Vec<FetchedArt>> {
+    let mut files = Vec::new();
     // Cover Art Archive (only for MusicBrainz releases; their `id` is a real
     // MB release id, unlike freedb/gnudb where it is the disc id).
     if release.source == MetadataServer::Musicbrainz
         && !release.id.is_empty()
-        && let Some(art) = fetch_caa(&release.id).await
+        && let Some(mut f) = fetch_caa_files(cache, &release.id).await
     {
-        return Some(art);
+        files.append(&mut f);
     }
-    // iTunes fallback (search by artist + album).
-    if let Some(art) = fetch_itunes(&release.artist, &release.album).await {
-        return Some(art);
+    // iTunes (search by artist + album).
+    if let Some(mut f) = fetch_itunes_files(cache, &release.artist, &release.album).await {
+        files.append(&mut f);
     }
-    // Discogs fallback (requires an access token; an empty token skips it).
-    if !discogs_token.is_empty()
-        && let Some(art) = fetch_discogs(&release.artist, &release.album, discogs_token).await
+    // Discogs (requires an access token; an empty token skips it). Relation
+    // ids from the MB release select the exact Discogs release, as the
+    // original does; without them the search flow finds the top match.
+    if let Some(mut f) = fetch_discogs_files(
+        cache,
+        &release.artist,
+        &release.album,
+        discogs_token,
+        &release.discogs_release_ids,
+    )
+    .await
     {
-        return Some(art);
+        files.append(&mut f);
     }
-    None
+    if files.is_empty() {
+        None
+    } else {
+        Some(files)
+    }
 }
 
-/// Fetch cover art from the Cover Art Archive by MusicBrainz release id:
-/// query the release, pick the front-cover image, download it. Best-effort.
-async fn fetch_caa(release_id: &str) -> Option<AlbumArt> {
+/// Fetch a single cover art image for a release (the first/best hit: the CAA
+/// front original when available). Convenience wrapper around
+/// [`fetch_cover_art_files`].
+pub async fn fetch_cover_art(release: &Release, discogs_token: &str) -> Option<AlbumArt> {
+    fetch_cover_art_files(release, discogs_token)
+        .await
+        .and_then(|mut f| f.drain(..).next().map(|x| x.art))
+}
+
+/// Cover Art Archive: the front image at the original's default sizes
+/// (`original` + `large`), under the original's filenames
+/// (`jack.caa.front.<size>.<ext>`). Best-effort per size; `None` when the
+/// release has no front image (or every download fails).
+async fn fetch_caa_files(cache: &ArtCache, release_id: &str) -> Option<Vec<FetchedArt>> {
     let url = format!("https://coverartarchive.org/release/{}/", release_id);
     let json = http_get_text(&url).await.ok()?;
-    let img_url = parse_caa_image_url(&json)?;
-    let data = http_get_bytes(&img_url).await.ok()?;
-    AlbumArt::from_data(data)
+    let mut files = Vec::new();
+    for (size, img_url) in parse_caa_front_images(&json) {
+        let filename = format!("jack.caa.front.{size}.{}", url_ext(&img_url));
+        if let Some(art) = fetch_cached(cache, "caa", &filename, &img_url).await {
+            files.push(FetchedArt {
+                provider: "caa",
+                filename,
+                art,
+            });
+        }
+    }
+    if files.is_empty() {
+        None
+    } else {
+        Some(files)
+    }
 }
 
 /// Fetch cover art from iTunes: search by artist + album, upscale the first
-/// result's thumbnail, download it. Best-effort.
-async fn fetch_itunes(artist: &str, album: &str) -> Option<AlbumArt> {
+/// result's thumbnail to 600x600 (the original's `standard` size), save as
+/// `jack.itunes.<artist> - <album>.jpg`. Best-effort.
+async fn fetch_itunes_files(
+    cache: &ArtCache,
+    artist: &str,
+    album: &str,
+) -> Option<Vec<FetchedArt>> {
     let term = format!("{artist} {album}").trim().to_string();
     let url = format!(
         "https://itunes.apple.com/search?term={}&entity=album&limit=1",
@@ -228,35 +508,121 @@ async fn fetch_itunes(artist: &str, album: &str) -> Option<AlbumArt> {
     );
     let json = http_get_text(&url).await.ok()?;
     let img_url = parse_itunes_artwork_url(&json)?;
-    let data = http_get_bytes(&upscale_itunes_url(&img_url)).await.ok()?;
-    AlbumArt::from_data(data)
+    let filename = format!(
+        "jack.itunes.{}.{}",
+        safe_art_name(&format!("{artist} - {album}")),
+        url_ext(&upscale_itunes_url(&img_url))
+    );
+    let art = fetch_cached(cache, "itunes", &filename, &upscale_itunes_url(&img_url)).await?;
+    Some(vec![FetchedArt {
+        provider: "itunes",
+        filename,
+        art,
+    }])
 }
 
-/// Fetch cover art from Discogs: search by artist + album, take the top
-/// release, then download its primary (largest) image. Discogs requires an
-/// access token, so an empty token skips it (returns `None`); any failure is
-/// best-effort (`None`).
-async fn fetch_discogs(artist: &str, album: &str, token: &str) -> Option<AlbumArt> {
+/// The `Content-Disposition` filename for an image URL (the name the server
+/// serves the file under), or `None` — the original names the Discogs file
+/// after it (falling back to a hash-derived name there; the port falls back
+/// to the image id).
+async fn content_disposition_filename(url: &str) -> Option<String> {
+    let client = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .build()
+        .ok()?;
+    let resp = client.head(url).send().await.ok()?;
+    let cd = resp.headers().get("content-disposition")?.to_str().ok()?;
+    let name = cd
+        .split_once("filename=")?
+        .1
+        .trim()
+        .trim_matches('"')
+        .to_string();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+/// Fetch cover art from Discogs. With relation ids (from the MB release's
+/// `type: discogs` relations, as the original does), each release is fetched
+/// directly; without them, the search flow finds the top release by
+/// artist + album. The primary (full-size) image is saved as
+/// `jack.discogs.<image-id>.<ext>` (the image id from the signed URL, falling
+/// back to the release id). Requires an access token, so an empty token skips
+/// it (returns `None`); any failure is best-effort (`None`).
+async fn fetch_discogs_files(
+    cache: &ArtCache,
+    artist: &str,
+    album: &str,
+    token: &str,
+    release_ids: &[String],
+) -> Option<Vec<FetchedArt>> {
     if token.is_empty() {
         return None;
     }
-    let term = format!("{artist} {album}").trim().to_string();
-    let search_url = format!(
-        "https://api.discogs.com/database/search?q={}&type=release&token={}",
-        urlencode(&term),
-        urlencode(token)
-    );
-    let json = http_get_text(&search_url).await.ok()?;
-    let release_id = parse_discogs_search_id(&json)?;
-    let release_url = format!(
-        "https://api.discogs.com/releases/{}?token={}",
-        release_id,
-        urlencode(token)
-    );
-    let json = http_get_text(&release_url).await.ok()?;
-    let img_url = parse_discogs_release_image(&json)?;
-    let data = http_get_bytes(&img_url).await.ok()?;
-    AlbumArt::from_data(data)
+    // the discogs release ids to fetch: the MB relations when present,
+    // otherwise a search for the top match
+    let ids: Vec<String> = if release_ids.is_empty() {
+        let term = format!("{artist} {album}").trim().to_string();
+        let search_url = format!(
+            "https://api.discogs.com/database/search?q={}&type=release&token={}",
+            urlencode(&term),
+            urlencode(token)
+        );
+        let json = http_get_text(&search_url).await.ok()?;
+        vec![parse_discogs_search_id(&json)?]
+    } else {
+        release_ids.to_vec()
+    };
+    let mut files = Vec::new();
+    for release_id in ids {
+        let release_url = format!(
+            "https://api.discogs.com/releases/{}?token={}",
+            release_id,
+            urlencode(token)
+        );
+        let json = match http_get_text(&release_url).await {
+            Ok(j) => j,
+            Err(_) => continue, // best-effort per release
+        };
+        let img_url = match parse_discogs_release_image(&json) {
+            Some(u) => u,
+            None => continue,
+        };
+        let image_id = discogs_image_id(&img_url).unwrap_or(release_id.clone());
+        // the original names the file after Discogs' Content-Disposition
+        // basename (e.g. `R-23699-1199378583.jpg`); fall back to the image id
+        let basename = match content_disposition_filename(&img_url).await {
+            Some(name) => safe_art_name(&name),
+            None => format!("{image_id}.{}", url_ext(&img_url)),
+        };
+        let filename = format!("jack.discogs.{basename}");
+        if let Some(art) = fetch_cached(cache, "discogs", &filename, &img_url).await {
+            files.push(FetchedArt {
+                provider: "discogs",
+                filename,
+                art,
+            });
+        }
+    }
+    if files.is_empty() {
+        None
+    } else {
+        Some(files)
+    }
+}
+
+/// Save fetched art files into a directory under their original-style
+/// filenames (the album dir, when `artifacts_with_tracks` is on). Overwrites
+/// existing files, so re-rips are idempotent.
+pub fn save_art_files(dir: &Path, files: &[FetchedArt]) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    for f in files {
+        std::fs::write(dir.join(&f.filename), &f.art.data)?;
+    }
+    Ok(())
 }
 
 /// Errors fetching album art (fetching is best-effort; callers usually map
@@ -378,5 +744,121 @@ mod tests {
         );
         assert_eq!(parse_discogs_release_image(r#"{"images": []}"#), None);
         assert_eq!(parse_discogs_release_image("{}"), None);
+    }
+
+    #[test]
+    fn parse_discogs_release_image_prefers_full_size_uri() {
+        // the original downloads the `uri` full-size image when present
+        let json = r#"{"images": [
+            {"type": "secondary", "uri600": "https://d/sec.jpg"},
+            {"type": "primary", "uri": "https://d/full.jpg", "uri600": "https://d/p600.jpg"}
+        ]}"#;
+        assert_eq!(
+            parse_discogs_release_image(json),
+            Some("https://d/full.jpg".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_caa_front_images_lists_sizes() {
+        let json = r#"{
+            "images": [
+                {"types": ["Back"], "image": "https://caa.example/back.png"},
+                {"types": ["Front"], "image": "https://caa.example/front.jpg",
+                 "thumbnails": {"large": "https://caa.example/front-large.jpg"}}
+            ]
+        }"#;
+        assert_eq!(
+            parse_caa_front_images(json),
+            vec![
+                ("original".to_string(), "https://caa.example/front.jpg".to_string()),
+                ("large".to_string(), "https://caa.example/front-large.jpg".to_string()),
+            ]
+        );
+        // only the thumbnail is offered
+        let json = r#"{"images": [{"types": ["Front"], "thumbnails": {"large": "https://caa.example/f-l.jpg"}}]}"#;
+        assert_eq!(
+            parse_caa_front_images(json),
+            vec![("large".to_string(), "https://caa.example/f-l.jpg".to_string())]
+        );
+        // no images / bad json
+        assert!(parse_caa_front_images(r#"{"images": []}"#).is_empty());
+        assert!(parse_caa_front_images("not json").is_empty());
+    }
+
+    #[test]
+    fn discogs_image_id_decodes_s3_source_path() {
+        // base64url of "s3://discogs-database-images/R-261718-1449656596-1124.jpeg"
+        let blob = "czM6Ly9kaXNjb2dzLWRhdGFiYXNlLWltYWdlcy9SLTI2MTcxOC0xNDQ5NjU2NTk2LTExMjQuanBlZw==";
+        let url = format!("https://image.discogs.com/sigabc/600x600/{blob}");
+        assert_eq!(
+            discogs_image_id(&url),
+            Some("R-261718-1449656596-1124".to_string())
+        );
+        // an undecodable path yields None (callers fall back to the release id)
+        assert_eq!(discogs_image_id("https://x/plain"), None);
+    }
+
+    #[test]
+    fn safe_art_name_maps_unusable_and_caps() {
+        assert_eq!(safe_art_name("Front 242 - Headhunter 2000"), "Front 242 - Headhunter 2000");
+        assert_eq!(safe_art_name("AC/DC: rock*?\"<>'|´"), "AC-DC- rock-----'--");
+        // whitespace runs collapse, result is trimmed and capped
+        assert_eq!(safe_art_name("  a   b  "), "a b");
+        let long: String = "x".repeat(100);
+        assert_eq!(safe_art_name(&long).len(), 60);
+        // unsafe chars map to '-', even when that's all there is
+        assert_eq!(safe_art_name("///"), "---");
+        // an empty result falls back to "albumart"
+        assert_eq!(safe_art_name("   "), "albumart");
+    }
+
+    #[test]
+    fn url_ext_takes_last_segment() {
+        assert_eq!(url_ext("https://x/a/b.jpg"), "jpg");
+        assert_eq!(url_ext("https://x/a/b.png?raw=1"), "png");
+        assert_eq!(url_ext("https://x/noext"), "jpg");
+    }
+
+    #[test]
+    fn art_cache_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("jackrs-artcache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = ArtCache::new(dir.clone());
+        // miss before put
+        assert!(cache.get("caa", "jack.caa.front.original.jpg").is_none());
+        // put creates the provider subdir; get round-trips
+        let jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x01];
+        cache.put("caa", "jack.caa.front.original.jpg", &jpeg);
+        assert_eq!(
+            cache.get("caa", "jack.caa.front.original.jpg"),
+            Some(jpeg.clone())
+        );
+        // other providers are separate keys
+        assert!(cache.get("discogs", "jack.caa.front.original.jpg").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_art_files_writes_original_style_names() {
+        let dir = std::env::temp_dir().join(format!("jackrs-saveart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02];
+        let files = vec![
+            FetchedArt {
+                provider: "caa",
+                filename: "jack.caa.front.original.jpg".to_string(),
+                art: AlbumArt::from_data(jpeg.clone()).unwrap(),
+            },
+            FetchedArt {
+                provider: "discogs",
+                filename: "jack.discogs.R-1-2.jpg".to_string(),
+                art: AlbumArt::from_data(jpeg).unwrap(),
+            },
+        ];
+        save_art_files(&dir, &files).unwrap();
+        assert!(dir.join("jack.caa.front.original.jpg").is_file());
+        assert!(dir.join("jack.discogs.R-1-2.jpg").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

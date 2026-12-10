@@ -57,6 +57,7 @@ const EDITABLE: &[&str] = &[
     "only_dae",
     "otf",
     "create_dirs",
+    "artifacts_with_tracks",
     "rename_fmt",
     "dir_template",
     "append_year",
@@ -434,6 +435,8 @@ button { background: #1d4d8f; color: #fff; border: 0; padding: .4rem .8rem;
   <input id="f-vbr" name="vbr" type="checkbox">
   <label for="f-keep_wavs">keep WAVs</label>
   <input id="f-keep_wavs" name="keep_wavs" type="checkbox">
+  <label for="f-artifacts_with_tracks" class="wide">artifacts with tracks (progress/toc/metadata/art in the album dir, as the original; off = at the workdir root, metadata/art cache-only)</label>
+  <input id="f-artifacts_with_tracks" name="artifacts_with_tracks" type="checkbox">
   <label for="f-set_tag">write tags</label>
   <input id="f-set_tag" name="set_tag" type="checkbox">
   <label for="f-fetch_albumart">fetch cover art</label>

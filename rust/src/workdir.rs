@@ -17,6 +17,9 @@ use crate::toc::{self, Toc};
 /// Name of the TOC file inside a workdir (original `_toc_file`).
 pub const TOC_FILE: &str = "jack.toc";
 
+/// Name of the source-TOC backup inside a workdir (original `_def_toc_orig`).
+pub const TOC_ORIG_FILE: &str = "jack.toc.orig";
+
 #[derive(Debug, Error)]
 pub enum WorkdirError {
     #[error("found more than one matching workdir: {}", describe(.0))]
@@ -125,7 +128,73 @@ fn create(toc: &Toc, opts: &Options) -> Result<Workdir, WorkdirError> {
             source,
         })?;
     }
+    // back up the source TOC once, as the original does (`_def_toc_orig`)
+    if let Some(src) = &opts.from_tocfile {
+        let orig = path.join(TOC_ORIG_FILE);
+        if !orig.exists() && src.is_file() {
+            std::fs::copy(src, &orig).map_err(|source| WorkdirError::Io {
+                path: orig,
+                source,
+            })?;
+        }
+    }
     Ok(Workdir { path, created: true })
+}
+
+/// Rename a freshly created scratch workdir (`jack-<discid>`) to its final
+/// album directory — `<root>/<dir_template>` rendered from the release — as
+/// the original does once metadata is known (`_rename_dir`). The whole
+/// scratch dir (TOC, progress, WAVs) moves with it. With an empty template
+/// (flat layout) or when the scratch dir *is* the root (`create_dirs` off),
+/// there is nothing to rename and the scratch path is returned unchanged. An
+/// existing target is merged into (scratch entries overwrite it), so re-rips
+/// stay idempotent.
+pub fn rename_to_template(
+    root: &Path,
+    scratch: &Path,
+    opts: &Options,
+    release: &crate::metadata::Release,
+) -> Result<PathBuf, WorkdirError> {
+    let meta = crate::pipeline::track_meta(Some(release), 1, "");
+    let rules = opts.naming_rules();
+    let parts = crate::naming::dir_parts(&rules.dir_template, &meta, 1, &rules);
+    if parts.is_empty() {
+        // flat layout: the scratch dir stays as-is
+        return Ok(scratch.to_path_buf());
+    }
+    let target = parts
+        .iter()
+        .fold(root.to_path_buf(), |p, part| p.join(part));
+    if target == scratch || scratch == root {
+        // nothing to move (the template *is* the scratch dir, or the scratch
+        // dir is the root itself — renaming it into its own subdirectory
+        // would be nonsensical)
+        return Ok(scratch.to_path_buf());
+    }
+    let io = |path: PathBuf, source: std::io::Error| WorkdirError::Io { path, source };
+    if !target.exists() {
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|source| io(parent.to_path_buf(), source))?;
+        }
+        std::fs::rename(scratch, &target).map_err(|source| io(target.clone(), source))?;
+    } else {
+        // merge the scratch entries into the existing target
+        std::fs::create_dir_all(&target).map_err(|source| io(target.clone(), source))?;
+        let entries =
+            std::fs::read_dir(scratch).map_err(|source| io(scratch.to_path_buf(), source))?;
+        for entry in entries {
+            let entry = entry.map_err(|source| io(scratch.to_path_buf(), source))?;
+            let dest = target.join(entry.file_name());
+            if dest.is_dir() {
+                let _ = std::fs::remove_dir_all(&dest);
+            } else if dest.exists() {
+                let _ = std::fs::remove_file(&dest);
+            }
+            std::fs::rename(entry.path(), &dest).map_err(|source| io(dest.clone(), source))?;
+        }
+        let _ = std::fs::remove_dir(scratch);
+    }
+    Ok(target)
 }
 
 #[cfg(test)]
@@ -268,6 +337,83 @@ mod tests {
         // the non-matching dir is ignored; a fresh one is created
         assert!(wd.created);
         assert_eq!(wd.path, home.join(format!("jack-{want}")));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn create_backs_up_source_toc() {
+        let home = temp_home("tocorig");
+        let src = home.join("data.toc");
+        std::fs::write(&src, sample_toc().to_cdrdao()).unwrap();
+        let mut opts = Options::default();
+        opts.workdir = home.join("lib");
+        opts.create_dirs = true;
+        opts.from_tocfile = Some(src.clone());
+        let wd = find_or_create(&sample_toc(), &opts).unwrap();
+        assert!(wd.path.join(TOC_ORIG_FILE).is_file());
+        assert_eq!(
+            std::fs::read(wd.path.join(TOC_ORIG_FILE)).unwrap(),
+            std::fs::read(&src).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn rename_to_template_moves_scratch() {
+        let home = temp_home("renametpl");
+        let root = home.join("lib");
+        let scratch = root.join("jack-scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(scratch.join(TOC_FILE), "toc").unwrap();
+        let release = crate::metadata::Release {
+            artist: "Front 242".into(),
+            album: "Headhunter 2000".into(),
+            ..Default::default()
+        };
+        let opts = Options::default(); // dir_template "%a/%l"
+        let target = rename_to_template(&root, &scratch, &opts, &release).unwrap();
+        assert_eq!(target, root.join("Front 242").join("Headhunter 2000"));
+        assert!(target.join(TOC_FILE).is_file());
+        assert!(!scratch.exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn rename_to_template_flat_keeps_scratch() {
+        let home = temp_home("renametpl-flat");
+        let root = home.join("lib");
+        let scratch = root.join("jack-scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let mut opts = Options::default();
+        opts.dir_template = String::new(); // flat: no album dir
+        let release = crate::metadata::Release::default();
+        let target = rename_to_template(&root, &scratch, &opts, &release).unwrap();
+        assert_eq!(target, scratch);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn rename_to_template_merges_existing_target() {
+        let home = temp_home("renametpl-merge");
+        let root = home.join("lib");
+        let scratch = root.join("jack-scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(scratch.join(TOC_FILE), "toc").unwrap();
+        // a pre-existing target (e.g. from a manually moved earlier rip)
+        let target = root.join("Front 242").join("Headhunter 2000");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("old.txt"), "old").unwrap();
+        let release = crate::metadata::Release {
+            artist: "Front 242".into(),
+            album: "Headhunter 2000".into(),
+            ..Default::default()
+        };
+        let opts = Options::default();
+        let got = rename_to_template(&root, &scratch, &opts, &release).unwrap();
+        assert_eq!(got, target);
+        assert!(target.join("old.txt").is_file()); // kept
+        assert!(target.join(TOC_FILE).is_file()); // moved in
+        assert!(!scratch.exists());
         let _ = std::fs::remove_dir_all(&home);
     }
 }

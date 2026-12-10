@@ -178,6 +178,11 @@ pub struct Cli {
     #[arg(short = 'D', long, num_args = 0..=1, default_missing_value = "true")]
     pub create_dirs: Option<bool>,
 
+    /// Put per-disc artifacts (progress, toc, metadata, album art) alongside
+    /// the tracks in the album dir, as the original does [default: true]
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub artifacts_with_tracks: Option<bool>,
+
     // -- naming & tagging --
     /// Naming template for track files; placeholders %a artist, %l album,
     /// %n track number, %t title, %y year, %Y smart year (see append_year),
@@ -555,6 +560,10 @@ pub struct Options {
     pub only_dae: bool,
     pub otf: bool,
     pub create_dirs: bool,
+    /// Put per-disc artifacts (progress, toc, metadata, album art) alongside
+    /// the tracks in the album dir (the original's layout); `false` keeps the
+    /// artifacts at the workdir root with metadata/art cached only.
+    pub artifacts_with_tracks: bool,
     // naming & tagging
     /// Naming template for track files (placeholders %a/%l/%n/%t/%y/%g).
     pub rename_fmt: String,
@@ -622,6 +631,7 @@ impl Default for Options {
             only_dae: false,
             otf: false,
             create_dirs: true,
+            artifacts_with_tracks: true,
             rename_fmt: "%a - %l - %n - %t".to_string(),
             dir_template: "%a/%l".to_string(),
             append_year: String::new(),
@@ -759,6 +769,7 @@ impl Options {
             "only_dae" => self.only_dae = need_bool(key, value)?,
             "otf" => self.otf = need_bool(key, value)?,
             "create_dirs" => self.create_dirs = need_bool(key, value)?,
+            "artifacts_with_tracks" => self.artifacts_with_tracks = need_bool(key, value)?,
             "rename_fmt" => self.rename_fmt = need_value(key, value)?.to_string(),
             "dir_template" => self.dir_template = need_value(key, value)?.to_string(),
             "append_year" => self.append_year = need_value(key, value)?.to_string(),
@@ -859,6 +870,9 @@ impl Options {
         }
         if let Some(v) = cli.create_dirs {
             self.create_dirs = v;
+        }
+        if let Some(v) = cli.artifacts_with_tracks {
+            self.artifacts_with_tracks = v;
         }
         if let Some(v) = &cli.rename_fmt {
             self.rename_fmt = v.clone();
@@ -972,6 +986,7 @@ impl Options {
         add("only_dae", self.only_dae.to_string());
         add("otf", self.otf.to_string());
         add("create_dirs", self.create_dirs.to_string());
+        add("artifacts_with_tracks", self.artifacts_with_tracks.to_string());
         add("rename_fmt", self.rename_fmt.clone());
         add("dir_template", self.dir_template.clone());
         add("append_year", self.append_year.clone());

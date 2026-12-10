@@ -6,7 +6,7 @@
 //! the HTTP clients are thin wrappers. Results are cached under the XDG
 //! cache dir keyed by server + disc id.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -114,6 +114,11 @@ pub struct Release {
     /// artist-credit entry (multi-value).
     #[serde(default)]
     pub album_artist_ids: Vec<String>,
+    /// Discogs release ids from the MB relations (`type: discogs`) — the
+    /// album-art fetcher uses them to select the exact Discogs release, as
+    /// the original does.
+    #[serde(default)]
+    pub discogs_release_ids: Vec<String>,
 }
 
 /// Result of a metadata query: candidate releases (best first).
@@ -211,6 +216,29 @@ fn credit_ids(credits: &[serde_json::Value]) -> Vec<String> {
         }
     }
     out
+}
+
+/// The Discogs release ids from a release's MB relations (`type:
+/// discogs`): the last path segment of each relation's URL resource (e.g.
+/// `https://www.discogs.com/release/23699` → `23699`). The album-art fetcher
+/// uses them to select the exact Discogs release, as the original does.
+fn discogs_ids_from_relations(release: &serde_json::Value) -> Vec<String> {
+    release
+        .get("relations")
+        .and_then(|r| r.as_array())
+        .map(|rels| {
+            rels.iter()
+                .filter(|r| r.get("type").and_then(|t| t.as_str()) == Some("discogs"))
+                .filter_map(|r| {
+                    r.get("url")
+                        .and_then(|u| u.get("resource"))
+                        .and_then(|s| s.as_str())
+                        .and_then(|res| res.split('/').rev().find(|s| !s.is_empty()))
+                        .map(|s| s.to_string())
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The highest-count genre(s): the name(s) whose `count` equals the maximum,
@@ -509,6 +537,7 @@ pub fn parse_musicbrainz(json: &str) -> Result<MetadataResult, MetadataError> {
                     .filter(|s| !s.is_empty())
                     .map(|s| s.to_string()),
                 album_artist_ids: credit_ids(credits),
+                discogs_release_ids: discogs_ids_from_relations(r),
             });
         }
     }
@@ -605,6 +634,7 @@ pub fn parse_freedb(
                 language: None,
                 release_group_id: None,
                 album_artist_ids: Vec::new(),
+                discogs_release_ids: Vec::new(),
             });
         }
         "210" | "211" => {
@@ -656,6 +686,7 @@ pub fn parse_freedb(
                     language: None,
                     release_group_id: None,
                     album_artist_ids: Vec::new(),
+                    discogs_release_ids: Vec::new(),
                 });
             }
         }
@@ -698,6 +729,11 @@ impl Cache {
         Cache { dir }
     }
 
+    /// The cache directory (for reporting where metadata is cached).
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     fn path(&self, server: &MetadataServer, disc_id: &str) -> PathBuf {
         let server = format!("{server:?}").to_lowercase();
         self.dir.join(format!("{server}-{disc_id}.json"))
@@ -728,6 +764,66 @@ impl Cache {
 }
 
 const USER_AGENT: &str = "jack-rs/0.1 (https://github.com/jack-cli-cd-ripper/jack)";
+
+/// Write the metadata form file (`jack.musicbrainz` / `jack.freedb`) into
+/// `dir`, mirroring the original: an existing file is rotated to `.bak`, and
+/// the new one holds the query id, query date, program version, chosen
+/// release index, and the parsed result. The XDG cache remains the source of
+/// truth for resuming; the form file is the alongside-the-tracks artifact.
+pub fn write_form_file(
+    dir: &Path,
+    file_stem: &str,
+    disc_id: &str,
+    result: &MetadataResult,
+) -> std::io::Result<PathBuf> {
+    let path = dir.join(file_stem);
+    if path.exists() {
+        let _ = std::fs::rename(&path, dir.join(format!("{file_stem}.bak")));
+    }
+    let query = serde_json::json!({
+        "query_id": disc_id,
+        "query_date": iso_timestamp(),
+        "prog_version": concat!("jack-rs ", env!("CARGO_PKG_VERSION")),
+        "chosen_release": 0,
+        "result": result,
+    });
+    let mut text = serde_json::to_string_pretty(&query)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    text.push('\n');
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(&path, text)?;
+    Ok(path)
+}
+
+/// An ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS`) for the form file's
+/// `query_date` (the original uses naive local time; UTC keeps it
+/// unambiguous).
+fn iso_timestamp() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = secs / 86400;
+    let tod = secs % 86400;
+    // civil calendar from days since the epoch (Howard Hinnant's algorithm)
+    let z = days + 719468;
+    let era = z / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}",
+        tod / 3600,
+        (tod % 3600) / 60,
+        tod % 60
+    )
+}
 
 /// GET a URL, returning the body text; error on a non-success status.
 async fn http_get(url: &str) -> Result<String, MetadataError> {
@@ -929,5 +1025,73 @@ mod tests {
         let loaded = cache.get(&MetadataServer::Musicbrainz, "rel-1").unwrap();
         assert_eq!(loaded, result);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_form_file_rotates_and_shapes() {
+        let dir = std::env::temp_dir().join(format!("jackrs-formfile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let result = MetadataResult {
+            releases: vec![Release {
+                id: "rel-1".into(),
+                artist: "A".into(),
+                album: "B".into(),
+                ..Default::default()
+            }],
+        };
+        // first write: no rotation
+        let path = write_form_file(&dir, "jack.musicbrainz", "disc-1", &result).unwrap();
+        assert_eq!(path, dir.join("jack.musicbrainz"));
+        assert!(!dir.join("jack.musicbrainz.bak").exists());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.ends_with('\n'));
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["query_id"], "disc-1");
+        assert_eq!(v["chosen_release"], 0);
+        assert!(v["prog_version"].as_str().unwrap().starts_with("jack-rs "));
+        assert!(v["query_date"].as_str().unwrap().contains('T'));
+        assert_eq!(v["result"]["releases"][0]["album"], "B");
+        // second write: the old file rotates to .bak
+        write_form_file(&dir, "jack.musicbrainz", "disc-1", &result).unwrap();
+        assert!(dir.join("jack.musicbrainz.bak").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn iso_timestamp_shape() {
+        let ts = iso_timestamp();
+        // YYYY-MM-DDTHH:MM:SS (UTC)
+        assert_eq!(ts.len(), 19, "{ts}");
+        let mut parts = ts.split('T');
+        let date = parts.next().unwrap();
+        let time = parts.next().unwrap();
+        assert_eq!(date.len(), 10);
+        assert_eq!(time.len(), 8);
+        // sanity: the year is recent
+        assert!(date.starts_with("20"), "{ts}");
+    }
+
+    #[test]
+    fn parses_discogs_relations() {
+        // the album-art fetcher selects the Discogs release from the MB
+        // relations (type "discogs"), as the original does
+        let json = r#"{
+            "releases": [{
+                "title": "X",
+                "id": "rel-1",
+                "relations": [
+                    {"type": "amazon asin", "url": {"resource": "https://www.amazon.de/x"}},
+                    {"type": "discogs", "url": {"resource": "https://www.discogs.com/release/23699"}},
+                    {"type": "discogs", "url": {"resource": "https://www.discogs.com/release/123/"}},
+                    {"type": "other"}
+                ]
+            }]
+        }"#;
+        let result = parse_musicbrainz(json).unwrap();
+        assert_eq!(
+            result.releases[0].discogs_release_ids,
+            vec!["23699".to_string(), "123".to_string()]
+        );
     }
 }

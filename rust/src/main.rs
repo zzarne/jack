@@ -88,29 +88,94 @@ async fn main() -> Result<()> {
 
     // find/create the workdir
     let wd = workdir::find_or_create(&toc, &opts)?;
-    println!(
-        "workdir: {}{}",
-        wd.path.display(),
-        if wd.created { " (created)" } else { "" }
-    );
 
-    // query metadata (best-effort); the top match feeds the encoder pretags
+    // query metadata (best-effort) before finalizing the layout: the album
+    // dir name comes from the release via `dir_template`. The top match
+    // feeds the encoder pretags, the tags, and the web UI's cover.
     let cache = metadata::Cache::xdg();
-    let mut pipe = pipeline::Pipeline::new(&toc, &opts, &wd.path);
-    let mut album_art = None;
+    let mut query_result = None;
+    let mut art_files = Vec::new();
     if let Ok(result) = metadata::query(opts.server.clone(), &ids, &toc, &cache).await
         && let Some(release) = result.releases.first()
     {
+        if opts.fetch_albumart {
+            art_files = albumart::fetch_cover_art_files(release, &opts.discogs_token)
+                .await
+                .unwrap_or_default();
+        }
+        query_result = Some((release.clone(), result));
+    }
+
+    // finalize the output dir: with `artifacts_with_tracks` (the original's
+    // layout), a freshly created scratch dir is renamed to the album dir
+    // (`<workdir>/<dir_template>`) and the metadata form file + fetched art
+    // are saved alongside the tracks; otherwise the artifacts stay at the
+    // workdir root and metadata/art are cache-only.
+    let out_dir = if wd.created && opts.artifacts_with_tracks {
+        match &query_result {
+            Some((release, _)) => workdir::rename_to_template(
+                &opts.workdir,
+                &wd.path,
+                &opts,
+                release,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!(" *warning* output dir: {e}");
+                wd.path.clone()
+            }),
+            None => wd.path.clone(),
+        }
+    } else {
+        wd.path.clone()
+    };
+
+    // state where the output goes and which settings influence it
+    println!(
+        "workdir: {}{}",
+        out_dir.display(),
+        if wd.created { " (created)" } else { "" }
+    );
+    println!(
+        "output:  {} root; album dir via dir_template \"{}\"; artifacts_with_tracks={} — {}",
+        opts.workdir.display(),
+        opts.dir_template,
+        opts.artifacts_with_tracks,
+        if opts.artifacts_with_tracks {
+            "progress/toc/metadata + art jpgs alongside the tracks"
+        } else {
+            "progress/toc at the root, tracks in dir_template subdirs; metadata + art cache-only"
+        }
+    );
+    println!(
+        "cache:   {} — metadata + album art (no re-download after restart)",
+        cache.dir().display()
+    );
+
+    let mut pipe = pipeline::Pipeline::new(&toc, &opts, &out_dir);
+    if let Some((release, result)) = &query_result {
         pipe = pipe.with_release(release.clone());
-        // fetch cover art (best-effort) when enabled; it is embedded into
-        // the encoded files and served by the web UI at GET /cover
-        if opts.fetch_albumart
-            && let Some(art) = albumart::fetch_cover_art(release, &opts.discogs_token).await
-        {
-            album_art = Some(art.clone());
-            pipe = pipe.with_album_art(art);
+        // embed the first fetched file (CAA preferred, as the original does)
+        if let Some(first) = art_files.first() {
+            pipe = pipe.with_album_art(first.art.clone());
+        }
+        // alongside-the-tracks artifacts (the original's layout)
+        if opts.artifacts_with_tracks {
+            let stem = match opts.server {
+                config::MetadataServer::Musicbrainz => "jack.musicbrainz",
+                _ => "jack.freedb",
+            };
+            if let Err(e) = metadata::write_form_file(&out_dir, stem, &ids.musicbrainz, result) {
+                eprintln!(" *warning* metadata form file: {e}");
+            }
+            if !art_files.is_empty()
+                && let Err(e) = albumart::save_art_files(&out_dir, &art_files)
+            {
+                eprintln!(" *warning* album art files: {e}");
+            }
         }
     }
+    // the art the web UI serves at GET /cover (the embedded one)
+    let web_art = art_files.first().map(|f| f.art.clone());
 
     // control channel for pipeline control (curses keys + web UI controls):
     // the UIs send pause/resume/refresh, the pipeline receives them
@@ -127,7 +192,7 @@ async fn main() -> Result<()> {
             pipe.status_sender(),
             paths.user.clone(),
             opts.clone(),
-            album_art,
+            web_art,
             control_tx.clone(),
         )?;
     }
