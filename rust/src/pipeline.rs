@@ -20,7 +20,9 @@ use tokio::task::JoinSet;
 use crate::config::Options;
 use crate::discid;
 use crate::metadata::Release;
+use crate::naming;
 use crate::progress::{self, ProgressEvent, TrackKey, What};
+use crate::tagging;
 use crate::todo::{self, DaeStatus, EncStatus, TodoItem};
 use crate::toc::{Toc, TocEntry};
 
@@ -46,6 +48,8 @@ pub enum PipelineError {
     Todo(#[from] todo::TodoError),
     #[error("task join error: {0}")]
     Join(String),
+    #[error("tagging error: {0}")]
+    Tag(String),
 }
 
 /// Optional metadata for pretag placeholders (`%t/%a/%l/%g/%y`). The pipeline
@@ -57,6 +61,27 @@ pub struct TrackMeta {
     pub title: String,
     pub genre: String,
     pub year: String,
+}
+
+/// Build a track's [`TrackMeta`] from a matched release (or the default when
+/// there is no metadata). The per-track title is looked up by track number;
+/// artist/album/genre/year come from the release. Shared by the resume check
+/// and the per-track task so both agree on the templated file name.
+pub fn track_meta(release: Option<&Release>, number: u32) -> TrackMeta {
+    release
+        .map(|r| TrackMeta {
+            artist: r.artist.clone(),
+            album: r.album.clone(),
+            title: r
+                .tracks
+                .iter()
+                .find(|t| t.number == number)
+                .map(|t| t.title.clone())
+                .unwrap_or_default(),
+            genre: r.genre.clone().unwrap_or_default(),
+            year: r.year.clone().unwrap_or_default(),
+        })
+        .unwrap_or_default()
 }
 
 /// An encoder backend with its command templates (from the original's
@@ -374,11 +399,18 @@ impl<'a> Pipeline<'a> {
     pub async fn run(&self) -> Result<Report, PipelineError> {
         let spec = encoder_spec(&self.opts.encoder_name)?;
         let mut items = todo::build_todo(self.toc, self.opts.tracks.as_deref())?;
-        // resume: skip tracks whose artifacts already exist (unless overwriting)
+        // resume: skip tracks whose artifacts already exist (unless overwriting).
+        // Check both the pre-metadata working name and the templated name, since
+        // a previous run may have renamed the files.
         if !self.opts.overwrite {
             for item in &mut items {
-                let encoded = item.encoded_path(self.workdir, spec.ext);
-                if todo::is_encoded_complete(&encoded) {
+                let meta = track_meta(self.release.as_ref(), item.number);
+                let stem = naming::file_stem(&self.opts.rename_fmt, &meta, item.number);
+                let working = item.encoded_path(self.workdir, spec.ext);
+                let templated = self
+                    .workdir
+                    .join(format!("{}.{}", stem, spec.ext.trim_start_matches('.')));
+                if todo::is_encoded_complete(&working) || todo::is_encoded_complete(&templated) {
                     item.dae = DaeStatus::Done;
                     item.enc = EncStatus::Done;
                 } else if let Some(e) = self
@@ -423,6 +455,8 @@ impl<'a> Pipeline<'a> {
         }));
         let _ = self.status_tx.send(shared.lock().unwrap().clone());
 
+        // total track count, captured before `items` is consumed by the loop
+        let total = items.len() as u32;
         let mut set: JoinSet<Result<TrackReport, PipelineError>> = JoinSet::new();
         for item in items {
             let entry = self
@@ -451,21 +485,7 @@ impl<'a> Pipeline<'a> {
                     enc: item.enc,
                 };
                 let wav = item.wav_path(&workdir);
-                let meta = release
-                    .as_ref()
-                    .map(|r| TrackMeta {
-                        artist: r.artist.clone(),
-                        album: r.album.clone(),
-                        title: r
-                            .tracks
-                            .iter()
-                            .find(|t| t.number == item.number)
-                            .map(|t| t.title.clone())
-                            .unwrap_or_default(),
-                        genre: r.genre.clone().unwrap_or_default(),
-                        year: r.year.clone().unwrap_or_default(),
-                    })
-                    .unwrap_or_default();
+                let meta = track_meta(release.as_ref(), item.number);
                 let ev = |what: What, data: &str| {
                     ProgressEvent::new(TrackKey::Track(item.number), what, data)
                 };
@@ -538,6 +558,16 @@ impl<'a> Pipeline<'a> {
                     }
                 } else if otf && report.dae == DaeStatus::Done && report.enc != EncStatus::Done {
                     report.enc = EncStatus::Done;
+                }
+                // Finalize: rename to the templated name + write tags.
+                // Non-fatal: a naming/tagging failure is logged as an `err`
+                // progress event. finalize_track is a no-op when there are no
+                // artifacts (e.g. DAE failed), so this is safe to call always.
+                if let Err(e) =
+                    finalize_track(&item, &spec, &opts, &workdir, &meta, total, &progress_path)
+                        .await
+                {
+                    let _ = progress::append(&progress_path, &ev(What::Error, &e.to_string()));
                 }
                 emit(report.dae, report.enc);
                 Ok(report)
@@ -642,6 +672,83 @@ async fn do_enc(
     }
     if !opts.keep_wavs {
         let _ = tokio::fs::remove_file(item.wav_path(workdir)).await;
+    }
+    Ok(())
+}
+
+/// Post-encode finalize: rename the track's artifacts from the working name
+/// (`track_%02d`) to the templated name, and write metadata tags. Renaming is
+/// collision-checked (an existing destination is left alone, so we never
+/// clobber); a `ren` progress event (`old-->new`) is emitted per rename. WAVs
+/// are renamed too when present (keep_wavs or only_dae) but are not tagged.
+async fn finalize_track(
+    item: &TodoItem,
+    spec: &EncoderSpec,
+    opts: &Options,
+    workdir: &Path,
+    meta: &TrackMeta,
+    total: u32,
+    progress_path: &Path,
+) -> Result<(), PipelineError> {
+    let stem = naming::file_stem(&opts.rename_fmt, meta, item.number);
+    if stem == item.name {
+        // Templated name equals the working name: nothing to rename, but still
+        // tag the encoded file if one was produced.
+        let encoded = item.encoded_path(workdir, spec.ext);
+        if opts.set_tag && encoded.exists() {
+            tagging::tag_file(&encoded, meta, item.number, total)
+                .map_err(|e| PipelineError::Tag(e.to_string()))?;
+        }
+        return Ok(());
+    }
+
+    let mut renamed = false;
+
+    // Rename the encoded file (if it exists) to the templated name.
+    let encoded_src = item.encoded_path(workdir, spec.ext);
+    let mut target = encoded_src.clone();
+    if encoded_src.exists() {
+        let dst = workdir.join(format!(
+            "{}.{}",
+            stem,
+            spec.ext.trim_start_matches('.')
+        ));
+        if !dst.exists() {
+            tokio::fs::rename(&encoded_src, &dst)
+                .await
+                .map_err(|e| PipelineError::Io {
+                    path: dst.clone(),
+                    source: e,
+                })?;
+            target = dst;
+            renamed = true;
+        }
+    }
+
+    // Rename the WAV too when it exists as an artifact (keep_wavs / only_dae).
+    let wav_src = item.wav_path(workdir);
+    let wav_dst = workdir.join(format!("{stem}.wav"));
+    if wav_src.exists() && !wav_dst.exists() {
+        let _ = tokio::fs::rename(&wav_src, &wav_dst).await;
+        renamed = true;
+    }
+
+    // Emit a ren progress event when we renamed an artifact.
+    if renamed {
+        let _ = progress::append(
+            progress_path,
+            &ProgressEvent::new(
+                TrackKey::Track(item.number),
+                What::Ren,
+                format!("{}-->{stem}", item.name),
+            ),
+        );
+    }
+
+    // Tag the encoded file (when present; WAVs are not tagged here).
+    if opts.set_tag && target.exists() {
+        tagging::tag_file(&target, meta, item.number, total)
+            .map_err(|e| PipelineError::Tag(e.to_string()))?;
     }
     Ok(())
 }

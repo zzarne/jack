@@ -149,6 +149,16 @@ pub struct Cli {
     #[arg(short = 'D', long, num_args = 0..=1, default_missing_value = "true")]
     pub create_dirs: Option<bool>,
 
+    // -- naming & tagging --
+    /// Naming template for track files; placeholders %a artist, %l album,
+    /// %n track number, %t title, %y year, %g genre [default: %a - %l - %n - %t]
+    #[arg(long)]
+    pub rename_fmt: Option<String>,
+
+    /// Write metadata tags to encoded files [default: true]
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub set_tag: Option<bool>,
+
     // -- workdir & tracks --
     /// Where to create directories and put the files [default: .]
     #[arg(short = 'w', long)]
@@ -367,6 +377,10 @@ pub struct Options {
     pub only_dae: bool,
     pub otf: bool,
     pub create_dirs: bool,
+    // naming & tagging
+    /// Naming template for track files (placeholders %a/%l/%n/%t/%y/%g).
+    pub rename_fmt: String,
+    pub set_tag: bool,
     // workdir & tracks
     pub workdir: PathBuf,
     pub scan_dirs: u32,
@@ -406,6 +420,8 @@ impl Default for Options {
             only_dae: false,
             otf: false,
             create_dirs: true,
+            rename_fmt: "%a - %l - %n - %t".to_string(),
+            set_tag: true,
             workdir: ".".into(),
             scan_dirs: 2,
             search: vec![".".to_string()],
@@ -497,6 +513,8 @@ impl Options {
             "only_dae" => self.only_dae = need_bool(key, value)?,
             "otf" => self.otf = need_bool(key, value)?,
             "create_dirs" => self.create_dirs = need_bool(key, value)?,
+            "rename_fmt" => self.rename_fmt = need_value(key, value)?.to_string(),
+            "set_tag" => self.set_tag = need_bool(key, value)?,
             "workdir" => self.workdir = PathBuf::from(need_value(key, value)?),
             "scan_dirs" => {
                 self.scan_dirs = need_value(key, value)?
@@ -581,6 +599,12 @@ impl Options {
         if let Some(v) = cli.create_dirs {
             self.create_dirs = v;
         }
+        if let Some(v) = &cli.rename_fmt {
+            self.rename_fmt = v.clone();
+        }
+        if let Some(v) = cli.set_tag {
+            self.set_tag = v;
+        }
         if let Some(v) = &cli.workdir {
             self.workdir.clone_from(v);
         }
@@ -659,6 +683,8 @@ impl Options {
         add("only_dae", self.only_dae.to_string());
         add("otf", self.otf.to_string());
         add("create_dirs", self.create_dirs.to_string());
+        add("rename_fmt", self.rename_fmt.clone());
+        add("set_tag", self.set_tag.to_string());
         add("workdir", self.workdir.display().to_string());
         add("scan_dirs", self.scan_dirs.to_string());
         add("search", self.search.join(" "));
@@ -872,6 +898,8 @@ quality: 7
             RcEntry::new("server", Some("gnudb".into())),
             RcEntry::new("terminal", Some("DUMB".into())), // case-insensitive
             RcEntry::new("search", Some("a b,c".into())),
+            RcEntry::new("rename_fmt", Some("%l - %n - %t".into())),
+            RcEntry::new("set_tag", Some("false".into())),
         ];
         for entry in &cases {
             assert!(
@@ -891,6 +919,8 @@ quality: 7
             opts.search,
             vec!["a".to_string(), "b".to_string(), "c".to_string()]
         );
+        assert_eq!(opts.rename_fmt, "%l - %n - %t");
+        assert!(!opts.set_tag);
     }
 
     #[test]
