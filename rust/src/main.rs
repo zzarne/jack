@@ -14,7 +14,7 @@ use jack_rs::{
     metadata,
     pipeline,
     toc,
-    ui::{DumbUi, Ui},
+    ui::{self, Ui},
     web, workdir,
 };
 
@@ -106,27 +106,14 @@ async fn main() -> Result<()> {
         web::spawn(addr, pipe.status_sender())?;
     }
 
-    // run the pipeline with a UI rendering live status (dumb backend for now;
-    // curses/web come in later slices)
-    let mut rx = pipe.subscribe();
+    // run the pipeline with a UI rendering live status (backend chosen by the
+    // `terminal` option: auto/curses/dumb)
+    let status_rx = pipe.subscribe();
     let (rep_tx, rep_rx) = tokio::sync::oneshot::channel();
+    let mut backend = ui::pick_backend(opts.terminal.clone());
     let ui_task = tokio::spawn(async move {
-        let mut ui = DumbUi::new();
-        let mut rep_rx = rep_rx;
-        loop {
-            tokio::select! {
-                recv = rx.recv() => match recv {
-                    Ok(s) => ui.update(&s),
-                    Err(_) => break,
-                },
-                report = &mut rep_rx => match report {
-                    Ok(r) => {
-                        ui.finish(&r);
-                        break;
-                    }
-                    Err(_) => break,
-                },
-            }
+        if let Err(e) = backend.run(status_rx, rep_rx).await {
+            eprintln!(" *warning* UI: {e}");
         }
     });
     let report = pipe.run().await?;
