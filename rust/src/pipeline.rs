@@ -9,15 +9,16 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use thiserror::Error;
 use tokio::process::Command;
-use tokio::sync::Semaphore;
+use tokio::sync::{broadcast, Semaphore};
 use tokio::task::JoinSet;
 
 use crate::config::Options;
+use crate::discid;
 use crate::metadata::Release;
 use crate::progress::{self, ProgressEvent, TrackKey, What};
 use crate::todo::{self, DaeStatus, EncStatus, TodoItem};
@@ -303,21 +304,42 @@ pub struct Report {
     pub errors: usize,
 }
 
+/// Per-track status for UI rendering.
+#[derive(Clone, Debug, Default)]
+pub struct TrackStatus {
+    pub number: u32,
+    pub name: String,
+    pub dae: DaeStatus,
+    pub enc: EncStatus,
+}
+
+/// A snapshot of the pipeline state, emitted on the status stream for UIs.
+#[derive(Clone, Debug, Default)]
+pub struct StatusSnapshot {
+    pub workdir: PathBuf,
+    pub disc_id: String,
+    pub release: Option<Release>,
+    pub tracks: Vec<TrackStatus>,
+}
+
 /// The rip/encode pipeline.
 pub struct Pipeline<'a> {
     toc: &'a Toc,
     opts: &'a Options,
     workdir: &'a Path,
     release: Option<Release>,
+    status_tx: broadcast::Sender<StatusSnapshot>,
 }
 
 impl<'a> Pipeline<'a> {
     pub fn new(toc: &'a Toc, opts: &'a Options, workdir: &'a Path) -> Self {
+        let (status_tx, _) = broadcast::channel(64);
         Self {
             toc,
             opts,
             workdir,
             release: None,
+            status_tx,
         }
     }
 
@@ -325,6 +347,11 @@ impl<'a> Pipeline<'a> {
     pub fn with_release(mut self, release: Release) -> Self {
         self.release = Some(release);
         self
+    }
+
+    /// Subscribe to the status stream (for UIs to render live progress).
+    pub fn subscribe(&self) -> broadcast::Receiver<StatusSnapshot> {
+        self.status_tx.subscribe()
     }
 
     /// Resolve the image file path (image mode) or `None` (device mode).
@@ -372,6 +399,23 @@ impl<'a> Pipeline<'a> {
         let dae_sem = Arc::new(Semaphore::new(self.opts.rippers.max(1) as usize));
         let enc_sem = Arc::new(Semaphore::new(self.opts.encoders.max(1) as usize));
         let release = self.release.clone();
+        let disc_id = discid::from_toc(self.toc).musicbrainz;
+        // shared live state for UI subscribers
+        let shared = Arc::new(Mutex::new(StatusSnapshot {
+            workdir: self.workdir.to_path_buf(),
+            disc_id,
+            release: release.clone(),
+            tracks: items
+                .iter()
+                .map(|i| TrackStatus {
+                    number: i.number,
+                    name: i.name.clone(),
+                    dae: i.dae,
+                    enc: i.enc,
+                })
+                .collect(),
+        }));
+        let _ = self.status_tx.send(shared.lock().unwrap().clone());
 
         let mut set: JoinSet<Result<TrackReport, PipelineError>> = JoinSet::new();
         for item in items {
@@ -388,6 +432,8 @@ impl<'a> Pipeline<'a> {
             let image = image.clone();
             let progress_path = progress_path.clone();
             let release = release.clone();
+            let status_tx = self.status_tx.clone();
+            let shared = shared.clone();
             let (track_sem, dae_sem, enc_sem) =
                 (track_sem.clone(), dae_sem.clone(), enc_sem.clone());
             set.spawn(async move {
@@ -417,6 +463,23 @@ impl<'a> Pipeline<'a> {
                 let ev = |what: What, data: &str| {
                     ProgressEvent::new(TrackKey::Track(item.number), what, data)
                 };
+                let emit = {
+                    let status_tx = status_tx.clone();
+                    let shared = shared.clone();
+                    move |dae: DaeStatus, enc: EncStatus| {
+                        let snap = {
+                            let mut s = shared.lock().unwrap();
+                            if let Some(t) =
+                                s.tracks.iter_mut().find(|t| t.number == item.number)
+                            {
+                                t.dae = dae;
+                                t.enc = enc;
+                            }
+                            s.clone()
+                        };
+                        let _ = status_tx.send(snap);
+                    }
+                };
                 // DAE stage (skipped when already complete)
                 if report.dae != DaeStatus::Done {
                     let _dae = dae_sem.acquire().await.expect("dae semaphore");
@@ -437,6 +500,7 @@ impl<'a> Pipeline<'a> {
                                 progress::append(&progress_path, &ev(What::Error, &e.to_string()));
                         }
                     }
+                    emit(report.dae, report.enc);
                 }
                 // ENC stage (skipped when complete; only_dae skips it; OTF
                 // encodes inside do_otf)
@@ -450,6 +514,7 @@ impl<'a> Pipeline<'a> {
                         tokio::time::sleep(Duration::from_secs(1)).await;
                     }
                     report.enc = EncStatus::Encoding;
+                    emit(report.dae, report.enc);
                     let _ = progress::append(&progress_path, &ev(What::Enc, "encoding"));
                     match do_enc(&item, &spec, &opts, &workdir, &meta).await {
                         Ok(()) => {
@@ -468,6 +533,7 @@ impl<'a> Pipeline<'a> {
                 } else if otf && report.dae == DaeStatus::Done && report.enc != EncStatus::Done {
                     report.enc = EncStatus::Done;
                 }
+                emit(report.dae, report.enc);
                 Ok(report)
             });
         }

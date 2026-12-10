@@ -13,8 +13,9 @@ use jack_rs::{
     discid,
     metadata,
     pipeline,
-    todo::{DaeStatus, EncStatus},
-    toc, workdir,
+    toc,
+    ui::{DumbUi, Ui},
+    workdir,
 };
 
 #[tokio::main]
@@ -93,55 +94,37 @@ async fn main() -> Result<()> {
     // query metadata (best-effort); the top match feeds the encoder pretags
     let cache = metadata::Cache::xdg();
     let mut pipe = pipeline::Pipeline::new(&toc, &opts, &wd.path);
-    match metadata::query(opts.server.clone(), &ids, &toc, &cache).await {
-        Ok(result) => {
-            if let Some(release) = result.releases.first() {
-                println!(
-                    "metadata: {} - {} ({})",
-                    release.artist,
-                    release.album,
-                    release.year.as_deref().unwrap_or("?")
-                );
-                pipe = pipe.with_release(release.clone());
+    if let Ok(result) = metadata::query(opts.server.clone(), &ids, &toc, &cache).await {
+        if let Some(release) = result.releases.first() {
+            pipe = pipe.with_release(release.clone());
+        }
+    }
+
+    // run the pipeline with a UI rendering live status (dumb backend for now;
+    // curses/web come in later slices)
+    let mut rx = pipe.subscribe();
+    let (rep_tx, rep_rx) = tokio::sync::oneshot::channel();
+    let ui_task = tokio::spawn(async move {
+        let mut ui = DumbUi::new();
+        let mut rep_rx = rep_rx;
+        loop {
+            tokio::select! {
+                recv = rx.recv() => match recv {
+                    Ok(s) => ui.update(&s),
+                    Err(_) => break,
+                },
+                report = &mut rep_rx => match report {
+                    Ok(r) => {
+                        ui.finish(&r);
+                        break;
+                    }
+                    Err(_) => break,
+                },
             }
         }
-        Err(e) => eprintln!(" *warning* metadata query failed: {e}"),
-    }
+    });
     let report = pipe.run().await?;
-
-    println!("The final status was:");
-    for t in &report.tracks {
-        println!(
-            "  {:>2} {:<20} dae={:<8} enc={}",
-            t.number,
-            t.name,
-            fmt_dae(t.dae),
-            fmt_enc(t.enc),
-        );
-    }
-    println!(
-        "All done. {} track(s), {} error(s)",
-        report.tracks.len(),
-        report.errors
-    );
+    let _ = rep_tx.send(report);
+    ui_task.await.ok();
     Ok(())
-}
-
-fn fmt_dae(s: DaeStatus) -> &'static str {
-    match s {
-        DaeStatus::Pending => "pending",
-        DaeStatus::Reading => "reading",
-        DaeStatus::Done => "done",
-        DaeStatus::Failed => "FAILED",
-    }
-}
-
-fn fmt_enc(s: EncStatus) -> &'static str {
-    match s {
-        EncStatus::Pending => "pending",
-        EncStatus::Queued => "queued",
-        EncStatus::Encoding => "encoding",
-        EncStatus::Done => "done",
-        EncStatus::Failed => "FAILED",
-    }
 }
