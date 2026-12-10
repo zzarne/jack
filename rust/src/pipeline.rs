@@ -538,16 +538,13 @@ impl<'a> Pipeline<'a> {
         // a previous run may have renamed the files.
         if !self.opts.overwrite {
             let ext = spec.ext.trim_start_matches('.');
+            let rules = self.opts.naming_rules();
             for item in &mut items {
                 let meta = track_meta(self.release.as_ref(), item.number);
                 let working = item.encoded_path(self.workdir, spec.ext);
-                let templated = self.workdir.join(naming::track_rel_path(
-                    &self.opts.dir_template,
-                    &self.opts.rename_fmt,
-                    &meta,
-                    item.number,
-                    ext,
-                ));
+                let templated =
+                    self.workdir
+                        .join(naming::track_rel_path(&rules, &meta, item.number, ext));
                 if todo::is_encoded_complete(&working) || todo::is_encoded_complete(&templated) {
                     item.dae = DaeStatus::Done;
                     item.enc = EncStatus::Done;
@@ -559,11 +556,7 @@ impl<'a> Pipeline<'a> {
                 {
                     let wav = item.wav_path(self.workdir);
                     let wav_templated = self.workdir.join(naming::track_rel_path(
-                        &self.opts.dir_template,
-                        &self.opts.rename_fmt,
-                        &meta,
-                        item.number,
-                        "wav",
+                        &rules, &meta, item.number, "wav",
                     ));
                     if todo::is_wav_complete(&wav, e.pregap, e.length)
                         || todo::is_wav_complete(&wav_templated, e.pregap, e.length)
@@ -930,10 +923,10 @@ async fn finalize_track(
     // cover art is embedded only when `embed_albumart` is set
     let embed_art = if opts.embed_albumart { art } else { None };
     let ext = spec.ext.trim_start_matches('.');
+    let rules = opts.naming_rules();
     // final relative path from the workdir: `<dir parts>/<stem>.<ext>`
-    let rel = naming::track_rel_path(&opts.dir_template, &opts.rename_fmt, meta, item.number, ext);
-    let wav_rel =
-        naming::track_rel_path(&opts.dir_template, &opts.rename_fmt, meta, item.number, "wav");
+    let rel = naming::track_rel_path(&rules, meta, item.number, ext);
+    let wav_rel = naming::track_rel_path(&rules, meta, item.number, "wav");
     let working_rel = format!("{}.{}", item.name, ext);
 
     // ensure the destination subdirectory exists (idempotent; a no-op for a

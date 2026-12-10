@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 use clap::{Parser, ValueEnum};
 use thiserror::Error;
 
+use crate::naming::NamingRules;
+
 /// rc file version the port writes and expects (original: 31).
 pub const RC_VERSION: u32 = 31;
 
@@ -187,6 +189,27 @@ pub struct Cli {
     /// [default: %a/%l]
     #[arg(long)]
     pub dir_template: Option<String>,
+
+    /// Naming template for Various Artists compilations
+    /// [default: %l - %n - %a - %t]
+    #[arg(long)]
+    pub rename_fmt_va: Option<String>,
+
+    /// Assume the CD has various artists (name files with rename_fmt_va)
+    /// [default: false]
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub various: Option<bool>,
+
+    /// Characters/patterns unusable in file names; an entry of the form
+    /// /regex/ is treated as a regular expression. Paired positionally with
+    /// replacement_chars
+    #[arg(long)]
+    pub unusable_chars: Option<Vec<String>>,
+
+    /// Replacements for unusable_chars, positionally paired; a shorter list is
+    /// stretched with its last entry
+    #[arg(long)]
+    pub replacement_chars: Option<Vec<String>>,
 
     /// Write metadata tags to encoded files [default: true]
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
@@ -374,18 +397,111 @@ fn unquote(value: String) -> String {
     }
 }
 
-/// Parse a list value: whitespace/comma separated; Python-literal style
-/// (`[a, b]`, quoted items) accepted for rc import compatibility.
+/// Parse a list value into items. Accepts Python-literal style: an optional
+/// `[...]` wrapper, comma/whitespace-separated bare items, and quoted items
+/// (`'...'` / `"..."`, optionally preceded by a literal prefix such as `u`,
+/// `r`, `b`, `f`) whose contents are kept verbatim — including spaces,
+/// commas, and empty entries (an empty entry is meaningful, e.g. a
+/// replacement that deletes a character). Backslash escapes inside quotes
+/// are preserved for the consumer to interpret (see `naming::unescape`).
 pub fn parse_list(value: &str) -> Vec<String> {
     let v = value.trim();
     let v = v
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(v);
-    v.split([',', ' ', '\t'])
-        .map(|item| item.trim().trim_matches(['\'', '"']).to_string())
-        .filter(|item| !item.is_empty())
-        .collect()
+    let mut items: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut started = false; // item has content (a quoted empty counts)
+    let mut quote: Option<char> = None;
+    let mut chars = v.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            // inside a quoted section: keep contents verbatim; a backslash
+            // escapes the next char (both kept, for later interpretation)
+            Some(q) => {
+                if c == '\\' {
+                    cur.push('\\');
+                    if let Some(n) = chars.next() {
+                        cur.push(n);
+                    }
+                } else if c == q {
+                    quote = None;
+                } else {
+                    cur.push(c);
+                }
+            }
+            // bare: accumulate until a separator; a quote char opens a quoted
+            // section (an optional literal prefix may precede it)
+            None => match c {
+                '\'' | '"' => {
+                    quote = Some(c);
+                    started = true;
+                }
+                'u' | 'r' | 'b' | 'f' if !started => {
+                    // possible Python literal prefix (u'\xb4', r"/\."): the
+                    // prefix is dropped when a quote follows
+                    let mut prefix = String::new();
+                    prefix.push(c);
+                    while prefix.len() < 3
+                        && matches!(chars.peek(), Some('u') | Some('r') | Some('b') | Some('f'))
+                    {
+                        prefix.push(chars.next().unwrap());
+                    }
+                    if matches!(chars.peek(), Some('\'') | Some('"')) {
+                        started = true; // the quote that follows opens the section
+                    } else {
+                        cur.push_str(&prefix);
+                        started = true;
+                    }
+                }
+                ',' | ' ' | '\t' | '\n' | '\r' => {
+                    if started {
+                        items.push(std::mem::take(&mut cur));
+                        started = false;
+                    }
+                }
+                _ => {
+                    cur.push(c);
+                    started = true;
+                }
+            },
+        }
+    }
+    if started {
+        items.push(cur);
+    }
+    items
+}
+
+/// Format a list of strings as a Python-literal rc value (`['a', 'b']`), so
+/// [`parse_list`] reads it back unchanged (entries may contain spaces, commas,
+/// backslash escapes, or quotes). Each entry is quoted with `'...'`, unless it
+/// contains a single quote and no double quote — then `"..."` is used so the
+/// entry needs no escaping; the chosen delimiter inside the entry is escaped
+/// with a backslash.
+fn format_list(items: &[String]) -> String {
+    let quoted: Vec<String> = items
+        .iter()
+        .map(|item| {
+            let delim = if item.contains('\'') && !item.contains('"') {
+                '"'
+            } else {
+                '\''
+            };
+            let mut q = String::new();
+            q.push(delim);
+            for ch in item.chars() {
+                if ch == delim {
+                    q.push('\\');
+                }
+                q.push(ch);
+            }
+            q.push(delim);
+            q
+        })
+        .collect();
+    format!("[{}]", quoted.join(", "))
 }
 
 /// Require a value for an option that needs one.
@@ -431,6 +547,16 @@ pub struct Options {
     /// Directory template for subdirectories (`/` separates levels); empty
     /// keeps files flat in the workdir.
     pub dir_template: String,
+    /// Naming template for Various Artists compilations.
+    pub rename_fmt_va: String,
+    /// Force Various-Artists naming regardless of the album artist.
+    pub various: bool,
+    /// Characters/patterns unusable in file names (`/regex/` entries are
+    /// regexes); paired positionally with `replacement_chars`.
+    pub unusable_chars: Vec<String>,
+    /// Replacements for `unusable_chars` (stretched with the last entry if
+    /// shorter).
+    pub replacement_chars: Vec<String>,
     pub set_tag: bool,
     pub fetch_albumart: bool,
     pub embed_albumart: bool,
@@ -479,6 +605,17 @@ impl Default for Options {
             create_dirs: true,
             rename_fmt: "%a - %l - %n - %t".to_string(),
             dir_template: "%a/%l".to_string(),
+            rename_fmt_va: "%l - %n - %a - %t".to_string(),
+            various: false,
+            // preserve the port's current sanitization as the default: the 9
+            // filesystem-unsafe chars each become "-", plus trim. The
+            // backslash is stored in rc-escaped form (`\\`) so it survives a
+            // format_list → parse_list round-trip (a lone `\` would eat the
+            // closing quote).
+            unusable_chars: ["/", "\\\\", ":", "*", "?", "\"", "<", ">", "|"]
+                .map(String::from)
+                .to_vec(),
+            replacement_chars: ["-"].map(String::from).to_vec(),
             set_tag: true,
             fetch_albumart: true,
             embed_albumart: true,
@@ -518,6 +655,21 @@ impl Options {
         }
         opts.apply_cli(cli, &mut warnings);
         (opts, warnings)
+    }
+
+    /// Build the naming configuration ([`NamingRules`]) from the naming
+    /// options, so the pipeline can name files without reaching into every
+    /// field. The directory template is shared; the file template is chosen
+    /// per track (VA vs regular) by [`NamingRules::file_template`].
+    pub fn naming_rules(&self) -> NamingRules {
+        NamingRules {
+            dir_template: self.dir_template.clone(),
+            rename_fmt: self.rename_fmt.clone(),
+            rename_fmt_va: self.rename_fmt_va.clone(),
+            various: self.various,
+            unusable: self.unusable_chars.clone(),
+            replacement: self.replacement_chars.clone(),
+        }
     }
 
     /// Apply one rc entry (bare key = bool true). Returns `Err(warning)`
@@ -588,6 +740,10 @@ impl Options {
             "create_dirs" => self.create_dirs = need_bool(key, value)?,
             "rename_fmt" => self.rename_fmt = need_value(key, value)?.to_string(),
             "dir_template" => self.dir_template = need_value(key, value)?.to_string(),
+            "rename_fmt_va" => self.rename_fmt_va = need_value(key, value)?.to_string(),
+            "various" => self.various = need_bool(key, value)?,
+            "unusable_chars" => self.unusable_chars = parse_list(need_value(key, value)?),
+            "replacement_chars" => self.replacement_chars = parse_list(need_value(key, value)?),
             "set_tag" => self.set_tag = need_bool(key, value)?,
             "fetch_albumart" => self.fetch_albumart = need_bool(key, value)?,
             "embed_albumart" => self.embed_albumart = need_bool(key, value)?,
@@ -688,6 +844,18 @@ impl Options {
         if let Some(v) = &cli.dir_template {
             self.dir_template = v.clone();
         }
+        if let Some(v) = &cli.rename_fmt_va {
+            self.rename_fmt_va = v.clone();
+        }
+        if let Some(v) = cli.various {
+            self.various = v;
+        }
+        if let Some(v) = &cli.unusable_chars {
+            self.unusable_chars = v.clone();
+        }
+        if let Some(v) = &cli.replacement_chars {
+            self.replacement_chars = v.clone();
+        }
         if let Some(v) = cli.set_tag {
             self.set_tag = v;
         }
@@ -781,6 +949,10 @@ impl Options {
         add("create_dirs", self.create_dirs.to_string());
         add("rename_fmt", self.rename_fmt.clone());
         add("dir_template", self.dir_template.clone());
+        add("rename_fmt_va", self.rename_fmt_va.clone());
+        add("various", self.various.to_string());
+        add("unusable_chars", format_list(&self.unusable_chars));
+        add("replacement_chars", format_list(&self.replacement_chars));
         add("set_tag", self.set_tag.to_string());
         add("fetch_albumart", self.fetch_albumart.to_string());
         add("embed_albumart", self.embed_albumart.to_string());
@@ -1231,5 +1403,52 @@ quality: 7
         assert_eq!(parse_list("[a, b, c]"), vec!["a", "b", "c"]);
         assert_eq!(parse_list("['a', 'b']"), vec!["a", "b"]);
         assert_eq!(parse_list("  "), Vec::<String>::new());
+    }
+
+    #[test]
+    fn parse_list_quoted_keeps_spaces_and_commas() {
+        // a quoted entry keeps its spaces and commas verbatim
+        assert_eq!(
+            parse_list("['a b', 'c,d']"),
+            vec!["a b".to_string(), "c,d".to_string()]
+        );
+        // a quoted regex entry keeps a space inside a character class
+        assert_eq!(
+            parse_list("['/[^ ]+/']"),
+            vec!["/[^ ]+/".to_string()]
+        );
+    }
+
+    #[test]
+    fn parse_list_empty_and_prefixed_entries() {
+        // an empty quoted entry is meaningful (kept), bare empties are not
+        assert_eq!(
+            parse_list("['', x, '']"),
+            vec!["".to_string(), "x".to_string(), "".to_string()]
+        );
+        // a Python literal prefix (u) is dropped; the content is kept verbatim
+        assert_eq!(parse_list(r"[u'\xb4']"), vec!["\\xb4".to_string()]);
+        // backslash escapes inside quotes are preserved for the consumer:
+        // `'\\'` → the two-char `\\`, `'\r'` → the two-char `\r`
+        assert_eq!(
+            parse_list(r"['\\', '\r']"),
+            vec!["\\\\".to_string(), "\\r".to_string()]
+        );
+    }
+
+    #[test]
+    fn format_list_roundtrips_through_parse_list() {
+        // entries spanning the tricky cases: a plain char, one with a space,
+        // one with a comma, an empty entry, a quote, and a backslash escape
+        let items = vec![
+            "/".to_string(),
+            "a b".to_string(),
+            "c,d".to_string(),
+            "".to_string(),
+            "'".to_string(),
+            "\\\\".to_string(), // the rc-escaped backslash `\\`
+        ];
+        let text = format_list(&items);
+        assert_eq!(parse_list(&text), items);
     }
 }

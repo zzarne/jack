@@ -59,6 +59,10 @@ const EDITABLE: &[&str] = &[
     "create_dirs",
     "rename_fmt",
     "dir_template",
+    "rename_fmt_va",
+    "various",
+    "unusable_chars",
+    "replacement_chars",
     "set_tag",
     "fetch_albumart",
     "embed_albumart",
@@ -441,6 +445,14 @@ button { background: #1d4d8f; color: #fff; border: 0; padding: .4rem .8rem;
   <input id="f-rename_fmt" name="rename_fmt" type="text" class="wide">
   <label for="f-dir_template" class="wide">directory template (%a artist, %l album; / separates levels, empty = flat)</label>
   <input id="f-dir_template" name="dir_template" type="text" class="wide">
+  <label for="f-rename_fmt_va" class="wide">VA naming template (Various Artists compilations; same placeholders)</label>
+  <input id="f-rename_fmt_va" name="rename_fmt_va" type="text" class="wide">
+  <label for="f-various">various artists (force VA naming)</label>
+  <input id="f-various" name="various" type="checkbox">
+  <label for="f-unusable_chars" class="wide">unusable chars (comma-separated; /regex/ entries are regexes)</label>
+  <input id="f-unusable_chars" name="unusable_chars" type="text" class="wide">
+  <label for="f-replacement_chars" class="wide">replacement chars (positionally paired; shorter list is stretched)</label>
+  <input id="f-replacement_chars" name="replacement_chars" type="text" class="wide">
   <div class="wide">
     <button type="submit">Save settings</button>
     <span id="settings-status"></span>
@@ -804,6 +816,31 @@ mod tests {
         }
         // values are strings (rc format)
         assert_eq!(map["encoder_name"], Value::String("oggenc".into()));
+    }
+
+    #[test]
+    fn naming_keys_validate_and_apply() {
+        // the four naming keys are exposed by the web UI ...
+        for key in ["rename_fmt_va", "various", "unusable_chars", "replacement_chars"] {
+            assert!(EDITABLE.contains(&key), "missing editable key {key}");
+        }
+        // ... and the post_settings validation path (EDITABLE filter +
+        // apply_rc) accepts representative values, retaining them
+        let mut opts = Options::default();
+        let edits = [
+            ("rename_fmt_va", "%n.%a - %t"),
+            ("various", "true"),
+            ("unusable_chars", "['/', ' ', '/\\s+/']"),
+            ("replacement_chars", "['_', '-', '_']"),
+        ];
+        for (key, value) in edits {
+            opts.apply_rc(&RcEntry::new(key.to_string(), Some(value.to_string())))
+                .unwrap_or_else(|e| panic!("apply_rc failed for {key}: {e}"));
+        }
+        assert_eq!(opts.rename_fmt_va, "%n.%a - %t");
+        assert!(opts.various);
+        assert_eq!(opts.unusable_chars, vec!["/", " ", "/\\s+/"]);
+        assert_eq!(opts.replacement_chars, vec!["_", "-", "_"]);
     }
 
     #[test]
