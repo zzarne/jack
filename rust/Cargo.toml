@@ -7,6 +7,10 @@ license = "GPL-2.0-or-later"
 repository = "https://github.com/jack-cli-cd-ripper/jack"
 readme = "README.md"
 
+[[bin]]
+name = "jack"
+path = "src/main.rs"
+
 [dependencies]
 anyhow = "1"
 thiserror = "2"

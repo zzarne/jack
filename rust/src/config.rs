@@ -1,0 +1,1043 @@
+//! Configuration: options, rc files, XDG paths.
+//!
+//! Precedence (as in the original): defaults < global rc < user rc < CLI.
+//!
+//! - **Options** are concrete typed fields; the CLI surface ([`Cli`]) uses
+//!   `Option<T>` so that "not given" can be distinguished from "given with
+//!   the default value" during the merge.
+//! - **rc files** keep the original's simple `key: value` format with the
+//!   original's internal (underscore) key names, so old rc files can be
+//!   imported. Lists are whitespace/comma separated; Python-literal style
+//!   (`[a, b]`, as the original wrote them) is also accepted on read.
+//! - **XDG**: the user rc lives at `$XDG_CONFIG_HOME/jack/jack4rc`
+//!   (default `~/.config/jack/jack4rc`); the global rc stays `/etc/jackrc`.
+//!   On first run (no user rc yet) the first existing legacy file
+//!   (`~/.jack4rc`, `~/.jack3rc`, `~/.jackrc`) is imported and written to
+//!   the XDG location; legacy files are ignored afterwards.
+
+use std::path::{Path, PathBuf};
+
+use clap::{Parser, ValueEnum};
+use thiserror::Error;
+
+/// rc file version the port writes and expects (original: 31).
+pub const RC_VERSION: u32 = 31;
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("cannot access '{path}': {source}")]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+}
+
+/// Metadata server choice.
+#[derive(Clone, Debug, PartialEq, Eq, Default, ValueEnum)]
+pub enum MetadataServer {
+    #[default]
+    Musicbrainz,
+    Gnudb,
+    Freedb,
+}
+
+impl std::str::FromStr for MetadataServer {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "musicbrainz" => Ok(Self::Musicbrainz),
+            "gnudb" => Ok(Self::Gnudb),
+            "freedb" => Ok(Self::Freedb),
+            other => Err(format!(
+                "unknown metadata server '{other}' (musicbrainz, gnudb, freedb)"
+            )),
+        }
+    }
+}
+
+/// Terminal backend choice.
+#[derive(Clone, Debug, PartialEq, Eq, Default, ValueEnum)]
+pub enum TerminalBackend {
+    #[default]
+    Auto,
+    Curses,
+    Dumb,
+}
+
+impl std::str::FromStr for TerminalBackend {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "curses" => Ok(Self::Curses),
+            "dumb" => Ok(Self::Dumb),
+            other => Err(format!(
+                "unknown terminal backend '{other}' (auto, curses, dumb)"
+            )),
+        }
+    }
+}
+
+/// Raw CLI surface. All option fields are `Option<T>`: `None` means "not
+/// given on the command line", so rc files and defaults can fill them.
+#[derive(Parser, Clone, Debug)]
+#[command(
+    name = "jack",
+    bin_name = "jack",
+    version,
+    about = "Extract audio from a CD and encode it using 3rd-party software"
+)]
+pub struct Cli {
+    // -- ripping & encoding --
+    /// Which program to use for extracting the audio data [default: cdparanoia]
+    #[arg(long)]
+    pub ripper: Option<String>,
+
+    /// Which device to use for ripping [default: /dev/cdrom]
+    #[arg(long)]
+    pub device: Option<String>,
+
+    /// Which encoder to use [default: oggenc]
+    #[arg(short = 'E', long)]
+    pub encoder_name: Option<String>,
+
+    /// Generate variable bitrate files; --vbr=false for constant [default: true]
+    #[arg(short = 'v', long, num_args = 0..=1, default_missing_value = "true")]
+    pub vbr: Option<bool>,
+
+    /// VBR encoding quality, -1 lowest to 10 highest [default: 6]
+    #[arg(long, value_parser = clap::value_parser!(i32).range(-1..=10))]
+    pub quality: Option<i32>,
+
+    /// Target bitrate in kbit/s for CBR [default: 160]
+    #[arg(short = 'b', long)]
+    pub bitrate: Option<u32>,
+
+    /// How many files to encode in parallel [default: 1]
+    #[arg(short = 'e', long)]
+    pub encoders: Option<u32>,
+
+    /// How many WAVs to read in advance [default: 99]
+    #[arg(short = 'a', long)]
+    pub read_ahead: Option<u32>,
+
+    /// Nice level of the encoders [default: 12]
+    #[arg(short = 'n', long)]
+    pub nice: Option<i32>,
+
+    /// Only start new encoders if load is below this [default: 10.0]
+    #[arg(long)]
+    pub max_load: Option<f64>,
+
+    /// Do not delete WAVs after encoding them [default: false]
+    #[arg(short = 'k', long, num_args = 0..=1, default_missing_value = "true")]
+    pub keep_wavs: Option<bool>,
+
+    /// Only produce WAVs (implies keep-wavs) [default: false]
+    #[arg(short = 'O', long, num_args = 0..=1, default_missing_value = "true")]
+    pub only_dae: Option<bool>,
+
+    /// On-the-fly encoding (experimental) [default: false]
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub otf: Option<bool>,
+
+    /// Create a subdirectory for the files [default: true]
+    #[arg(short = 'D', long, num_args = 0..=1, default_missing_value = "true")]
+    pub create_dirs: Option<bool>,
+
+    // -- workdir & tracks --
+    /// Where to create directories and put the files [default: .]
+    #[arg(short = 'w', long)]
+    pub workdir: Option<PathBuf>,
+
+    /// Scan this many directory levels deep when searching [default: 2]
+    #[arg(long)]
+    pub scan_dirs: Option<u32>,
+
+    /// Directories to search for existing workdirs [default: .]
+    #[arg(long, num_args = 1..)]
+    pub search: Option<Vec<String>>,
+
+    /// Which tracks to process, e.g. "1, 3, 5-9, 12-"
+    #[arg(short = 't', long)]
+    pub tracks: Option<String>,
+
+    /// Read another toc file which may point to an image file
+    #[arg(short = 'f', long)]
+    pub from_tocfile: Option<PathBuf>,
+
+    /// Read audio from an image file; optional explicit image path.
+    /// Without a path, the image is taken from the toc's FILE statements.
+    #[arg(short = 'F', long, num_args = 0..=1, default_missing_value = "")]
+    pub from_image: Option<String>,
+
+    // -- metadata --
+    /// Which metadata server to use [default: musicbrainz]
+    #[arg(long, value_enum)]
+    pub server: Option<MetadataServer>,
+
+    /// Never ask questions; only use metadata from a single exact match [default: false]
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub non_interactive: Option<bool>,
+
+    // -- user interfaces --
+    /// Which terminal backend to use [default: auto]
+    #[arg(long, value_enum)]
+    pub terminal: Option<TerminalBackend>,
+
+    /// Serve the web UI at [ip:]port, e.g. localhost:2424
+    #[arg(long)]
+    pub serve: Option<String>,
+
+    // -- misc --
+    /// Show debug information [default: false]
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub debug: Option<bool>,
+
+    /// Don't ask, just do (skip confirmations) [default: false]
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub force: Option<bool>,
+
+    /// Overwrite existing files [default: false]
+    #[arg(short = 'o', long, num_args = 0..=1, default_missing_value = "true")]
+    pub overwrite: Option<bool>,
+
+    // -- config verbs --
+    /// Set a config option: --set VAR VAL (repeatable)
+    #[arg(long, value_names = ["VAR", "VAL"], number_of_values = 2)]
+    pub set: Vec<String>,
+
+    /// Show the value of a config option (repeatable, then exit)
+    #[arg(long)]
+    pub get: Vec<String>,
+
+    /// Save the current options to the user rc file and exit
+    #[arg(long)]
+    pub save: bool,
+}
+
+/// One `key: value` line of an rc file; `value: None` means a bare key
+/// (bool option set to true).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RcEntry {
+    pub key: String,
+    pub value: Option<String>,
+}
+
+impl RcEntry {
+    pub fn new(key: impl Into<String>, value: Option<String>) -> Self {
+        Self {
+            key: key.into(),
+            value,
+        }
+    }
+}
+
+/// A parsed rc file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RcFile {
+    /// Version from the `#jackrc-version: N` comment, if present.
+    pub version: Option<u32>,
+    pub entries: Vec<RcEntry>,
+    pub warnings: Vec<String>,
+}
+
+/// Parse rc-file text (original `option: value  # comment` format).
+pub fn parse_rc(text: &str) -> RcFile {
+    let mut file = RcFile::default();
+    let mut first = true;
+    for (lineno, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('#') {
+            let comment = line[1..].trim();
+            if first {
+                if let Some(rest) = comment.strip_prefix("jackrc-version:") {
+                    match rest.trim().parse::<u32>() {
+                        Ok(v) => file.version = Some(v),
+                        Err(_) => file.warnings.push(format!(
+                            "line {}: jackrc-version is not a number",
+                            lineno + 1
+                        )),
+                    }
+                }
+            }
+            continue;
+        }
+        first = false;
+        let (key, value) = match line.split_once(':') {
+            Some((k, v)) => (k.trim(), Some(v.trim())),
+            None => (line, None),
+        };
+        if key.is_empty() {
+            file.warnings.push(format!("line {}: empty option name", lineno + 1));
+            continue;
+        }
+        // strip an inline comment (quote-aware) and surrounding quotes
+        let value = value.map(strip_comment).map(unquote);
+        file.entries
+            .push(RcEntry::new(key.to_string(), value));
+    }
+    if let Some(v) = file.version {
+        if v != RC_VERSION {
+            file.warnings.push(format!(
+                "rc file is of unknown version {v} (expected {RC_VERSION})"
+            ));
+        }
+    }
+    file
+}
+
+/// Strip a trailing `# comment` from a value, respecting double quotes.
+fn strip_comment(value: &str) -> String {
+    let mut in_quotes = false;
+    let mut chars = value.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '"' => in_quotes = !in_quotes,
+            '#' if !in_quotes => return value[..i].trim().to_string(),
+            _ => {}
+        }
+    }
+    value.trim().to_string()
+}
+
+/// Remove one layer of matching surrounding quotes.
+fn unquote(value: String) -> String {
+    let v = value.trim();
+    if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
+        v[1..v.len() - 1].to_string()
+    } else {
+        v.to_string()
+    }
+}
+
+/// Parse a list value: whitespace/comma separated; Python-literal style
+/// (`[a, b]`, quoted items) accepted for rc import compatibility.
+pub fn parse_list(value: &str) -> Vec<String> {
+    let v = value.trim();
+    let v = v
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(v);
+    v.split([',', ' ', '\t'])
+        .map(|item| item.trim().trim_matches(['\'', '"']).to_string())
+        .filter(|item| !item.is_empty())
+        .collect()
+}
+
+/// Require a value for an option that needs one.
+fn need_value<'a>(key: &str, value: Option<&'a str>) -> Result<&'a str, String> {
+    value.ok_or_else(|| format!("option '{key}' needs a value"))
+}
+
+/// Parse a boolean rc value; a missing value means true (bare key).
+fn need_bool(key: &str, value: Option<&str>) -> Result<bool, String> {
+    match value.map(|s| s.to_ascii_lowercase()).as_deref() {
+        None | Some("true") | Some("yes") | Some("1") | Some("on") => Ok(true),
+        Some("false") | Some("no") | Some("0") | Some("off") => Ok(false),
+        Some(other) => Err(format!(
+            "invalid value '{other}' for option '{key}' (expected a boolean)"
+        )),
+    }
+}
+
+/// Resolved settings: every option has a concrete value.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Options {
+    // ripping & encoding
+    pub ripper: String,
+    pub device: String,
+    pub encoder_name: String,
+    pub vbr: bool,
+    pub quality: i32,
+    pub bitrate: u32,
+    pub encoders: u32,
+    pub read_ahead: u32,
+    pub nice: i32,
+    pub max_load: f64,
+    pub keep_wavs: bool,
+    pub only_dae: bool,
+    pub otf: bool,
+    pub create_dirs: bool,
+    // workdir & tracks
+    pub workdir: PathBuf,
+    pub scan_dirs: u32,
+    pub search: Vec<String>,
+    pub tracks: Option<String>,
+    pub from_tocfile: Option<PathBuf>,
+    /// `None` = rip from device, `Some(None)` = read from image (inferred),
+    /// `Some(Some(path))` = read from the given image.
+    pub from_image: Option<Option<PathBuf>>,
+    // metadata
+    pub server: MetadataServer,
+    pub non_interactive: bool,
+    // user interfaces
+    pub terminal: TerminalBackend,
+    pub serve: Option<String>,
+    // misc
+    pub debug: bool,
+    pub force: bool,
+    pub overwrite: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            ripper: "cdparanoia".to_string(),
+            device: "/dev/cdrom".to_string(),
+            encoder_name: "oggenc".to_string(),
+            vbr: true,
+            quality: 6,
+            bitrate: 160,
+            encoders: 1,
+            read_ahead: 99,
+            nice: 12,
+            max_load: 10.0,
+            keep_wavs: false,
+            only_dae: false,
+            otf: false,
+            create_dirs: true,
+            workdir: ".".into(),
+            scan_dirs: 2,
+            search: vec![".".to_string()],
+            tracks: None,
+            from_tocfile: None,
+            from_image: None,
+            server: MetadataServer::default(),
+            non_interactive: false,
+            terminal: TerminalBackend::default(),
+            serve: None,
+            debug: false,
+            force: false,
+            overwrite: false,
+        }
+    }
+}
+
+impl Options {
+    /// Merge layers in precedence order: defaults (already in `self`),
+    /// then global rc, then user rc, then CLI (including `--set` pairs).
+    /// Bad values produce warnings instead of hard errors.
+    pub fn from_parts(
+        cli: &Cli,
+        global_rc: &[RcEntry],
+        user_rc: &[RcEntry],
+    ) -> (Self, Vec<String>) {
+        let mut opts = Self::default();
+        let mut warnings = Vec::new();
+        for entry in global_rc.iter().chain(user_rc) {
+            if let Err(w) = opts.apply_rc(entry) {
+                warnings.push(w);
+            }
+        }
+        opts.apply_cli(cli, &mut warnings);
+        (opts, warnings)
+    }
+
+    /// Apply one rc entry (bare key = bool true). Returns `Err(warning)`
+    /// for unknown keys or bad values; the caller decides how to react.
+    pub fn apply_rc(&mut self, entry: &RcEntry) -> Result<(), String> {
+        let key = entry.key.as_str();
+        let value = entry.value.as_deref();
+
+        match key {
+            "ripper" => self.ripper = need_value(key, value)?.to_string(),
+            "device" => self.device = need_value(key, value)?.to_string(),
+            "encoder_name" => self.encoder_name = need_value(key, value)?.to_string(),
+            "vbr" => self.vbr = need_bool(key, value)?,
+            "quality" => {
+                let q: i32 = need_value(key, value)?
+                    .parse()
+                    .map_err(|_| format!("option '{key}' needs an integer (-1..=10)"))?;
+                if !(-1..=10).contains(&q) {
+                    return Err(format!("quality {q} out of range (-1..=10)"));
+                }
+                self.quality = q;
+            }
+            "bitrate" => {
+                self.bitrate = need_value(key, value)?
+                    .parse()
+                    .map_err(|_| format!("option '{key}' needs an integer (kbit/s)"))?
+            }
+            "encoders" => {
+                self.encoders = need_value(key, value)?
+                    .parse()
+                    .map_err(|_| format!("option '{key}' needs an integer"))?
+            }
+            "read_ahead" => {
+                self.read_ahead = need_value(key, value)?
+                    .parse()
+                    .map_err(|_| format!("option '{key}' needs an integer"))?
+            }
+            "nice" => {
+                self.nice = need_value(key, value)?
+                    .parse()
+                    .map_err(|_| format!("option '{key}' needs an integer"))?
+            }
+            "max_load" => {
+                self.max_load = need_value(key, value)?
+                    .parse()
+                    .map_err(|_| format!("option '{key}' needs a number"))?
+            }
+            "keep_wavs" => self.keep_wavs = need_bool(key, value)?,
+            "only_dae" => self.only_dae = need_bool(key, value)?,
+            "otf" => self.otf = need_bool(key, value)?,
+            "create_dirs" => self.create_dirs = need_bool(key, value)?,
+            "workdir" => self.workdir = PathBuf::from(need_value(key, value)?),
+            "scan_dirs" => {
+                self.scan_dirs = need_value(key, value)?
+                    .parse()
+                    .map_err(|_| format!("option '{key}' needs an integer"))?
+            }
+            "search" => self.search = parse_list(need_value(key, value)?),
+            "tracks" => self.tracks = Some(need_value(key, value)?.to_string()),
+            "from_tocfile" => self.from_tocfile = Some(PathBuf::from(need_value(key, value)?)),
+            "from_image" => {
+                self.from_image = Some(match value {
+                    None | Some("true") | Some("") => None,
+                    Some(p) => Some(PathBuf::from(p)),
+                })
+            }
+            "server" => {
+                self.server = need_value(key, value)?
+                    .parse()
+                    .map_err(|e| format!("option '{key}': {e}"))?
+            }
+            "non_interactive" => self.non_interactive = need_bool(key, value)?,
+            "terminal" => {
+                self.terminal = need_value(key, value)?
+                    .parse()
+                    .map_err(|e| format!("option '{key}': {e}"))?
+            }
+            "serve" => self.serve = Some(need_value(key, value)?.to_string()),
+            "debug" => self.debug = need_bool(key, value)?,
+            "force" => self.force = need_bool(key, value)?,
+            "overwrite" => self.overwrite = need_bool(key, value)?,
+            other => {
+                return Err(format!("unknown config option '{other}'"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply the CLI surface on top (only fields that were given).
+    fn apply_cli(&mut self, cli: &Cli, warnings: &mut Vec<String>) {
+        if let Some(v) = &cli.ripper {
+            self.ripper.clone_from(v);
+        }
+        if let Some(v) = &cli.device {
+            self.device.clone_from(v);
+        }
+        if let Some(v) = &cli.encoder_name {
+            self.encoder_name.clone_from(v);
+        }
+        if let Some(v) = cli.vbr {
+            self.vbr = v;
+        }
+        if let Some(v) = cli.quality {
+            self.quality = v;
+        }
+        if let Some(v) = cli.bitrate {
+            self.bitrate = v;
+        }
+        if let Some(v) = cli.encoders {
+            self.encoders = v;
+        }
+        if let Some(v) = cli.read_ahead {
+            self.read_ahead = v;
+        }
+        if let Some(v) = cli.nice {
+            self.nice = v;
+        }
+        if let Some(v) = cli.max_load {
+            self.max_load = v;
+        }
+        if let Some(v) = cli.keep_wavs {
+            self.keep_wavs = v;
+        }
+        if let Some(v) = cli.only_dae {
+            self.only_dae = v;
+        }
+        if let Some(v) = cli.otf {
+            self.otf = v;
+        }
+        if let Some(v) = cli.create_dirs {
+            self.create_dirs = v;
+        }
+        if let Some(v) = &cli.workdir {
+            self.workdir.clone_from(v);
+        }
+        if let Some(v) = cli.scan_dirs {
+            self.scan_dirs = v;
+        }
+        if let Some(v) = &cli.search {
+            self.search.clone_from(v);
+        }
+        if cli.tracks.is_some() {
+            self.tracks = cli.tracks.clone();
+        }
+        if cli.from_tocfile.is_some() {
+            self.from_tocfile = cli.from_tocfile.clone();
+        }
+        if let Some(v) = &cli.from_image {
+            self.from_image = Some(if v.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(v))
+            });
+        }
+        if let Some(v) = &cli.server {
+            self.server = v.clone();
+        }
+        if let Some(v) = cli.non_interactive {
+            self.non_interactive = v;
+        }
+        if let Some(v) = &cli.terminal {
+            self.terminal = v.clone();
+        }
+        if cli.serve.is_some() {
+            self.serve = cli.serve.clone();
+        }
+        if let Some(v) = cli.debug {
+            self.debug = v;
+        }
+        if let Some(v) = cli.force {
+            self.force = v;
+        }
+        if let Some(v) = cli.overwrite {
+            self.overwrite = v;
+        }
+        // --set pairs apply last (they are explicit user intent)
+        for pair in cli.set.chunks(2) {
+            match pair {
+                [key, value] => {
+                    if let Err(w) =
+                        self.apply_rc(&RcEntry::new((*key).to_string(), Some((*value).to_string())))
+                    {
+                        warnings.push(format!("--set {key} {value}: {w}"));
+                    }
+                }
+                _ => warnings.push("--set expects VAR VAL pairs".to_string()),
+            }
+        }
+    }
+
+    /// All options as rc entries (for `--save`); options whose value is
+    /// "unset" (`None`) are omitted.
+    pub fn rc_entries(&self) -> Vec<RcEntry> {
+        let mut entries = Vec::new();
+        let mut add = |key: &str, value: String| entries.push(RcEntry::new(key, Some(value)));
+        add("ripper", self.ripper.clone());
+        add("device", self.device.clone());
+        add("encoder_name", self.encoder_name.clone());
+        add("vbr", self.vbr.to_string());
+        add("quality", self.quality.to_string());
+        add("bitrate", self.bitrate.to_string());
+        add("encoders", self.encoders.to_string());
+        add("read_ahead", self.read_ahead.to_string());
+        add("nice", self.nice.to_string());
+        add("max_load", self.max_load.to_string());
+        add("keep_wavs", self.keep_wavs.to_string());
+        add("only_dae", self.only_dae.to_string());
+        add("otf", self.otf.to_string());
+        add("create_dirs", self.create_dirs.to_string());
+        add("workdir", self.workdir.display().to_string());
+        add("scan_dirs", self.scan_dirs.to_string());
+        add("search", self.search.join(" "));
+        if let Some(v) = self.tracks.clone() {
+            add("tracks", v);
+        }
+        if let Some(p) = self.from_tocfile.as_ref() {
+            add("from_tocfile", p.display().to_string());
+        }
+        if let Some(img) = self.from_image.as_ref() {
+            add(
+                "from_image",
+                img.as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "true".to_string()),
+            );
+        }
+        add("server", format!("{:?}", self.server).to_lowercase());
+        add("non_interactive", self.non_interactive.to_string());
+        add("terminal", format!("{:?}", self.terminal).to_lowercase());
+        if let Some(v) = self.serve.clone() {
+            add("serve", v);
+        }
+        add("debug", self.debug.to_string());
+        add("force", self.force.to_string());
+        add("overwrite", self.overwrite.to_string());
+        entries
+    }
+
+    /// Render as rc-file text (with version comment).
+    pub fn to_rc_text(&self) -> String {
+        let mut out = format!("#jackrc-version:{RC_VERSION}\n");
+        for entry in self.rc_entries() {
+            match &entry.value {
+                Some(v) => out.push_str(&format!("{}: {}\n", entry.key, v)),
+                None => out.push_str(&format!("{}\n", entry.key)),
+            }
+        }
+        out
+    }
+
+    /// Value of one option as a string (for `--get`).
+    pub fn get(&self, key: &str) -> Option<String> {
+        self.rc_entries()
+            .into_iter()
+            .find(|e| e.key == key)
+            .and_then(|e| e.value)
+    }
+}
+
+/// Locations of the rc files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RcPaths {
+    /// Global rc (original location, kept).
+    pub global: PathBuf,
+    /// User rc (XDG).
+    pub user: PathBuf,
+    /// Legacy user rc candidates, in import preference order.
+    pub legacy: Vec<PathBuf>,
+}
+
+/// Compute rc locations from a home dir and optional XDG_CONFIG_HOME.
+pub fn rc_paths(home: &Path, xdg_config_home: Option<&Path>) -> RcPaths {
+    let config = xdg_config_home
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"));
+    RcPaths {
+        global: "/etc/jackrc".into(),
+        user: config.join("jack").join("jack4rc"),
+        legacy: vec![
+            home.join(".jack4rc"),
+            home.join(".jack3rc"),
+            home.join(".jackrc"),
+        ],
+    }
+}
+
+/// Compute rc locations from the environment (HOME, XDG_CONFIG_HOME).
+pub fn rc_paths_from_env() -> RcPaths {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+    rc_paths(&home, xdg.as_deref())
+}
+
+/// Read the rc layers: global rc (if present), then user rc (if present),
+/// else the first existing legacy file (which is migrated to the XDG
+/// location so subsequent runs use it and ignore the legacy file).
+pub fn load_rc_layers(paths: &RcPaths) -> (Vec<RcEntry>, Vec<RcEntry>, Vec<String>) {
+    let mut global = Vec::new();
+    let mut user = Vec::new();
+    let mut warnings = Vec::new();
+
+    if let Ok(text) = std::fs::read_to_string(&paths.global) {
+        let file = parse_rc(&text);
+        warnings.extend(
+            file.warnings
+                .into_iter()
+                .map(|w| format!("{}: {w}", paths.global.display())),
+        );
+        global = file.entries;
+    }
+
+    if paths.user.exists() {
+        if let Ok(text) = std::fs::read_to_string(&paths.user) {
+            let file = parse_rc(&text);
+            warnings.extend(
+                file.warnings
+                    .into_iter()
+                    .map(|w| format!("{}: {w}", paths.user.display())),
+            );
+            user = file.entries;
+        }
+    } else if let Some(legacy_path) = paths.legacy.iter().find(|p| p.exists()) {
+        if let Ok(text) = std::fs::read_to_string(legacy_path) {
+            let file = parse_rc(&text);
+            warnings.extend(
+                file.warnings
+                    .into_iter()
+                    .map(|w| format!("{}: {w}", legacy_path.display())),
+            );
+            user = file.entries;
+            // migrate: write the XDG rc so legacy files are ignored later
+            if let Err(e) = write_rc(&paths.user, &user) {
+                warnings.push(format!(
+                    "migration to {}: {e}",
+                    paths.user.display()
+                ));
+            }
+        }
+    }
+
+    (global, user, warnings)
+}
+
+/// Write rc entries to a file (creating parent dirs), with version line.
+pub fn write_rc(path: &Path, entries: &[RcEntry]) -> Result<(), ConfigError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    let mut text = format!("#jackrc-version:{RC_VERSION}\n");
+    for entry in entries {
+        match &entry.value {
+            Some(v) => text.push_str(&format!("{}: {}\n", entry.key, v)),
+            None => text.push_str(&format!("{}\n", entry.key)),
+        }
+    }
+    std::fs::write(path, text).map_err(|source| ConfigError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_home(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("jackrs-config-{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn parse_rc_full_format() {
+        let file = parse_rc(
+            r#"#jackrc-version:31
+# a comment
+encoder_name: flac  # inline comment
+vbr
+terminal: "curses"
+search: [music, rock]
+quality: 7
+"#,
+        );
+        assert_eq!(file.version, Some(31));
+        assert!(file.warnings.is_empty());
+        assert_eq!(
+            file.entries,
+            vec![
+                RcEntry::new("encoder_name", Some("flac".to_string())),
+                RcEntry::new("vbr", None),
+                RcEntry::new("terminal", Some("curses".to_string())),
+                RcEntry::new("search", Some("[music, rock]".to_string())),
+                RcEntry::new("quality", Some("7".to_string())),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_rc_warns_on_bad_version() {
+        let file = parse_rc("#jackrc-version:99\nforce\n");
+        assert_eq!(file.version, Some(99));
+        assert!(!file.warnings.is_empty());
+    }
+
+    #[test]
+    fn apply_rc_covers_types() {
+        let mut opts = Options::default();
+        let cases = vec![
+            RcEntry::new("debug", None), // bare bool -> true
+            RcEntry::new("vbr", Some("false".into())),
+            RcEntry::new("encoder_name", Some("flac".into())),
+            RcEntry::new("quality", Some("-1".into())),
+            RcEntry::new("max_load", Some("2.5".into())),
+            RcEntry::new("server", Some("gnudb".into())),
+            RcEntry::new("terminal", Some("DUMB".into())), // case-insensitive
+            RcEntry::new("search", Some("a b,c".into())),
+        ];
+        for entry in &cases {
+            assert!(
+                opts.apply_rc(entry).is_ok(),
+                "apply_rc failed for {:?}",
+                entry.key
+            );
+        }
+        assert!(opts.debug);
+        assert!(!opts.vbr);
+        assert_eq!(opts.encoder_name, "flac");
+        assert_eq!(opts.quality, -1);
+        assert_eq!(opts.max_load, 2.5);
+        assert_eq!(opts.server, MetadataServer::Gnudb);
+        assert_eq!(opts.terminal, TerminalBackend::Dumb);
+        assert_eq!(
+            opts.search,
+            vec!["a".to_string(), "b".to_string(), "c".to_string()]
+        );
+    }
+
+    #[test]
+    fn apply_rc_rejects_bad_values() {
+        let mut opts = Options::default();
+        assert!(opts.apply_rc(&RcEntry::new("bogus_key", None)).is_err());
+        assert!(opts
+            .apply_rc(&RcEntry::new("vbr", Some("maybe".into())))
+            .is_err());
+        assert!(opts
+            .apply_rc(&RcEntry::new("quality", Some("42".into())))
+            .is_err()); // out of range
+        assert!(opts
+            .apply_rc(&RcEntry::new("bitrate", Some("abc".into())))
+            .is_err());
+        assert!(opts.apply_rc(&RcEntry::new("encoder_name", None)).is_err()); // needs value
+        // defaults untouched after failures
+        assert!(opts.vbr);
+        assert_eq!(opts.encoder_name, "oggenc");
+    }
+
+    #[test]
+    fn precedence_cli_over_rc_over_defaults() {
+        let cli = Cli::parse_from([
+            "jack",
+            "--encoder-name",
+            "lame",
+            "--quality",
+            "9",
+            "--set",
+            "terminal",
+            "dumb",
+        ]);
+        let global = vec![RcEntry::new("encoder_name", Some("flac".into()))];
+        let user = vec![
+            RcEntry::new("encoder_name", Some("fdkaac".into())),
+            RcEntry::new("bitrate", Some("320".into())),
+        ];
+        let (opts, warnings) = Options::from_parts(&cli, &global, &user);
+        assert!(warnings.is_empty());
+        // CLI wins over rc
+        assert_eq!(opts.encoder_name, "lame");
+        assert_eq!(opts.quality, 9);
+        // rc wins over default
+        assert_eq!(opts.bitrate, 320);
+        // --set applied
+        assert_eq!(opts.terminal, TerminalBackend::Dumb);
+        // untouched option keeps its default
+        assert_eq!(opts.encoders, 1);
+    }
+
+    #[test]
+    fn from_image_cli_shapes() {
+        let cli = Cli::parse_from(["jack", "-F"]);
+        let (opts, _) = Options::from_parts(&cli, &[], &[]);
+        assert_eq!(opts.from_image, Some(None)); // image mode, inferred
+
+        let cli = Cli::parse_from(["jack", "-F", "/some/img.bin"]);
+        let (opts, _) = Options::from_parts(&cli, &[], &[]);
+        assert_eq!(opts.from_image, Some(Some("/some/img.bin".into())));
+
+        let cli = Cli::parse_from(["jack"]);
+        let (opts, _) = Options::from_parts(&cli, &[], &[]);
+        assert_eq!(opts.from_image, None); // device mode
+    }
+
+    #[test]
+    fn save_roundtrip() {
+        let mut opts = Options::default();
+        opts.encoder_name = "flac".into();
+        opts.tracks = Some("1, 3-".into());
+        opts.from_image = Some(Some("/img/data.bin".into()));
+        let text = opts.to_rc_text();
+        let file = parse_rc(&text);
+        assert!(file.warnings.is_empty());
+        let mut reloaded = Options::default();
+        for entry in &file.entries {
+            assert!(
+                reloaded.apply_rc(entry).is_ok(),
+                "failed on {:?}",
+                entry.key
+            );
+        }
+        assert_eq!(reloaded, opts);
+    }
+
+    #[test]
+    fn get_option_value() {
+        let opts = Options::default();
+        assert_eq!(opts.get("encoder_name").as_deref(), Some("oggenc"));
+        assert_eq!(opts.get("vbr").as_deref(), Some("true"));
+        assert_eq!(opts.get("tracks"), None); // unset option omitted
+        assert_eq!(opts.get("nope"), None);
+    }
+
+    #[test]
+    fn rc_paths_layout() {
+        let home = Path::new("/home/tester");
+        let paths = rc_paths(home, None);
+        assert_eq!(paths.global, Path::new("/etc/jackrc"));
+        assert_eq!(
+            paths.user,
+            Path::new("/home/tester/.config/jack/jack4rc")
+        );
+        assert_eq!(
+            paths.legacy,
+            vec![
+                Path::new("/home/tester/.jack4rc").to_path_buf(),
+                Path::new("/home/tester/.jack3rc").to_path_buf(),
+                Path::new("/home/tester/.jackrc").to_path_buf(),
+            ]
+        );
+        let paths = rc_paths(home, Some(Path::new("/xdg/cfg")));
+        assert_eq!(paths.user, Path::new("/xdg/cfg/jack/jack4rc"));
+    }
+
+    #[test]
+    fn legacy_import_migrates() {
+        let home = temp_home("legacy-import");
+        std::fs::write(
+            home.join(".jackrc"),
+            "#jackrc-version:31\nencoder_name: flac\nworkdir: mydir\n",
+        )
+        .unwrap();
+        let paths = rc_paths(&home, None);
+        let (global, user, warnings) = load_rc_layers(&paths);
+        assert!(global.is_empty());
+        assert!(warnings.is_empty());
+        assert_eq!(
+            user,
+            vec![
+                RcEntry::new("encoder_name", Some("flac".into())),
+                RcEntry::new("workdir", Some("mydir".into())),
+            ]
+        );
+        // migrated file exists at the XDG location
+        assert!(paths.user.exists());
+        let text = std::fs::read_to_string(&paths.user).unwrap();
+        assert!(text.starts_with("#jackrc-version:31\n"));
+        assert!(text.contains("encoder_name: flac"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn user_rc_preferred_over_legacy() {
+        let home = temp_home("user-preferred");
+        std::fs::create_dir_all(home.join(".config/jack")).unwrap();
+        std::fs::write(home.join(".config/jack/jack4rc"), "force\n").unwrap();
+        std::fs::write(home.join(".jackrc"), "encoder_name: flac\n").unwrap();
+        let paths = rc_paths(&home, None);
+        let (_, user, _) = load_rc_layers(&paths);
+        // legacy ignored because the XDG rc exists
+        assert_eq!(user, vec![RcEntry::new("force", None)]);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn parse_list_variants() {
+        assert_eq!(parse_list("a b c"), vec!["a", "b", "c"]);
+        assert_eq!(parse_list("a, b, c"), vec!["a", "b", "c"]);
+        assert_eq!(parse_list("[a, b, c]"), vec!["a", "b", "c"]);
+        assert_eq!(parse_list("['a', 'b']"), vec!["a", "b"]);
+        assert_eq!(parse_list("  "), Vec::<String>::new());
+    }
+}

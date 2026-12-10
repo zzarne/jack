@@ -11,6 +11,7 @@
 //! See README.md for the full design.
 
 pub mod cdtime;
+pub mod config;
 pub mod discid;
 pub mod toc;
 

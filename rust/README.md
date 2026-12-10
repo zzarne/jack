@@ -46,7 +46,16 @@ domain/      TOC model · cdrdao TOC parser · CDTime · disc IDs ·
 - `config` — option definitions (clap), rc-file read/write/merge, XDG paths.
   Precedence: defaults < global rc < user rc < CLI (same as original).
   First run imports `~/.jack4rc`/`~/.jack3rc` (and legacy `~/.jackrc`), then
-  stores everything per XDG rules.
+  stores everything per XDG rules. Implementation: concrete typed `Options`
+  fields + an all-`Option<T>` clap `Cli` surface so "not given" can be told
+  from "given with the default value" during the merge; rc files keep the
+  original's `key: value` format with underscore internal key names (bare
+  key = bool true), lists are whitespace/comma separated (Python-literal
+  `[a, b]` style also accepted on read), bad rc values warn instead of error.
+  User rc lives at `$XDG_CONFIG_HOME/jack/jack4rc` (default
+  `~/.config/jack/jack4rc`), global rc stays `/etc/jackrc`; legacy files are
+  ignored after the first-run migration. Bools use positive long names with
+  `--name=false` negation (no `--no-X` aliases).
 - `naming` — rename/dir templates (`%a - %l - %n - %t` style), char filters
   (typed, not `exec`'d Python), m3u generation.
 - `tagging` — post-encode tagging via `lofty` (ID3v2.4, Vorbis comments, MP4

@@ -3,44 +3,47 @@
 //! Slice 1 (domain core): parse the CLI and report a cdrdao TOC when one
 //! is given. Pipeline and UI come in later slices.
 
-use std::path::PathBuf;
-
+use anyhow::Result;
 use clap::Parser;
 
-use jack_rs::cdtime::CDTime;
-use jack_rs::toc;
+use jack_rs::{
+    cdtime::CDTime,
+    config::{self, Options},
+    discid, toc,
+};
 
-/// Extract audio from a CD and encode it using 3rd-party software.
-#[derive(Parser, Debug)]
-#[command(name = "jack", version, about)]
-struct Cli {
-    /// Read another toc file which may point to an image file
-    #[arg(short = 'f', long)]
-    from_tocfile: Option<PathBuf>,
+fn main() -> Result<()> {
+    let cli = config::Cli::parse();
 
-    /// Read audio from an image file
-    #[arg(short = 'F', long)]
-    from_image: bool,
+    // config layers: defaults < global rc < user rc < CLI (see config.rs)
+    let paths = config::rc_paths_from_env();
+    let (global, user, mut warnings) = config::load_rc_layers(&paths);
+    let (opts, mut opt_warnings) = Options::from_parts(&cli, &global, &user);
+    warnings.append(&mut opt_warnings);
+    for w in &warnings {
+        eprintln!(" *warning* {w}");
+    }
 
-    /// Use which encoder
-    #[arg(short = 'E', long, default_value = "oggenc")]
-    encoder_name: String,
+    // config verbs act and exit, as in the original
+    if !cli.get.is_empty() {
+        for key in &cli.get {
+            match opts.get(key) {
+                Some(value) => println!("{key}: {value}"),
+                None => anyhow::bail!("unknown config option: {key}"),
+            }
+        }
+        return Ok(());
+    }
+    if cli.save {
+        config::write_rc(&paths.user, &opts.rc_entries())?;
+        println!("saved options to {}", paths.user.display());
+        return Ok(());
+    }
 
-    /// Where to create directories and put the files
-    #[arg(short = 'w', long, default_value = ".")]
-    workdir: PathBuf,
-
-    /// Never ask questions; only use metadata from a single exact match
-    #[arg(long)]
-    non_interactive: bool,
-}
-
-fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
-
-    if let Some(path) = cli.from_tocfile.as_deref() {
+    // slice behaviour: report the TOC when one is given
+    if let Some(path) = opts.from_tocfile.as_deref() {
         let toc = toc::parse_cdrdao_toc(path)?;
-        let ids = jack_rs::discid::from_toc(&toc);
+        let ids = discid::from_toc(&toc);
         let image = toc
             .image_file()
             .map(|p| p.display().to_string())
@@ -70,12 +73,17 @@ fn main() -> anyhow::Result<()> {
                     .unwrap_or_default(),
             );
         }
+        let image_mode = match &opts.from_image {
+            None => "device".to_string(),
+            Some(None) => "image (inferred)".to_string(),
+            Some(Some(p)) => format!("image ({})", p.display()),
+        };
         println!(
-            "encoder: {}, workdir: {}, from-image: {}, non-interactive: {}",
-            cli.encoder_name,
-            cli.workdir.display(),
-            cli.from_image,
-            cli.non_interactive,
+            "encoder: {}, workdir: {}, source: {}, non-interactive: {}",
+            opts.encoder_name,
+            opts.workdir.display(),
+            image_mode,
+            opts.non_interactive,
         );
     }
 
