@@ -387,16 +387,21 @@ impl ArtCache {
 }
 
 /// Fetch one art file: a cache hit returns the bytes, otherwise download and
-/// store in the cache. Best-effort (`None` on failure).
+/// store in the cache. Best-effort (`None` on failure). `force_fresh` skips
+/// the cache read (always downloading); the download is stored in the cache
+/// either way.
 async fn fetch_cached(
     cache: &ArtCache,
     provider: &str,
     filename: &str,
     url: &str,
+    force_fresh: bool,
 ) -> Option<AlbumArt> {
-    if let Some(data) = cache.get(provider, filename) {
-        if let Some(art) = AlbumArt::from_data(data) {
-            return Some(art);
+    if !force_fresh {
+        if let Some(data) = cache.get(provider, filename) {
+            if let Some(art) = AlbumArt::from_data(data) {
+                return Some(art);
+            }
         }
     }
     let data = http_get_bytes(url).await.ok()?;
@@ -416,26 +421,31 @@ pub async fn fetch_cover_art_files(
     release: &Release,
     discogs_token: &str,
 ) -> Option<Vec<FetchedArt>> {
-    fetch_cover_art_files_with_cache(release, discogs_token, &ArtCache::xdg()).await
+    fetch_cover_art_files_with_cache(release, discogs_token, &ArtCache::xdg(), false).await
 }
 
-/// [`fetch_cover_art_files`] with an explicit cache (for tests).
+/// [`fetch_cover_art_files`] with an explicit cache (for tests). `force_fresh`
+/// bypasses the cache read (always downloading from the providers); the
+/// downloads are stored in the cache either way.
 pub async fn fetch_cover_art_files_with_cache(
     release: &Release,
     discogs_token: &str,
     cache: &ArtCache,
+    force_fresh: bool,
 ) -> Option<Vec<FetchedArt>> {
     let mut files = Vec::new();
     // Cover Art Archive (only for MusicBrainz releases; their `id` is a real
     // MB release id, unlike freedb/gnudb where it is the disc id).
     if release.source == MetadataServer::Musicbrainz
         && !release.id.is_empty()
-        && let Some(mut f) = fetch_caa_files(cache, &release.id).await
+        && let Some(mut f) = fetch_caa_files(cache, &release.id, force_fresh).await
     {
         files.append(&mut f);
     }
     // iTunes (search by artist + album).
-    if let Some(mut f) = fetch_itunes_files(cache, &release.artist, &release.album).await {
+    if let Some(mut f) =
+        fetch_itunes_files(cache, &release.artist, &release.album, force_fresh).await
+    {
         files.append(&mut f);
     }
     // Discogs (requires an access token; an empty token skips it). Relation
@@ -447,6 +457,7 @@ pub async fn fetch_cover_art_files_with_cache(
         &release.album,
         discogs_token,
         &release.discogs_release_ids,
+        force_fresh,
     )
     .await
     {
@@ -457,6 +468,16 @@ pub async fn fetch_cover_art_files_with_cache(
     } else {
         Some(files)
     }
+}
+
+/// Fetch cover art bypassing the art cache (a forced re-download from every
+/// provider that has art); the downloads are stored in the cache. For a
+/// runtime "refresh art" that should pick up current art, not a cached hit.
+pub async fn fetch_cover_art_files_fresh(
+    release: &Release,
+    discogs_token: &str,
+) -> Option<Vec<FetchedArt>> {
+    fetch_cover_art_files_with_cache(release, discogs_token, &ArtCache::xdg(), true).await
 }
 
 /// Fetch a single cover art image for a release (the first/best hit: the CAA
@@ -472,13 +493,17 @@ pub async fn fetch_cover_art(release: &Release, discogs_token: &str) -> Option<A
 /// (`original` + `large`), under the original's filenames
 /// (`jack.caa.front.<size>.<ext>`). Best-effort per size; `None` when the
 /// release has no front image (or every download fails).
-async fn fetch_caa_files(cache: &ArtCache, release_id: &str) -> Option<Vec<FetchedArt>> {
+async fn fetch_caa_files(
+    cache: &ArtCache,
+    release_id: &str,
+    force_fresh: bool,
+) -> Option<Vec<FetchedArt>> {
     let url = format!("https://coverartarchive.org/release/{}/", release_id);
     let json = http_get_text(&url).await.ok()?;
     let mut files = Vec::new();
     for (size, img_url) in parse_caa_front_images(&json) {
         let filename = format!("jack.caa.front.{size}.{}", url_ext(&img_url));
-        if let Some(art) = fetch_cached(cache, "caa", &filename, &img_url).await {
+        if let Some(art) = fetch_cached(cache, "caa", &filename, &img_url, force_fresh).await {
             files.push(FetchedArt {
                 provider: "caa",
                 filename,
@@ -500,6 +525,7 @@ async fn fetch_itunes_files(
     cache: &ArtCache,
     artist: &str,
     album: &str,
+    force_fresh: bool,
 ) -> Option<Vec<FetchedArt>> {
     let term = format!("{artist} {album}").trim().to_string();
     let url = format!(
@@ -513,7 +539,9 @@ async fn fetch_itunes_files(
         safe_art_name(&format!("{artist} - {album}")),
         url_ext(&upscale_itunes_url(&img_url))
     );
-    let art = fetch_cached(cache, "itunes", &filename, &upscale_itunes_url(&img_url)).await?;
+    let art =
+        fetch_cached(cache, "itunes", &filename, &upscale_itunes_url(&img_url), force_fresh)
+            .await?;
     Some(vec![FetchedArt {
         provider: "itunes",
         filename,
@@ -558,6 +586,7 @@ async fn fetch_discogs_files(
     album: &str,
     token: &str,
     release_ids: &[String],
+    force_fresh: bool,
 ) -> Option<Vec<FetchedArt>> {
     if token.is_empty() {
         return None;
@@ -599,7 +628,8 @@ async fn fetch_discogs_files(
             None => format!("{image_id}.{}", url_ext(&img_url)),
         };
         let filename = format!("jack.discogs.{basename}");
-        if let Some(art) = fetch_cached(cache, "discogs", &filename, &img_url).await {
+        if let Some(art) = fetch_cached(cache, "discogs", &filename, &img_url, force_fresh).await
+        {
             files.push(FetchedArt {
                 provider: "discogs",
                 filename,

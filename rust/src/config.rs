@@ -275,6 +275,12 @@ pub struct Cli {
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     pub non_interactive: Option<bool>,
 
+    /// Forget cached metadata for the initial query: re-query the server
+    /// instead of using the cache. Governs only the first query of the
+    /// process; not written to the rc file by `--save`. [default: false]
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub refresh_metadata: Option<bool>,
+
     // -- user interfaces --
     /// Which terminal backend to use [default: auto]
     #[arg(long, value_enum)]
@@ -603,6 +609,10 @@ pub struct Options {
     // metadata
     pub server: MetadataServer,
     pub non_interactive: bool,
+    /// Startup-only: bypass the metadata cache for the initial query (force a
+    /// fresh server query). Not persisted to rc by `--save`; it governs only
+    /// the first query of the process.
+    pub refresh_metadata: bool,
     // user interfaces
     pub terminal: TerminalBackend,
     pub serve: Option<String>,
@@ -658,6 +668,7 @@ impl Default for Options {
             from_image: None,
             server: MetadataServer::default(),
             non_interactive: false,
+            refresh_metadata: false,
             terminal: TerminalBackend::default(),
             serve: None,
             debug: false,
@@ -805,6 +816,7 @@ impl Options {
                     .map_err(|e| format!("option '{key}': {e}"))?
             }
             "non_interactive" => self.non_interactive = need_bool(key, value)?,
+            "refresh_metadata" => self.refresh_metadata = need_bool(key, value)?,
             "terminal" => {
                 self.terminal = need_value(key, value)?
                     .parse()
@@ -934,6 +946,9 @@ impl Options {
         }
         if let Some(v) = cli.non_interactive {
             self.non_interactive = v;
+        }
+        if let Some(v) = cli.refresh_metadata {
+            self.refresh_metadata = v;
         }
         if let Some(v) = &cli.terminal {
             self.terminal = v.clone();
@@ -1390,6 +1405,38 @@ quality: 7
         assert_eq!(opts.get("vbr").as_deref(), Some("true"));
         assert_eq!(opts.get("tracks"), None); // unset option omitted
         assert_eq!(opts.get("nope"), None);
+    }
+
+    #[test]
+    fn refresh_metadata_flag_and_not_persisted() {
+        // the --refresh-metadata flag forces a fresh initial query
+        let cli = Cli::parse_from(["jack", "--refresh-metadata"]);
+        let (opts, warnings) = Options::from_parts(&cli, &[], &[]);
+        assert!(warnings.is_empty());
+        assert!(opts.refresh_metadata);
+        // default is off
+        let cli = Cli::parse_from(["jack"]);
+        let (opts, _) = Options::from_parts(&cli, &[], &[]);
+        assert!(!opts.refresh_metadata);
+        // not persisted: `--save` (rc_entries) omits it (a transient startup
+        // flag, per "not stored")
+        let opts = Options {
+            refresh_metadata: true,
+            ..Default::default()
+        };
+        assert!(
+            !opts
+                .rc_entries()
+                .iter()
+                .any(|e| e.key == "refresh_metadata"),
+            "refresh_metadata should not be persisted to rc"
+        );
+        // but still accepted as a startup hint from rc / --set
+        let mut opts = Options::default();
+        assert!(opts
+            .apply_rc(&RcEntry::new("refresh_metadata", Some("true".into())))
+            .is_ok());
+        assert!(opts.refresh_metadata);
     }
 
     #[test]

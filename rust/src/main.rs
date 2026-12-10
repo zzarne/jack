@@ -95,7 +95,8 @@ async fn main() -> Result<()> {
     let cache = metadata::Cache::xdg();
     let mut query_result = None;
     let mut art_files = Vec::new();
-    if let Ok(result) = metadata::query(opts.server.clone(), &ids, &toc, &cache).await
+    if let Ok(result) =
+        metadata::query(opts.server.clone(), &ids, &toc, &cache, opts.refresh_metadata).await
         && let Some(release) = result.releases.first()
     {
         if opts.fetch_albumart {
@@ -151,7 +152,11 @@ async fn main() -> Result<()> {
         cache.dir().display()
     );
 
-    let mut pipe = pipeline::Pipeline::new(&toc, &opts, &out_dir);
+    // shared cover-art state: the pipeline embeds it into tracks and the web
+    // UI serves it at GET /cover; a runtime art refresh updates it in place
+    let art_shared = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let mut pipe = pipeline::Pipeline::new(&toc, &opts, &out_dir)
+        .with_shared_art(art_shared.clone());
     if let Some((release, result)) = &query_result {
         pipe = pipe.with_release(release.clone());
         // embed the first fetched file (CAA preferred, as the original does)
@@ -174,9 +179,6 @@ async fn main() -> Result<()> {
             }
         }
     }
-    // the art the web UI serves at GET /cover (the embedded one)
-    let web_art = art_files.first().map(|f| f.art.clone());
-
     // control channel for pipeline control (curses keys + web UI controls):
     // the UIs send pause/resume/refresh, the pipeline receives them
     let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel::<pipeline::Control>();
@@ -192,7 +194,7 @@ async fn main() -> Result<()> {
             pipe.status_sender(),
             paths.user.clone(),
             opts.clone(),
-            web_art,
+            art_shared.clone(),
             control_tx.clone(),
         )?;
     }

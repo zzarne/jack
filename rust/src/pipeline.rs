@@ -28,7 +28,7 @@ use tokio::sync::{broadcast, mpsc, Semaphore, watch};
 use tokio::task::JoinSet;
 
 use crate::albumart::AlbumArt;
-use crate::config::{Options, RipperMode};
+use crate::config::{MetadataServer, Options, RipperMode};
 use crate::discid;
 use crate::metadata::Release;
 use crate::naming;
@@ -463,6 +463,10 @@ pub struct TrackStatus {
     pub name: String,
     pub dae: DaeStatus,
     pub enc: EncStatus,
+    /// Final (templated) workdir-relative path of the encoded file, set once
+    /// the track is finalized; lets a runtime refresh find finished files to
+    /// re-tag/re-embed. `None` until finalized.
+    pub path: Option<PathBuf>,
 }
 
 /// A snapshot of the pipeline state, emitted on the status stream for UIs.
@@ -472,17 +476,29 @@ pub struct StatusSnapshot {
     pub disc_id: String,
     pub release: Option<Release>,
     pub tracks: Vec<TrackStatus>,
+    /// The most recent refresh/control error, if any (rendered as a
+    /// dismissible banner by the web UI). `None` when the last operation
+    /// succeeded (or nothing has failed yet).
+    pub last_error: Option<String>,
 }
 
-/// Control commands from the UI (curses keys) to the pipeline.
+/// Control commands from the UI (curses keys / web controls) to the pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Control {
     /// Stop starting new track work (in-flight stages finish).
     Pause,
     /// Resume starting new track work.
     Resume,
-    /// Re-query metadata (best-effort) and refresh the live snapshot.
-    Refresh,
+    /// Force a fresh metadata query (bypassing the cache), replace the live
+    /// release, and re-process finished tracks (re-tag). On failure, report
+    /// via `last_error` and keep the old metadata.
+    RefreshMeta,
+    /// Force a fresh cover-art fetch (bypassing the art cache), update the
+    /// served/embedded art, and re-process finished tracks (re-embed). On
+    /// failure, report via `last_error` and keep the old art.
+    RefreshArt,
+    /// Full refresh: metadata + cover art in one shot (the TUI `r` key).
+    RefreshAll,
 }
 
 /// Shared pause state for the pipeline, driven by UI control commands. Uses a
@@ -528,13 +544,147 @@ async fn wait_if_paused(mut rx: watch::Receiver<bool>) {
     }
 }
 
+/// A finished track to re-process (re-tag/re-embed) during a refresh.
+struct ReprocessTrack {
+    number: u32,
+    meta: TrackMeta,
+    path: PathBuf,
+    art: Option<AlbumArt>,
+    total: u32,
+}
+
+/// Apply a refresh control command: re-query / re-fetch (bypassing the
+/// metadata and art caches), update the shared live state, and re-process the
+/// already-finished tracks (re-tag/re-embed) so they match the refreshed data.
+/// Failures are recorded in `last_error` (keeping the previous metadata/art)
+/// rather than aborting the run; a success clears `last_error`.
+///
+/// `want_meta` forces a fresh metadata query; `want_art` forces a fresh
+/// cover-art fetch. Finished tracks are re-tagged with the current release and
+/// art (embedding gated by `embed_albumart`).
+#[allow(clippy::too_many_arguments)]
+async fn apply_refresh(
+    want_meta: bool,
+    want_art: bool,
+    toc: &Toc,
+    server: MetadataServer,
+    opts: &Options,
+    workdir: &Path,
+    shared: &Arc<Mutex<StatusSnapshot>>,
+    art_shared: &Arc<Mutex<Option<AlbumArt>>>,
+    status_tx: &broadcast::Sender<StatusSnapshot>,
+) {
+    let ids = discid::from_toc(toc);
+    let disc_id = ids.musicbrainz.clone();
+    let mut errors: Vec<String> = Vec::new();
+
+    // metadata: force a fresh query (bypass the cache)
+    let new_release = if want_meta {
+        let cache = crate::metadata::Cache::xdg();
+        match crate::metadata::query(server, &ids, toc, &cache, true).await {
+            Ok(result) => match result.releases.first() {
+                Some(r) => Some(r.clone()),
+                None => {
+                    errors.push("metadata query matched no releases".to_string());
+                    None
+                }
+            },
+            Err(e) => {
+                errors.push(format!("metadata refresh failed: {e}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // art: force a fresh fetch (bypass the art cache), using the fresh release
+    // when available, else the current one
+    let new_art = if want_art {
+        let release = new_release
+            .clone()
+            .or_else(|| shared.lock().unwrap().release.clone());
+        match release {
+            Some(rel) => match crate::albumart::fetch_cover_art_files_fresh(&rel, &opts.discogs_token).await
+            {
+                Some(files) => files.into_iter().next().map(|f| f.art),
+                None => {
+                    errors.push("no cover art found from any provider".to_string());
+                    None
+                }
+            },
+            None => None, // no release to query art for
+        }
+    } else {
+        None
+    };
+
+    // update the shared art state + decide the art to tag with
+    if let Some(art) = &new_art {
+        *art_shared.lock().unwrap() = Some(art.clone());
+    }
+    let art_for_tag = new_art
+        .clone()
+        .or_else(|| art_shared.lock().unwrap().clone());
+
+    // apply to the shared snapshot + collect the finished tracks to re-process
+    let (reprocess, snap) = {
+        let mut s = shared.lock().unwrap();
+        if let Some(rel) = new_release {
+            s.release = Some(rel);
+        }
+        s.last_error = if errors.is_empty() {
+            None
+        } else {
+            Some(errors.join("; "))
+        };
+        let total = s.tracks.len() as u32;
+        let reprocess = s
+            .tracks
+            .iter()
+            .filter(|t| t.enc == EncStatus::Done)
+            .filter_map(|t| t.path.clone().map(|path| (t.number, path)))
+            .map(|(number, path)| ReprocessTrack {
+                number,
+                meta: track_meta(s.release.as_ref(), number, &disc_id),
+                path,
+                art: art_for_tag.clone(),
+                total,
+            })
+            .collect::<Vec<_>>();
+        (reprocess, s.clone())
+    };
+    let _ = status_tx.send(snap);
+
+    // re-process the finished tracks (re-tag/re-embed); tagging is blocking
+    // (lofty), so run it off the async runtime
+    for rt in reprocess {
+        let ReprocessTrack {
+            number,
+            meta,
+            path,
+            art,
+            total,
+        } = rt;
+        let file = workdir.join(&path);
+        let embed = if opts.embed_albumart { art } else { None };
+        let _ = tokio::task::spawn_blocking(move || {
+            tagging::tag_file(&file, &meta, number, total, embed.as_ref())
+        })
+        .await;
+    }
+}
+
 /// The rip/encode pipeline.
 pub struct Pipeline<'a> {
     toc: &'a Toc,
     opts: &'a Options,
     workdir: &'a Path,
     release: Option<Release>,
-    album_art: Option<AlbumArt>,
+    /// Shared cover-art state: the art embedded into tracks and served at
+    /// `GET /cover`. Shared with the web server (so a runtime art refresh
+    /// updates what `/cover` serves) and the pipeline's control handler.
+    art_shared: Arc<Mutex<Option<AlbumArt>>>,
     status_tx: broadcast::Sender<StatusSnapshot>,
     /// UI control channel (curses pause/resume/refresh), taken by `run`.
     control_rx: Mutex<Option<mpsc::UnboundedReceiver<Control>>>,
@@ -548,7 +698,7 @@ impl<'a> Pipeline<'a> {
             opts,
             workdir,
             release: None,
-            album_art: None,
+            art_shared: Arc::new(Mutex::new(None)),
             status_tx,
             control_rx: Mutex::new(None),
         }
@@ -561,8 +711,16 @@ impl<'a> Pipeline<'a> {
     }
 
     /// Attach cover art to embed into the encoded files (when `embed_albumart`).
-    pub fn with_album_art(mut self, art: AlbumArt) -> Self {
-        self.album_art = Some(art);
+    /// Seeds the shared art state (also served at `GET /cover`).
+    pub fn with_album_art(self, art: AlbumArt) -> Self {
+        *self.art_shared.lock().unwrap() = Some(art);
+        self
+    }
+
+    /// Share the cover-art state with another component (e.g. the web server),
+    /// so a runtime art refresh updates what it serves and embeds.
+    pub fn with_shared_art(mut self, art_shared: Arc<Mutex<Option<AlbumArt>>>) -> Self {
+        self.art_shared = art_shared;
         self
     }
 
@@ -651,7 +809,6 @@ impl<'a> Pipeline<'a> {
         let dae_sem = Arc::new(Semaphore::new(self.opts.rippers.max(1) as usize));
         let enc_sem = Arc::new(Semaphore::new(self.opts.encoders.max(1) as usize));
         let release = self.release.clone();
-        let album_art = self.album_art.clone();
         // shared live state for UI subscribers
         let shared = Arc::new(Mutex::new(StatusSnapshot {
             workdir: self.workdir.to_path_buf(),
@@ -664,15 +821,18 @@ impl<'a> Pipeline<'a> {
                     name: i.name.clone(),
                     dae: i.dae,
                     enc: i.enc,
+                    path: None,
                 })
                 .collect(),
+            last_error: None,
         }));
         let _ = self.status_tx.send(shared.lock().unwrap().clone());
 
-        // pipeline control (curses keys): a handler task applies UI commands —
-        // pause/resume gate new track starts; refresh re-queries metadata and
-        // updates the live snapshot. Without a control channel the pipeline
-        // runs unattended.
+        // pipeline control (curses keys / web controls): a handler task applies
+        // UI commands — pause/resume gate new track starts; the refresh
+        // commands re-query / re-fetch (bypassing the caches), update the live
+        // shared state, and re-process finished tracks. Without a control
+        // channel the pipeline runs unattended.
         let pause = PauseState::new();
         if let Some(mut control_rx) = self.control_rx.lock().unwrap().take() {
             let handler_pause = pause.clone();
@@ -680,31 +840,36 @@ impl<'a> Pipeline<'a> {
             let handler_tx = self.status_tx.clone();
             let handler_toc = self.toc.clone();
             let handler_server = self.opts.server.clone();
+            let handler_opts = self.opts.clone();
+            let handler_workdir = self.workdir.to_path_buf();
+            let handler_art = self.art_shared.clone();
             tokio::spawn(async move {
                 while let Some(cmd) = control_rx.recv().await {
-                    match cmd {
-                        Control::Pause => handler_pause.set(true),
-                        Control::Resume => handler_pause.set(false),
-                        Control::Refresh => {
-                            let ids = discid::from_toc(&handler_toc);
-                            let cache = crate::metadata::Cache::xdg();
-                            if let Ok(result) = crate::metadata::query(
-                                handler_server.clone(),
-                                &ids,
-                                &handler_toc,
-                                &cache,
-                            )
-                            .await
-                            && let Some(release) = result.releases.first()
-                            {
-                                let mut s = handler_shared.lock().unwrap();
-                                s.release = Some(release.clone());
-                                let snap = s.clone();
-                                drop(s);
-                                let _ = handler_tx.send(snap);
-                            }
+                    let (want_meta, want_art) = match cmd {
+                        Control::Pause => {
+                            handler_pause.set(true);
+                            continue;
                         }
-                    }
+                        Control::Resume => {
+                            handler_pause.set(false);
+                            continue;
+                        }
+                        Control::RefreshMeta => (true, false),
+                        Control::RefreshArt => (false, true),
+                        Control::RefreshAll => (true, true),
+                    };
+                    apply_refresh(
+                        want_meta,
+                        want_art,
+                        &handler_toc,
+                        handler_server.clone(),
+                        &handler_opts,
+                        &handler_workdir,
+                        &handler_shared,
+                        &handler_art,
+                        &handler_tx,
+                    )
+                    .await;
                 }
             });
         }
@@ -725,11 +890,10 @@ impl<'a> Pipeline<'a> {
             let workdir = self.workdir.to_path_buf();
             let image = image.clone();
             let progress_path = progress_path.clone();
-            let release = release.clone();
-            let album_art = album_art.clone();
             let disc_id = disc_id.clone();
             let status_tx = self.status_tx.clone();
             let shared = shared.clone();
+            let art_shared = self.art_shared.clone();
             let pause_rx = pause.subscribe();
             let (track_sem, dae_sem, enc_sem) =
                 (track_sem.clone(), dae_sem.clone(), enc_sem.clone());
@@ -744,7 +908,12 @@ impl<'a> Pipeline<'a> {
                     enc: item.enc,
                 };
                 let wav = item.wav_path(&workdir);
-                let meta = track_meta(release.as_ref(), item.number, &disc_id);
+                // read the live release so a runtime refresh (which updates the
+                // shared state) is reflected in tracks that start after it
+                let meta = {
+                    let s = shared.lock().unwrap();
+                    track_meta(s.release.as_ref(), item.number, &disc_id)
+                };
                 let ev = |what: What, data: &str| {
                     ProgressEvent::new(TrackKey::Track(item.number), what, data)
                 };
@@ -822,19 +991,32 @@ impl<'a> Pipeline<'a> {
                 // Non-fatal: a naming/tagging failure is logged as an `err`
                 // progress event. finalize_track is a no-op when there are no
                 // artifacts (e.g. DAE failed), so this is safe to call always.
-                if let Err(e) = finalize_track(
+                // The shared art state is read here so a runtime art refresh
+                // (before this track finalizes) is embedded.
+                let art = art_shared.lock().unwrap().clone();
+                match finalize_track(
                     &item,
                     &spec,
                     &opts,
                     &workdir,
                     &meta,
                     total,
-                    album_art.as_ref(),
+                    art.as_ref(),
                     &progress_path,
                 )
                 .await
                 {
-                    let _ = progress::append(&progress_path, &ev(What::Error, &e.to_string()));
+                    Ok(rel) => {
+                        // record the final path so a runtime refresh can find
+                        // this finished file to re-tag/re-embed
+                        let mut s = shared.lock().unwrap();
+                        if let Some(t) = s.tracks.iter_mut().find(|t| t.number == item.number) {
+                            t.path = Some(rel);
+                        }
+                    }
+                    Err(e) => {
+                        let _ = progress::append(&progress_path, &ev(What::Error, &e.to_string()));
+                    }
                 }
                 emit(report.dae, report.enc);
                 Ok(report)
@@ -993,7 +1175,7 @@ async fn finalize_track(
     total: u32,
     art: Option<&AlbumArt>,
     progress_path: &Path,
-) -> Result<(), PipelineError> {
+) -> Result<PathBuf, PipelineError> {
     // cover art is embedded only when `embed_albumart` is set
     let embed_art = if opts.embed_albumart { art } else { None };
     let ext = spec.ext.trim_start_matches('.');
@@ -1064,7 +1246,8 @@ async fn finalize_track(
         tagging::tag_file(&target, meta, item.number, total, embed_art)
             .map_err(|e| PipelineError::Tag(e.to_string()))?;
     }
-    Ok(())
+    // the final workdir-relative path of the encoded file (for the snapshot)
+    Ok(PathBuf::from(rel))
 }
 
 /// OTF stage (device mode): pipe the ripper's stdout into the encoder's

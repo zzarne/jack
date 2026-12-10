@@ -61,6 +61,14 @@ pub fn tag_file(
         tagged.insert_tag(Tag::new(tag_type));
     }
     if let Some(tag) = tagged.primary_tag_mut() {
+        // Reset so re-tagging an already-tagged file (e.g. a runtime refresh)
+        // is idempotent: drop the previous items and pictures before writing
+        // the fresh set, so multi-value fields and cover art do not accumulate
+        // across passes.
+        tag.retain(|_| false);
+        while tag.picture_count() > 0 {
+            tag.remove_picture(0);
+        }
         // Tags are written in the original's order (its tag.py TAGS list) so
         // the comment sequence matches; only non-empty values are written, and
         // multi-value fields push one item per value. The four lofty-gap keys
@@ -496,6 +504,58 @@ mod tests {
             .expect("front cover picture");
         assert_eq!(pic.pic_type(), lofty::picture::PictureType::CoverFront);
         assert_eq!(pic.data(), &art.data[..]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tag_file_is_idempotent_on_retag() {
+        let dir = std::env::temp_dir().join(format!("jackrs-tag-idem-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("track.flac");
+        write_minimal_flac(&path);
+
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        jpeg.extend_from_slice(&[0x00; 32]);
+        let art = AlbumArt::from_data(jpeg).unwrap();
+
+        // rich metadata exercising the push-based (multi-value) fields, the
+        // raw-injected lofty-gap keys, and cover-art embedding
+        let meta = TrackMeta {
+            artist: "Front 242".into(),
+            album: "Headhunter 2000".into(),
+            title: "Headhunter 2000 (Empirion mix)".into(),
+            artists: vec!["Front 242".into()],
+            label: vec!["Universal".into()],
+            catalog_number: vec!["123-4".into()],
+            release_types: vec!["Album".into()],
+            isrcs: vec!["USRAT1988001".into()],
+            artist_ids: vec!["artist-id-1".into()],
+            album_artist_ids: vec!["aa-id-1".into()],
+            original_year: "1988".into(),
+            release_status: "Official".into(),
+            asin: "B000ABCDEF".into(),
+            disc_id: "p1.FR9JSVzAUta7tApFEMqdaRc4-".into(),
+            ..Default::default()
+        };
+
+        // first pass
+        tag_file(&path, &meta, 1, 4, Some(&art)).unwrap();
+        let (items1, pics1) = {
+            let tagged = lofty::read_from_path(&path).unwrap();
+            let tag = tagged.primary_tag().unwrap();
+            (tag.item_count(), tag.picture_count())
+        };
+        assert_eq!(pics1, 1, "first pass embeds exactly one picture");
+
+        // re-tag the same file (as a runtime refresh does): the counts must
+        // not grow — multi-value fields and the cover picture are reset, not
+        // accumulated
+        tag_file(&path, &meta, 1, 4, Some(&art)).unwrap();
+        let tagged = lofty::read_from_path(&path).unwrap();
+        let tag = tagged.primary_tag().unwrap();
+        assert_eq!(tag.item_count(), items1, "re-tagging duplicated items");
+        assert_eq!(tag.picture_count(), pics1, "re-tagging duplicated the picture");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

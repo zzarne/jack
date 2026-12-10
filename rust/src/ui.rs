@@ -126,7 +126,7 @@ impl DumbUi {
 /// The curses backend: a full-screen ratatui interface mirroring the original's
 /// look — a reverse-video header and footer, a scrollable track pad, and an
 /// animated spinner. Keys: `q` quit, `j`/`k` (or arrows) scroll, `space`/`p`
-/// pause/resume the pipeline, `r` refresh metadata, `?` help.
+/// pause/resume the pipeline, `r` full refresh (metadata + cover art), `?` help.
 pub struct CursesUi {
     snapshot: Option<StatusSnapshot>,
     scroll: u16,
@@ -187,7 +187,7 @@ impl CursesUi {
                 self.show_help = false;
                 false
             }
-            // pipeline control: toggle pause/resume, or refresh metadata
+            // pipeline control: toggle pause/resume, or full refresh (meta+art)
             KeyCode::Char(' ') | KeyCode::Char('p') | KeyCode::Char('P') => {
                 self.paused = !self.paused;
                 let cmd = if self.paused {
@@ -202,7 +202,7 @@ impl CursesUi {
             }
             KeyCode::Char('r') | KeyCode::Char('R') => {
                 if let Some(tx) = &self.control_tx {
-                    let _ = tx.send(Control::Refresh);
+                    let _ = tx.send(Control::RefreshAll);
                 }
                 false
             }
@@ -572,14 +572,17 @@ mod tests {
                     name: "track_01".into(),
                     dae: DaeStatus::Done,
                     enc: EncStatus::Done,
+                    path: None,
                 },
                 TrackStatus {
                     number: 2,
                     name: "track_02".into(),
                     dae: DaeStatus::Reading,
                     enc: EncStatus::Pending,
+                    path: None,
                 },
             ],
+            last_error: None,
         }
     }
 
@@ -736,7 +739,7 @@ mod tests {
         assert_eq!(rx.recv().await.unwrap(), Control::Resume);
         let r = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE);
         ui.handle_key(r);
-        assert_eq!(rx.recv().await.unwrap(), Control::Refresh);
+        assert_eq!(rx.recv().await.unwrap(), Control::RefreshAll);
     }
 
     #[test]

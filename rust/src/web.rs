@@ -25,7 +25,7 @@
 use std::collections::HashMap;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use axum::extract::State;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -78,13 +78,14 @@ pub struct WebState {
     rc_path: PathBuf,
     /// Current options; edits are applied here and persisted to `rc_path`.
     opts: Mutex<Options>,
-    /// Cover art to serve at `GET /cover` (if fetched); `None` → 404.
-    album_art: Option<AlbumArt>,
+    /// Shared cover-art state served at `GET /cover` (`None` → 404); shared
+    /// with the pipeline so a runtime art refresh updates what is served.
+    art: Arc<Mutex<Option<AlbumArt>>>,
     /// Latest status snapshot, kept current by [`track_latest`] so
     /// `GET /api/status` can serve it to clients connecting at any time.
     latest: Mutex<Option<StatusSnapshot>>,
-    /// Pipeline control sender so the web page can pause/resume the rip
-    /// (a clone of the channel the curses UI also sends over).
+    /// Pipeline control sender so the web page can pause/resume/refresh the
+    /// rip (a clone of the channel the curses UI also sends over).
     control_tx: tokio::sync::mpsc::UnboundedSender<Control>,
 }
 
@@ -114,24 +115,25 @@ pub fn parse_serve_addr(spec: &str) -> anyhow::Result<SocketAddr> {
 /// Bind `addr` and spawn the web server task. Returns the join handle; the
 /// process may exit without awaiting it (the server dies with the process).
 ///
-/// `album_art` (when fetched) is served at `GET /cover` for the page to show.
+/// `art` (shared with the pipeline) is served at `GET /cover` for the page to
+/// show; a runtime art refresh updates it in place.
 pub fn spawn(
     addr: SocketAddr,
     status_tx: broadcast::Sender<StatusSnapshot>,
     rc_path: PathBuf,
     opts: Options,
-    album_art: Option<AlbumArt>,
+    art: Arc<Mutex<Option<AlbumArt>>>,
     control_tx: tokio::sync::mpsc::UnboundedSender<Control>,
 ) -> std::io::Result<tokio::task::JoinHandle<()>> {
     let listener = std::net::TcpListener::bind(addr)?;
     listener.set_nonblocking(true)?;
     let listener = tokio::net::TcpListener::from_std(listener)?;
     let latest_rx = status_tx.subscribe();
-    let state = std::sync::Arc::new(WebState {
+    let state = Arc::new(WebState {
         status_tx,
         rc_path,
         opts: Mutex::new(opts),
-        album_art,
+        art,
         latest: Mutex::new(None),
         control_tx,
     });
@@ -167,9 +169,11 @@ async fn index() -> Html<&'static str> {
 }
 
 /// Serve the fetched cover art (if any) with its MIME type; 404 when no art
-/// was fetched, so the page can simply hide the `<img>` on error.
-async fn cover(State(state): State<std::sync::Arc<WebState>>) -> impl axum::response::IntoResponse {
-    match &state.album_art {
+/// was fetched, so the page can simply hide the `<img>` on error. Reads the
+/// shared art state, so a runtime art refresh is reflected immediately.
+async fn cover(State(state): State<Arc<WebState>>) -> impl axum::response::IntoResponse {
+    let guard = state.art.lock().unwrap();
+    match guard.as_ref() {
         Some(art) => {
             let mime = if art.mime == "image/png" {
                 "image/png"
@@ -275,20 +279,27 @@ async fn post_settings(
     Ok(Json(json!({ "ok": true, "settings": settings })))
 }
 
-/// Pipeline control from the web page: `{"action": "pause"|"resume"}` sends
-/// the matching [`Control`] command to the pipeline (mirrors the curses keys).
+/// Pipeline control from the web page: `{"action": "pause"|"resume"|
+/// "refresh_meta"|"refresh_art"}` sends the matching [`Control`] command to the
+/// pipeline (mirrors the curses keys; a refresh forces a fresh query/fetch).
 async fn post_control(
-    State(state): State<std::sync::Arc<WebState>>,
+    State(state): State<Arc<WebState>>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let action = body.get("action").and_then(|v| v.as_str()).unwrap_or("");
     let cmd = match action {
         "pause" => Control::Pause,
         "resume" => Control::Resume,
+        "refresh_meta" => Control::RefreshMeta,
+        "refresh_art" => Control::RefreshArt,
         _ => {
             return Err((
                 StatusCode::BAD_REQUEST,
-                Json(json!({ "errors": ["action must be 'pause' or 'resume'"] })),
+                Json(json!({
+                    "errors": [
+                        "action must be 'pause', 'resume', 'refresh_meta', or 'refresh_art'"
+                    ]
+                })),
             ))
         }
     };
@@ -354,6 +365,12 @@ td, th { padding: .3rem .5rem; border-bottom: 1px solid #333; text-align: left; 
 @keyframes pulse { 50% { opacity: .5; } }
 #sum { color: #999; }
 .controls { margin: .6rem 0; }
+.controls button { margin-right: .4rem; }
+.banner { display: flex; justify-content: space-between; align-items: center;
+          gap: .6rem; background: #6e1f1f; color: #ff7b72; border: 1px solid #a33;
+          border-radius: .3rem; padding: .4rem .7rem; margin: .6rem 0; }
+.banner button { background: transparent; color: #ff7b72; border: 0; font: inherit;
+          cursor: pointer; padding: 0 .3rem; font-size: 1.1rem; }
 #cover { display: none; max-width: 300px; max-height: 300px; border-radius: .3rem;
          margin: 1rem 0; }
 form { display: grid; grid-template-columns: max-content 1fr; gap: .4rem .8rem;
@@ -388,7 +405,16 @@ button { background: #1d4d8f; color: #fff; border: 0; padding: .4rem .8rem;
     <button id="btn-view-progress" class="view-btn active" type="button">Progress</button>
     <button id="btn-view-tui" class="view-btn" type="button">TUI</button>
   </div>
-  <div class="controls"><button id="btn-control" type="button">Pause</button></div>
+  <div class="controls">
+    <button id="btn-control" type="button">Pause</button>
+    <button id="btn-refresh-meta" type="button">Refresh meta</button>
+    <button id="btn-refresh-art" type="button">Refresh art</button>
+  </div>
+</div>
+
+<div id="banner" class="banner" style="display:none" role="alert">
+  <span id="banner-msg"></span>
+  <button id="banner-close" type="button" aria-label="dismiss">&times;</button>
 </div>
 
 <div id="view-progress">
@@ -514,6 +540,22 @@ function render(s) {
   lastSnapshot = s;
   renderProgress(s);
   renderTui(s);
+  renderBanner(s);
+}
+// error banner: show `last_error` until dismissed or cleared by a success
+let dismissedError = null;
+function renderBanner(s) {
+  const banner = document.getElementById('banner');
+  const msg = document.getElementById('banner-msg');
+  if (!s.last_error) {
+    dismissedError = null; // cleared: a future error will show again
+    banner.style.display = 'none';
+  } else if (s.last_error !== dismissedError) {
+    msg.textContent = s.last_error;
+    banner.style.display = 'flex';
+  } else {
+    banner.style.display = 'none';
+  }
 }
 function renderProgress(s) {
   document.getElementById('hdr').textContent = s.release
@@ -598,6 +640,26 @@ btnControl.addEventListener('click', async () => {
       btnControl.textContent = paused ? 'Resume' : 'Pause';
     }
   } catch (err) { /* keep current state on network error */ }
+});
+
+// refresh buttons: force a fresh metadata query / cover-art fetch (the banner
+// reflects the outcome — an error keeps the previous metadata/art)
+function sendControl(action) {
+  return fetch('/api/control', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action }),
+  });
+}
+document.getElementById('btn-refresh-meta').addEventListener('click', () => {
+  sendControl('refresh_meta').catch(() => {});
+});
+document.getElementById('btn-refresh-art').addEventListener('click', () => {
+  sendControl('refresh_art').catch(() => {});
+});
+document.getElementById('banner-close').addEventListener('click', () => {
+  dismissedError = lastSnapshot ? lastSnapshot.last_error : null;
+  document.getElementById('banner').style.display = 'none';
 });
 
 // settings form: prefill from the server, submit edits back
@@ -704,6 +766,18 @@ mod tests {
     }
 
     #[test]
+    fn page_has_refresh_controls_and_banner() {
+        // the two refresh buttons (meta + art) and the error banner are present
+        assert!(PAGE.contains("btn-refresh-meta"));
+        assert!(PAGE.contains("btn-refresh-art"));
+        assert!(PAGE.contains("id=\"banner\""));
+        assert!(PAGE.contains("function renderBanner"));
+        // the refresh actions are wired to POST /api/control
+        assert!(PAGE.contains("refresh_meta"));
+        assert!(PAGE.contains("refresh_art"));
+    }
+
+    #[test]
     fn snapshot_serializes_for_sse() {
         use crate::config::MetadataServer;
         use crate::metadata::Release;
@@ -728,7 +802,9 @@ mod tests {
                 name: "track_01".into(),
                 dae: DaeStatus::Reading,
                 enc: EncStatus::Queued,
+                path: None,
             }],
+            last_error: None,
         };
         let text = serde_json::to_string(&snap).unwrap();
         assert!(text.contains("\"disc_id\":\"p1.XXX\""));
@@ -752,7 +828,7 @@ mod tests {
             status_tx: tx,
             rc_path: PathBuf::from("/tmp/jackrs-web-status-test"),
             opts: Mutex::new(Options::default()),
-            album_art: None,
+            art: Arc::new(Mutex::new(None)),
             latest: Mutex::new(None),
             control_tx,
         });
@@ -770,6 +846,7 @@ mod tests {
                 disc_id: "p1.STATUS".into(),
                 release: None,
                 tracks: vec![],
+                last_error: None,
             })
             .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -791,7 +868,7 @@ mod tests {
             status_tx: tx,
             rc_path: PathBuf::from("/tmp/jackrs-web-control-test"),
             opts: Mutex::new(Options::default()),
-            album_art: None,
+            art: Arc::new(Mutex::new(None)),
             latest: Mutex::new(None),
             control_tx,
         });
@@ -812,6 +889,40 @@ mod tests {
             Err((status, _)) => assert_eq!(status, StatusCode::BAD_REQUEST),
             Ok(_) => panic!("unknown action should be rejected"),
         }
+    }
+
+    #[tokio::test]
+    async fn control_endpoint_refresh_actions() {
+        let (tx, _rx) = broadcast::channel(4);
+        let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel();
+        let state = Arc::new(WebState {
+            status_tx: tx,
+            rc_path: PathBuf::from("/tmp/jackrs-web-refresh-test"),
+            opts: Mutex::new(Options::default()),
+            art: Arc::new(Mutex::new(None)),
+            latest: Mutex::new(None),
+            control_tx,
+        });
+        // refresh_meta → Control::RefreshMeta reaches the pipeline
+        let Json(v) =
+            post_control(State(state.clone()), Json(json!({ "action": "refresh_meta" })))
+                .await
+                .unwrap();
+        assert_eq!(v["action"], "refresh_meta");
+        assert!(matches!(
+            control_rx.recv().await.unwrap(),
+            Control::RefreshMeta
+        ));
+        // refresh_art → Control::RefreshArt
+        let Json(v) =
+            post_control(State(state.clone()), Json(json!({ "action": "refresh_art" })))
+                .await
+                .unwrap();
+        assert_eq!(v["action"], "refresh_art");
+        assert!(matches!(
+            control_rx.recv().await.unwrap(),
+            Control::RefreshArt
+        ));
     }
 
     #[test]

@@ -888,17 +888,24 @@ pub async fn fetch_freedb(
 /// MusicBrainz needs only the disc id; freedb/gnudb also need the per-track
 /// sector offsets (audio start + [`MSF_OFFSET`](crate::discid::MSF_OFFSET))
 /// and the lead-out position in seconds, derived from the TOC.
+///
+/// `force_fresh` bypasses the cache read (always querying the server); the
+/// result is stored in the cache either way, so a fresh query also warms the
+/// cache for subsequent runs.
 pub async fn query(
     server: MetadataServer,
     disc_ids: &DiscIds,
     toc: &Toc,
     cache: &Cache,
+    force_fresh: bool,
 ) -> Result<MetadataResult, MetadataError> {
     let key = match server {
         MetadataServer::Musicbrainz => disc_ids.musicbrainz.clone(),
         MetadataServer::Gnudb | MetadataServer::Freedb => disc_ids.freedb.clone(),
     };
-    if let Some(result) = cache.get(&server, &key) {
+    if !force_fresh
+        && let Some(result) = cache.get(&server, &key)
+    {
         return Ok(result);
     }
     let result = match server {
