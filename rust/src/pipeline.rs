@@ -63,8 +63,10 @@ pub enum PipelineError {
     Tag(String),
 }
 
-/// Optional metadata for pretag placeholders (`%t/%a/%l/%g/%y`). The pipeline
-/// slice does not query metadata yet, so these default to empty.
+/// Metadata for a track: the core fields (artist/album/title/genre/year) feed
+/// the naming templates, and the rest feed the original's richer Vorbis tag
+/// set (see `tagging`). All default to empty/zero, so a missing release just
+/// omits the corresponding tags.
 #[derive(Clone, Debug, Default)]
 pub struct TrackMeta {
     pub artist: String,
@@ -72,25 +74,89 @@ pub struct TrackMeta {
     pub title: String,
     pub genre: String,
     pub year: String,
+    // -- richer tagging fields --
+    pub artist_sort: String,
+    pub artists: Vec<String>,
+    pub album_artist: String,
+    pub album_artist_sort: String,
+    pub original_date: String,
+    pub original_year: String,
+    pub label: Vec<String>,
+    pub catalog_number: Vec<String>,
+    pub barcode: String,
+    pub release_status: String,
+    pub release_types: Vec<String>,
+    pub media: String,
+    pub disc_number: u32,
+    pub disc_total: u32,
+    pub asin: String,
+    pub release_country: String,
+    pub script: String,
+    pub language: String,
+    // -- per-track MusicBrainz ids (the original's per-track tags) --
+    pub release_id: String,
+    pub disc_id: String,
+    pub recording_id: String,
+    pub track_id: String,
+    pub artist_ids: Vec<String>,
+    pub album_artist_ids: Vec<String>,
+    pub release_group_id: String,
+    pub isrcs: Vec<String>,
 }
 
 /// Build a track's [`TrackMeta`] from a matched release (or the default when
-/// there is no metadata). The per-track title is looked up by track number;
-/// artist/album/genre/year come from the release. Shared by the resume check
-/// and the per-track task so both agree on the templated file name.
-pub fn track_meta(release: Option<&Release>, number: u32) -> TrackMeta {
+/// there is no metadata). The per-track fields (title, recording/track ids,
+/// artist ids, isrcs) come from the release's track entry with the given
+/// number; the rest from the release itself. `disc_id` is the MusicBrainz disc
+/// id the metadata was queried with (the original tags it as
+/// `MUSICBRAINZ_DISCID`). Shared by the resume check and the per-track task so
+/// both agree on the templated file name and tags.
+pub fn track_meta(release: Option<&Release>, number: u32, disc_id: &str) -> TrackMeta {
     release
-        .map(|r| TrackMeta {
-            artist: r.artist.clone(),
-            album: r.album.clone(),
-            title: r
-                .tracks
-                .iter()
-                .find(|t| t.number == number)
-                .map(|t| t.title.clone())
-                .unwrap_or_default(),
-            genre: r.genre.clone().unwrap_or_default(),
-            year: r.year.clone().unwrap_or_default(),
+        .map(|r| {
+            let track = r.tracks.iter().find(|t| t.number == number);
+            TrackMeta {
+                artist: r.artist.clone(),
+                album: r.album.clone(),
+                title: track.map(|t| t.title.clone()).unwrap_or_default(),
+                genre: r.genre.clone().unwrap_or_default(),
+                year: r.year.clone().unwrap_or_default(),
+                artist_sort: r.artist_sort.clone(),
+                artists: r.artists.clone(),
+                album_artist: r.album_artist.clone(),
+                album_artist_sort: r.album_artist_sort.clone(),
+                original_date: r.original_date.clone().unwrap_or_default(),
+                original_year: r.original_year.clone().unwrap_or_default(),
+                label: r.label.clone(),
+                catalog_number: r.catalog_number.clone(),
+                barcode: r.barcode.clone().unwrap_or_default(),
+                release_status: r.release_status.clone().unwrap_or_default(),
+                release_types: r.release_types.clone(),
+                media: r.media.clone().unwrap_or_default(),
+                disc_number: r.disc_number.unwrap_or(0),
+                disc_total: r.disc_total.unwrap_or(0),
+                asin: r.asin.clone().unwrap_or_default(),
+                release_country: r.release_country.clone().unwrap_or_default(),
+                script: r.script.clone().unwrap_or_default(),
+                language: r.language.clone().unwrap_or_default(),
+                release_id: r.id.clone(),
+                disc_id: disc_id.to_string(),
+                recording_id: track
+                    .and_then(|t| t.recording_id.as_deref())
+                    .unwrap_or_default()
+                    .to_string(),
+                track_id: track
+                    .and_then(|t| t.track_id.as_deref())
+                    .unwrap_or_default()
+                    .to_string(),
+                artist_ids: track.map(|t| t.artist_ids.clone()).unwrap_or_default(),
+                album_artist_ids: r.album_artist_ids.clone(),
+                release_group_id: r
+                    .release_group_id
+                    .clone()
+                    .unwrap_or_default(),
+                isrcs: track.map(|t| t.isrcs.clone()).unwrap_or_default(),
+            }
         })
         .unwrap_or_default()
 }
@@ -533,6 +599,9 @@ impl<'a> Pipeline<'a> {
     pub async fn run(&self) -> Result<Report, PipelineError> {
         let spec = encoder_spec(&self.opts.encoder_name)?;
         let mut items = todo::build_todo(self.toc, self.opts.tracks.as_deref())?;
+        // the MusicBrainz disc id the metadata is queried with; tagged as
+        // MUSICBRAINZ_DISCID on every file
+        let disc_id = discid::from_toc(self.toc).musicbrainz;
         // resume: skip tracks whose artifacts already exist (unless overwriting).
         // Check both the pre-metadata working name and the templated name, since
         // a previous run may have renamed the files.
@@ -540,7 +609,7 @@ impl<'a> Pipeline<'a> {
             let ext = spec.ext.trim_start_matches('.');
             let rules = self.opts.naming_rules();
             for item in &mut items {
-                let meta = track_meta(self.release.as_ref(), item.number);
+                let meta = track_meta(self.release.as_ref(), item.number, &disc_id);
                 let working = item.encoded_path(self.workdir, spec.ext);
                 let templated =
                     self.workdir
@@ -578,11 +647,10 @@ impl<'a> Pipeline<'a> {
         let enc_sem = Arc::new(Semaphore::new(self.opts.encoders.max(1) as usize));
         let release = self.release.clone();
         let album_art = self.album_art.clone();
-        let disc_id = discid::from_toc(self.toc).musicbrainz;
         // shared live state for UI subscribers
         let shared = Arc::new(Mutex::new(StatusSnapshot {
             workdir: self.workdir.to_path_buf(),
-            disc_id,
+            disc_id: disc_id.clone(),
             release: release.clone(),
             tracks: items
                 .iter()
@@ -654,6 +722,7 @@ impl<'a> Pipeline<'a> {
             let progress_path = progress_path.clone();
             let release = release.clone();
             let album_art = album_art.clone();
+            let disc_id = disc_id.clone();
             let status_tx = self.status_tx.clone();
             let shared = shared.clone();
             let pause_rx = pause.subscribe();
@@ -670,7 +739,7 @@ impl<'a> Pipeline<'a> {
                     enc: item.enc,
                 };
                 let wav = item.wav_path(&workdir);
-                let meta = track_meta(release.as_ref(), item.number);
+                let meta = track_meta(release.as_ref(), item.number, &disc_id);
                 let ev = |what: What, data: &str| {
                     ProgressEvent::new(TrackKey::Track(item.number), what, data)
                 };
@@ -1176,6 +1245,7 @@ mod tests {
             album: "Album".into(),
             genre: "Rock".into(),
             year: "2020".into(),
+            ..Default::default()
         };
         let args = build_command(
             "enc %t %a %l %g %y %o %i",

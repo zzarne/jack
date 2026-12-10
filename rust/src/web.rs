@@ -718,6 +718,7 @@ mod tests {
                 genre: None,
                 tracks: vec![],
                 source: MetadataServer::Musicbrainz,
+                ..Default::default()
             }),
             tracks: vec![TrackStatus {
                 number: 1,

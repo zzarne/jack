@@ -328,6 +328,7 @@ mod tests {
             title: "Headhunter 2000 (Empirion mix)".into(),
             genre: "Electro".into(),
             year: "1999".into(),
+            ..Default::default()
         }
     }
 
@@ -522,6 +523,7 @@ mod tests {
             title: "Song?".into(),
             genre: String::new(),
             year: String::new(),
+            ..Default::default()
         };
         // "/" and ":" become "-", "?" becomes "-", trimmed
         assert_eq!(

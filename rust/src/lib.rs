@@ -14,6 +14,7 @@ pub mod albumart;
 pub mod cdtime;
 pub mod config;
 pub mod discid;
+pub mod genre;
 pub mod metadata;
 pub mod naming;
 pub mod pipeline;

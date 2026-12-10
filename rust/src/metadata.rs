@@ -16,22 +16,104 @@ use crate::discid::DiscIds;
 use crate::toc::Toc;
 
 /// A track within a release.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Beyond number/title (naming), the MB ids and isrcs feed the original's
+/// per-track tag set (see `tagging`). New fields are `#[serde(default)]` so a
+/// cached result written before they existed still deserializes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrackInfo {
     pub number: u32,
     pub title: String,
+    #[serde(default)]
+    pub recording_id: Option<String>,
+    #[serde(default)]
+    pub track_id: Option<String>,
+    #[serde(default)]
+    pub artist_ids: Vec<String>,
+    #[serde(default)]
+    pub isrcs: Vec<String>,
 }
 
 /// A release (album) matched to a disc.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// The core fields (artist/album/year/genre/tracks) feed naming; the rest feed
+/// the richer Vorbis tag set the original writes (see `tagging`). New fields
+/// are `#[serde(default)]` so a cached result written before they existed still
+/// deserializes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Release {
     pub id: String,
     pub artist: String,
     pub album: String,
+    /// Release date as MusicBrainz gives it (full date or year); drives the
+    /// `DATE` tag and the naming `%y`.
     pub year: Option<String>,
     pub genre: Option<String>,
     pub tracks: Vec<TrackInfo>,
     pub source: MetadataServer,
+    // -- richer tagging fields (the original's extended tag set) --
+    /// `ARTISTSORT` — artist sort name.
+    #[serde(default)]
+    pub artist_sort: String,
+    /// `ARTISTS` — one value per artist-credit entry.
+    #[serde(default)]
+    pub artists: Vec<String>,
+    /// `ALBUMARTIST` — release-level artist phrase.
+    #[serde(default)]
+    pub album_artist: String,
+    /// `ALBUMARTISTSORT` — release-level artist sort phrase.
+    #[serde(default)]
+    pub album_artist_sort: String,
+    /// `ORIGINALDATE` — release-group first-release-date.
+    #[serde(default)]
+    pub original_date: Option<String>,
+    /// `ORIGINALYEAR` — the first four characters of `original_date`.
+    #[serde(default)]
+    pub original_year: Option<String>,
+    /// `LABEL` — label names (multi).
+    #[serde(default)]
+    pub label: Vec<String>,
+    /// `CATALOGNUMBER` — catalog numbers (multi).
+    #[serde(default)]
+    pub catalog_number: Vec<String>,
+    /// `BARCODE` — release barcode.
+    #[serde(default)]
+    pub barcode: Option<String>,
+    /// `RELEASESTATUS` — release status, lowercased.
+    #[serde(default)]
+    pub release_status: Option<String>,
+    /// `RELEASETYPE` — release-group primary + secondary types, lowercased
+    /// (multi-value: one `RELEASETYPE` comment per type).
+    #[serde(default)]
+    pub release_types: Vec<String>,
+    /// `MEDIA` — medium format (e.g. CD).
+    #[serde(default)]
+    pub media: Option<String>,
+    /// `DISCNUMBER` — medium position.
+    #[serde(default)]
+    pub disc_number: Option<u32>,
+    /// `DISCTOTAL` — number of mediums (discs).
+    #[serde(default)]
+    pub disc_total: Option<u32>,
+    /// `ASIN` — release Amazon Standard Identification Number.
+    #[serde(default)]
+    pub asin: Option<String>,
+    /// `RELEASECOUNTRY` — release country code (e.g. DE).
+    #[serde(default)]
+    pub release_country: Option<String>,
+    /// `SCRIPT` — text-representation script (e.g. Latn).
+    #[serde(default)]
+    pub script: Option<String>,
+    /// `LANGUAGE` — text-representation language (e.g. eng).
+    #[serde(default)]
+    pub language: Option<String>,
+    /// `MUSICBRAINZ_RELEASEGROUPID` — release-group id.
+    #[serde(default)]
+    pub release_group_id: Option<String>,
+    /// `MUSICBRAINZ_ALBUMARTISTID` — one value per release-level
+    /// artist-credit entry (multi-value).
+    #[serde(default)]
+    pub album_artist_ids: Vec<String>,
 }
 
 /// Result of a metadata query: candidate releases (best first).
@@ -50,8 +132,119 @@ pub enum MetadataError {
     NoMatch,
 }
 
+/// artist-credit-phrase: each credit's name (or its `artist.name` fallback)
+/// followed by its joinphrase — the original's `artist_credit_name`.
+fn artist_credit_phrase(credits: &[serde_json::Value]) -> String {
+    let mut out = String::new();
+    for c in credits {
+        let name = c
+            .get("name")
+            .and_then(|n| n.as_str())
+            .or_else(|| {
+                c.get("artist")
+                    .and_then(|a| a.get("name"))
+                    .and_then(|n| n.as_str())
+            })
+            .unwrap_or("");
+        out.push_str(name);
+        out.push_str(c.get("joinphrase").and_then(|j| j.as_str()).unwrap_or(""));
+    }
+    out
+}
+
+/// artist-credit-phrase-sort: each credit's artist sort-name (or name fallback)
+/// followed by its joinphrase.
+fn artist_credit_phrase_sort(credits: &[serde_json::Value]) -> String {
+    let mut out = String::new();
+    for c in credits {
+        let sort = c
+            .get("artist")
+            .and_then(|a| a.get("sort-name"))
+            .and_then(|n| n.as_str())
+            .or_else(|| c.get("name").and_then(|n| n.as_str()))
+            .or_else(|| {
+                c.get("artist")
+                    .and_then(|a| a.get("name"))
+                    .and_then(|n| n.as_str())
+            })
+            .unwrap_or("");
+        out.push_str(sort);
+        out.push_str(c.get("joinphrase").and_then(|j| j.as_str()).unwrap_or(""));
+    }
+    out
+}
+
+/// One `ARTISTS` value per artist-credit entry: the credit name (or
+/// `artist.name` fallback).
+fn artist_credit_names(credits: &[serde_json::Value]) -> Vec<String> {
+    let mut out = Vec::new();
+    for c in credits {
+        if let Some(name) = c
+            .get("name")
+            .and_then(|n| n.as_str())
+            .or_else(|| {
+                c.get("artist")
+                    .and_then(|a| a.get("name"))
+                    .and_then(|n| n.as_str())
+            })
+        {
+            if !name.is_empty() {
+                out.push(name.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// One artist id per artist-credit entry (non-empty only) — feeds the
+/// original's multi-value `MUSICBRAINZ_ARTISTID` / `MUSICBRAINZ_ALBUMARTISTID`.
+fn credit_ids(credits: &[serde_json::Value]) -> Vec<String> {
+    let mut out = Vec::new();
+    for c in credits {
+        if let Some(id) = c
+            .get("artist")
+            .and_then(|a| a.get("id"))
+            .and_then(|s| s.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            out.push(id.to_string());
+        }
+    }
+    out
+}
+
+/// The highest-count genre(s): the name(s) whose `count` equals the maximum,
+/// standardized via [`crate::genre::standardize_genre`] and deduplicated, joined
+/// with ", ". Mirrors the original's `_genres_` computation (it picks the genres
+/// whose count equals the max across recording/release/release-group).
+fn top_genre(genres: &[(String, u32)]) -> Option<String> {
+    let max_count = genres.iter().map(|(_, c)| *c).max()?;
+    if max_count == 0 {
+        return None;
+    }
+    let mut picked: Vec<String> = Vec::new();
+    for (name, count) in genres {
+        if *count == max_count {
+            let std = crate::genre::standardize_genre(name);
+            if !std.is_empty() && !picked.contains(&std) {
+                picked.push(std);
+            }
+        }
+    }
+    if picked.is_empty() {
+        None
+    } else {
+        Some(picked.join(", "))
+    }
+}
+
 /// Parse a MusicBrainz web-service-2 disc-id response
-/// (`?fmt=json&inc=recordings+artist-credits`).
+/// (`?fmt=json&inc=artists+artist-credits+recordings+release-groups+labels+genres`).
+///
+/// Extracts the core naming fields (artist/album/year/tracks) plus the original's
+/// richer tag set: album artist + sorts, original date/year, label/catalog,
+/// barcode, release status/type, media, disc number/total, and the top-count
+/// genre (standardized via [`crate::genre`]).
 pub fn parse_musicbrainz(json: &str) -> Result<MetadataResult, MetadataError> {
     let v: serde_json::Value =
         serde_json::from_str(json).map_err(|e| MetadataError::Parse(e.to_string()))?;
@@ -73,23 +266,32 @@ pub fn parse_musicbrainz(json: &str) -> Result<MetadataResult, MetadataError> {
                 .and_then(|t| t.as_str())
                 .unwrap_or("")
                 .to_string();
-            let artist = r
+            let credits = r
                 .get("artist-credit")
                 .and_then(|ac| ac.as_array())
-                .map(|credits| {
-                    credits
-                        .iter()
-                        .map(|c| {
-                            c.get("name")
-                                .and_then(|n| n.as_str())
-                                .unwrap_or("")
-                                .to_string()
-                        })
-                        .collect::<String>()
-                })
+                .map(|c| c.as_slice())
                 .unwrap_or_default();
+            let artist = artist_credit_phrase(credits);
+            let artist_sort = artist_credit_phrase_sort(credits);
+            let artists = artist_credit_names(credits);
+
             let mut tracks = Vec::new();
+            let mut genre_counts: Vec<(String, u32)> = Vec::new();
+            let mut media_format = None;
+            let mut disc_number = None;
+            let mut disc_total = 0usize;
             if let Some(media) = r.get("media").and_then(|m| m.as_array()) {
+                disc_total = media.len();
+                if let Some(first) = media.first() {
+                    media_format = first
+                        .get("format")
+                        .and_then(|f| f.as_str())
+                        .map(|s| s.to_string());
+                    disc_number = first
+                        .get("position")
+                        .and_then(|p| p.as_u64())
+                        .map(|p| p as u32);
+                }
                 for m in media {
                     if let Some(ts) = m.get("tracks").and_then(|t| t.as_array()) {
                         for t in ts {
@@ -106,19 +308,207 @@ pub fn parse_musicbrainz(json: &str) -> Result<MetadataResult, MetadataError> {
                                 .and_then(|s| s.as_str())
                                 .unwrap_or("")
                                 .to_string();
-                            tracks.push(TrackInfo { number, title });
+                            // the recording's genres feed the top-count pick
+                            if let Some(gs) = t
+                                .get("recording")
+                                .and_then(|rec| rec.get("genres"))
+                                .and_then(|g| g.as_array())
+                            {
+                                for g in gs {
+                                    if let (Some(name), Some(count)) = (
+                                        g.get("name").and_then(|n| n.as_str()),
+                                        g.get("count").and_then(|c| c.as_u64()),
+                                    ) {
+                                        genre_counts.push((name.to_string(), count as u32));
+                                    }
+                                }
+                            }
+                            let recording = t.get("recording").unwrap_or(&serde_json::Value::Null);
+                            let recording_id = recording
+                                .get("id")
+                                .and_then(|s| s.as_str())
+                                .filter(|s| !s.is_empty())
+                                .map(|s| s.to_string());
+                            let track_id = t
+                                .get("id")
+                                .and_then(|s| s.as_str())
+                                .filter(|s| !s.is_empty())
+                                .map(|s| s.to_string());
+                            // per-track artist ids: the track's own
+                            // artist-credit, falling back to the recording's
+                            // (the original's mbpaths order)
+                            let credit_source = t
+                                .get("artist-credit")
+                                .and_then(|ac| ac.as_array())
+                                .or_else(|| {
+                                    recording
+                                        .get("artist-credit")
+                                        .and_then(|ac| ac.as_array())
+                                })
+                                .map(|c| c.as_slice())
+                                .unwrap_or_default();
+                            let artist_ids = credit_ids(credit_source);
+                            let isrcs = recording
+                                .get("isrcs")
+                                .and_then(|i| i.as_array())
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|s| s.as_str())
+                                        .filter(|s| !s.is_empty())
+                                        .map(|s| s.to_string())
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            tracks.push(TrackInfo {
+                                number,
+                                title,
+                                recording_id,
+                                track_id,
+                                artist_ids,
+                                isrcs,
+                            });
                         }
                     }
                 }
             }
+            // release + release-group genres also feed the top-count pick
+            for genres in [
+                r.get("genres"),
+                r.get("release-group").and_then(|rg| rg.get("genres")),
+            ] {
+                if let Some(gs) = genres.and_then(|g| g.as_array()) {
+                    for g in gs {
+                        if let (Some(name), Some(count)) = (
+                            g.get("name").and_then(|n| n.as_str()),
+                            g.get("count").and_then(|c| c.as_u64()),
+                        ) {
+                            genre_counts.push((name.to_string(), count as u32));
+                        }
+                    }
+                }
+            }
+            let genre = top_genre(&genre_counts);
+
+            let rg = r.get("release-group");
+            let original_date = rg
+                .and_then(|rg| rg.get("first-release-date"))
+                .and_then(|d| d.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            let original_year = original_date.as_ref().and_then(|d| {
+                let y: String = d.chars().take(4).collect();
+                if y.chars().all(|c| c.is_ascii_digit()) && y.len() == 4 {
+                    Some(y)
+                } else {
+                    None
+                }
+            });
+            // RELEASETYPE: primary type + each secondary type, lowercased
+            // (one value per type — the original writes them multi-value)
+            let mut release_types: Vec<String> = Vec::new();
+            if let Some(primary) = rg
+                .and_then(|rg| rg.get("primary-type"))
+                .and_then(|t| t.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                release_types.push(primary.to_lowercase());
+            }
+            if let Some(secondaries) = rg
+                .and_then(|rg| rg.get("secondary-types"))
+                .and_then(|s| s.as_array())
+            {
+                for s in secondaries {
+                    if let Some(t) = s.as_str().filter(|t| !t.is_empty()) {
+                        let lower = t.to_lowercase();
+                        if !release_types.contains(&lower) {
+                            release_types.push(lower);
+                        }
+                    }
+                }
+            }
+
+            let mut label = Vec::new();
+            let mut catalog_number = Vec::new();
+            if let Some(lis) = r.get("label-info").and_then(|l| l.as_array()) {
+                for li in lis {
+                    if let Some(name) = li
+                        .get("label")
+                        .and_then(|l| l.get("name"))
+                        .and_then(|n| n.as_str())
+                    {
+                        if !name.is_empty() && !label.contains(&name.to_string()) {
+                            label.push(name.to_string());
+                        }
+                    }
+                    if let Some(cat) = li.get("catalog-number").and_then(|c| c.as_str()) {
+                        if !cat.is_empty() && !catalog_number.contains(&cat.to_string()) {
+                            catalog_number.push(cat.to_string());
+                        }
+                    }
+                }
+            }
+
             releases.push(Release {
                 id,
-                artist,
+                artist: artist.clone(),
                 album,
                 year,
-                genre: None,
+                genre,
                 tracks,
                 source: MetadataServer::Musicbrainz,
+                artist_sort: artist_sort.clone(),
+                artists,
+                album_artist: artist,
+                album_artist_sort: artist_sort,
+                original_date,
+                original_year,
+                label,
+                catalog_number,
+                barcode: r
+                    .get("barcode")
+                    .and_then(|b| b.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string()),
+                release_status: r
+                    .get("status")
+                    .and_then(|s| s.as_str())
+                    .map(|s| s.to_lowercase()),
+                release_types,
+                media: media_format,
+                disc_number,
+                disc_total: if disc_total > 0 {
+                    Some(disc_total as u32)
+                } else {
+                    None
+                },
+                asin: r
+                    .get("asin")
+                    .and_then(|s| s.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string()),
+                release_country: r
+                    .get("country")
+                    .and_then(|s| s.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string()),
+                script: r
+                    .get("text-representation")
+                    .and_then(|tr| tr.get("script"))
+                    .and_then(|s| s.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string()),
+                language: r
+                    .get("text-representation")
+                    .and_then(|tr| tr.get("language"))
+                    .and_then(|s| s.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string()),
+                release_group_id: rg
+                    .and_then(|rg| rg.get("id"))
+                    .and_then(|s| s.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string()),
+                album_artist_ids: credit_ids(credits),
             });
         }
     }
@@ -179,6 +569,7 @@ pub fn parse_freedb(
                             tracks.push(TrackInfo {
                                 number: idx + 1,
                                 title: title.trim().to_string(),
+                                ..Default::default()
                             });
                         }
                     }
@@ -186,12 +577,34 @@ pub fn parse_freedb(
             }
             releases.push(Release {
                 id: disc_id.to_string(),
-                artist,
+                artist: artist.clone(),
                 album,
                 year,
                 genre,
                 tracks,
                 source: server,
+                // freedb carries no sort names, labels, or release metadata;
+                // the album artist is the same as the artist
+                artist_sort: String::new(),
+                artists: Vec::new(),
+                album_artist: artist,
+                album_artist_sort: String::new(),
+                original_date: None,
+                original_year: None,
+                label: Vec::new(),
+                catalog_number: Vec::new(),
+                barcode: None,
+                release_status: None,
+                release_types: Vec::new(),
+                media: None,
+                disc_number: None,
+                disc_total: None,
+                asin: None,
+                release_country: None,
+                script: None,
+                language: None,
+                release_group_id: None,
+                album_artist_ids: Vec::new(),
             });
         }
         "210" | "211" => {
@@ -217,12 +630,32 @@ pub fn parse_freedb(
                 };
                 releases.push(Release {
                     id,
-                    artist,
+                    artist: artist.clone(),
                     album,
                     year,
                     genre: None,
                     tracks: Vec::new(),
                     source: server.clone(),
+                    artist_sort: String::new(),
+                    artists: Vec::new(),
+                    album_artist: artist,
+                    album_artist_sort: String::new(),
+                    original_date: None,
+                    original_year: None,
+                    label: Vec::new(),
+                    catalog_number: Vec::new(),
+                    barcode: None,
+                    release_status: None,
+                    release_types: Vec::new(),
+                    media: None,
+                    disc_number: None,
+                    disc_total: None,
+                    asin: None,
+                    release_country: None,
+                    script: None,
+                    language: None,
+                    release_group_id: None,
+                    album_artist_ids: Vec::new(),
                 });
             }
         }
@@ -319,9 +752,16 @@ async fn http_get(url: &str) -> Result<String, MetadataError> {
 }
 
 /// Query MusicBrainz by disc id.
+///
+/// Requests the same `inc` units as the original implementation, so the
+/// response carries every field the original's tag map reads (artist credits +
+/// sorts, recordings + their genres/isrcs, release groups for original
+/// date/type, labels for label/catalog number, genres, and the relations the
+/// extended tag set may use).
 pub async fn fetch_musicbrainz(disc_id: &str) -> Result<MetadataResult, MetadataError> {
     let url = format!(
-        "https://musicbrainz.org/ws/2/discid/{disc_id}?fmt=json&inc=recordings+artist-credits"
+        "https://musicbrainz.org/ws/2/discid/{disc_id}?fmt=json\
+         &inc=artists+artist-credits+artist-rels+recordings+release-groups+release-rels+recording-rels+release-group-rels+isrcs+labels+label-rels+genres+url-rels+work-rels"
     );
     let text = http_get(&url).await?;
     parse_musicbrainz(&text)
@@ -481,6 +921,7 @@ mod tests {
                 genre: None,
                 tracks: vec![],
                 source: MetadataServer::Musicbrainz,
+                ..Default::default()
             }],
         };
         assert!(cache.get(&MetadataServer::Musicbrainz, "rel-1").is_none());
