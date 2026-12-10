@@ -97,7 +97,7 @@ async fn serve_mode(opts: Options, rc_path: PathBuf) -> Result<()> {
 
     // --start-now: read the TOC source and auto-start the first rip (skip idle)
     if opts.start_now {
-        match session.add_new_tab().await {
+        match session.add_new_tab(None).await {
             Ok(tab) => {
                 let disc = tab.disc_id.clone();
                 // wait for the fill stage (metadata + art), then start

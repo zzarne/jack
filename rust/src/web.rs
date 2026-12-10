@@ -102,11 +102,18 @@ async fn list_tabs(State(state): State<Arc<WebState>>) -> Json<Value> {
     Json(json!(state.session.list_tabs()))
 }
 
-/// Add a tab (the `+` button): read the configured TOC source (`from_tocfile`
-/// if set, otherwise the drive) and create a disc tab (dedup by disc id). A
-/// TOC-read failure is reported as a 400.
-async fn add_tab(State(state): State<Arc<WebState>>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    match state.session.add_new_tab().await {
+/// Add a tab (the `+` button): read the disc from the cdrom and create a disc
+/// tab (dedup by disc id). An optional `{"device": …}` body points the read at
+/// a different drive; with no body the configured device is used. A TOC-read
+/// failure is reported as a 400.
+async fn add_tab(
+    State(state): State<Arc<WebState>>,
+    body: Option<Json<Value>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    // a {"device": …} body overrides the configured cdrom for this read
+    let device = body
+        .and_then(|b| b.0.get("device").and_then(|v| v.as_str()).map(str::to_string));
+    match state.session.add_new_tab(device).await {
         Ok(tab) => Ok(Json(json!({
             "disc_id": tab.disc_id,
             "label": tab.label(),

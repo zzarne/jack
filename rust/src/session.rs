@@ -282,13 +282,21 @@ impl SessionManager {
     }
 
     /// Add a tab from the drive (the `+` button): a new tab always reads the
-    /// disc from the configured cdrom (`device`), ignoring `from_tocfile` /
-    /// `from_image` — it is a device-based rip. If the drive cannot be read
-    /// (headless / test setups), fall back to the configured `from_tocfile`.
-    pub async fn add_new_tab(&self) -> Result<Arc<RipTab>, SessionError> {
+    /// disc from a cdrom, ignoring `from_tocfile` / `from_image` — it is a
+    /// device-based rip. The cdrom is `device_override` when given (e.g. the
+    /// `+` request names a different drive), otherwise the configured
+    /// `device`. If the drive cannot be read (headless / test setups), fall
+    /// back to the configured `from_tocfile`.
+    pub async fn add_new_tab(
+        &self,
+        device_override: Option<String>,
+    ) -> Result<Arc<RipTab>, SessionError> {
         let (from_tocfile, device) = {
             let opts = self.global.lock().unwrap();
-            (opts.from_tocfile.clone(), opts.device.clone())
+            (
+                opts.from_tocfile.clone(),
+                device_override.unwrap_or_else(|| opts.device.clone()),
+            )
         };
         // read the disc from the drive; fall back to the toc file when there
         // is no drive to query (headless / test setups)
@@ -749,13 +757,46 @@ mod tests {
         opts.device = "/nonexistent/cdrom".to_string();
         let session = SessionManager::new(opts, wd.join("jack4rc"));
 
-        let tab = session.add_new_tab().await.unwrap();
+        let tab = session.add_new_tab(None).await.unwrap();
         // the drive read failed -> the toc file was used; the tab is device-
         // based (rips from the drive, not from an image / toc file)
         let tab_opts = tab.opts.lock().unwrap();
         assert_eq!(tab_opts.from_image, None, "+ tab rips from the drive");
         assert_eq!(tab_opts.from_tocfile, None, "+ tab is not toc-file based");
         assert_eq!(tab.toc.entries.len(), 2, "toc parsed from the fallback file");
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
+    async fn add_new_tab_device_override_reads_the_given_drive() {
+        let wd = temp_workdir("newtab-override");
+        // two file-based "drives" of different sizes; the override points the
+        // + read at dev2 rather than the session's configured dev1
+        let dev1 = wd.join("disc1.bin");
+        std::fs::write(&dev1, vec![0u8; (300 * 2352) as usize]).unwrap();
+        let dev2 = wd.join("disc2.bin");
+        std::fs::write(&dev2, vec![0u8; (500 * 2352) as usize]).unwrap();
+
+        let mut opts = Options::default();
+        opts.workdir = wd.clone();
+        opts.search = vec![wd.display().to_string()];
+        opts.device = dev1.to_str().unwrap().to_string();
+        let session = SessionManager::new(opts, wd.join("jack4rc"));
+
+        let tab = session
+            .add_new_tab(Some(dev2.to_str().unwrap().to_string()))
+            .await
+            .unwrap();
+        let tab_opts = tab.opts.lock().unwrap();
+        assert_eq!(tab_opts.from_image, None, "+ tab rips from the drive");
+        assert_eq!(tab_opts.from_tocfile, None, "+ tab is not toc-file based");
+        drop(tab_opts);
+        // the inferred toc reflects dev2's size (500 sectors), not dev1's (300)
+        assert_eq!(tab.toc.entries.len(), 1);
+        assert_eq!(
+            tab.toc.entries[0].length, 500,
+            "toc inferred from the override device"
+        );
         let _ = std::fs::remove_dir_all(&wd);
     }
 

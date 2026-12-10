@@ -284,10 +284,75 @@ pub fn parse_cdparanoia_toc(output: &str) -> Result<Toc, TocError> {
     Ok(Toc { entries, end_pos })
 }
 
-/// Read the TOC from a CD device by querying it with cdparanoia
-/// (`cdparanoia -d <device> -Q`). The device-mode counterpart of
+/// Read the TOC from a CD device. A real drive is queried with cdparanoia
+/// (`cdparanoia -d <device> -Q`); a regular-file "drive" (headless /
+/// sandbox setups) carries no embedded TOC, so a default single-track
+/// layout is inferred from the file. The device-mode counterpart of
 /// [`parse_cdrdao_toc`]: used when no `--from-tocfile` is given.
 pub fn read_device_toc(device: &str) -> Result<Toc, TocError> {
+    // A regular-file "drive" can't be queried with cdparanoia; infer the
+    // TOC from the file itself.
+    if let Ok(meta) = std::fs::metadata(device) {
+        if meta.is_file() {
+            return read_file_device_toc(device);
+        }
+    }
+    // Real drive: query it with cdparanoia.
+    read_device_toc_cdparanoia(device)
+}
+
+/// Infer a TOC for a regular-file device. A raw CDDA file carries no
+/// embedded TOC. When a cdrdao sidecar (same base name, `.toc`) sits next
+/// to the file it carries the real track layout, so we prefer it; otherwise
+/// a single audio track spanning the whole file is assumed - the simplest
+/// layout that still yields a stable, file-derived disc id (so a different
+/// file reads as a different disc).
+fn read_file_device_toc(device: &str) -> Result<Toc, TocError> {
+    let path = Path::new(device);
+    // Prefer a cdrdao sidecar (same base name, .toc) when present: it
+    // carries the real track layout.
+    let sidecar = path.with_extension("toc");
+    if sidecar.is_file() {
+        if let Ok(toc) = parse_cdrdao_toc(&sidecar) {
+            return Ok(toc);
+        }
+    }
+    // Otherwise infer a default single-track layout from the file size.
+    let meta = std::fs::metadata(path).map_err(|e| TocError::Io {
+        path: path.to_path_buf(),
+        source: e,
+    })?;
+    let sectors = meta.len() / crate::todo::CDDA_BLOCKSIZE;
+    if sectors == 0 {
+        return Err(TocError::Device {
+            device: device.to_string(),
+            reason: "device file is too small to hold a CDDA track".to_string(),
+        });
+    }
+    let entry = TocEntry {
+        number: 1,
+        track_type: TrackType::Audio,
+        copy: true,
+        preemphasis: false,
+        channels: 2,
+        media: Media::Cd,
+        image_name: None,
+        image_offset: 0,
+        start: 0,
+        length: sectors,
+        pregap: 0,
+        mcn: None,
+        isrc: None,
+    };
+    Ok(Toc {
+        entries: vec![entry],
+        end_pos: sectors,
+    })
+}
+
+/// Query a real CD drive with cdparanoia (`cdparanoia -d <device> -Q`)
+/// and parse its TOC.
+fn read_device_toc_cdparanoia(device: &str) -> Result<Toc, TocError> {
     let output = std::process::Command::new("cdparanoia")
         .args(["-d", device, "-Q"])
         .output()
@@ -841,5 +906,75 @@ TOTAL  103945 [23:05.70]    (audio only)
             parse_cdparanoia_toc("cdparanoia: cannot open device /dev/sr0"),
             Err(TocError::NoTracks)
         ));
+    }
+
+    #[test]
+    fn read_device_toc_infers_layout_for_regular_file() {
+        with_dir("file-device", |dir| {
+            // a 300-sector raw-CDDA file device (cdparanoia can't open a
+            // regular file, so read_device_toc infers the layout)
+            let device = dir.join("disc.bin");
+            let sectors = 300u64;
+            std::fs::write(&device, vec![0u8; (sectors * 2352) as usize]).unwrap();
+
+            let toc = read_device_toc(device.to_str().unwrap()).unwrap();
+            assert_eq!(
+                toc.entries.len(),
+                1,
+                "regular-file device gets a single-track TOC"
+            );
+            let t = &toc.entries[0];
+            assert_eq!(t.number, 1);
+            assert_eq!(t.track_type, TrackType::Audio);
+            assert_eq!(t.length, sectors, "track length = file size in CDDA sectors");
+            assert_eq!(t.media, Media::Cd);
+            assert_eq!(t.image_name, None, "device mode has no image file");
+            assert_eq!(t.pregap, 0);
+            assert_eq!(toc.end_pos, sectors);
+            // the inferred toc is well-formed enough to compute disc ids
+            let ids = crate::discid::from_toc(&toc);
+            assert_eq!(ids.musicbrainz.len(), 28);
+            assert!(!ids.freedb.is_empty());
+
+            // a different file size reads as a different disc (distinct id),
+            // so the + button creates a new tab instead of deduping
+            let other = dir.join("disc2.bin");
+            std::fs::write(&other, vec![0u8; (400 * 2352) as usize]).unwrap();
+            let other_toc = read_device_toc(other.to_str().unwrap()).unwrap();
+            let other_ids = crate::discid::from_toc(&other_toc);
+            assert_ne!(
+                ids.musicbrainz, other_ids.musicbrainz,
+                "a different file reads as a different disc"
+            );
+        });
+    }
+
+    #[test]
+    fn read_device_toc_prefers_sidecar_toc() {
+        with_dir("file-device-sidecar", |dir| {
+            // a raw-CDDA file device with a cdrdao sidecar carrying the real
+            // track layout (the sidecar wins over the single-track guess)
+            let device = dir.join("disc.bin");
+            std::fs::write(&device, vec![0u8; (300 * 2352) as usize]).unwrap();
+            std::fs::write(
+                dir.join("disc.toc"),
+                r#"CD_DA
+
+TRACK AUDIO
+FILE "disc.bin" 0 02:30:00
+
+TRACK AUDIO
+FILE "disc.bin" 02:30:00 02:30:00
+"#,
+            )
+            .unwrap();
+
+            let toc = read_device_toc(device.to_str().unwrap()).unwrap();
+            assert_eq!(toc.entries.len(), 2, "the sidecar's track layout is preferred");
+            assert_eq!(toc.entries[0].number, 1);
+            assert_eq!(toc.entries[1].number, 2);
+            // 02:30:00 = 2*4500 + 30*75 blocks per track
+            assert_eq!(toc.entries[0].length, 2 * 4500 + 30 * 75);
+        });
     }
 }
