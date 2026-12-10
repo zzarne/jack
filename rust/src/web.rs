@@ -4,7 +4,10 @@
 //! [`StatusSnapshot`] stream the terminal UIs consume:
 //!
 //! - `GET /` serves a self-contained page (inline CSS/JS, no external assets)
-//!   with the live ripping view and an editable settings form.
+//!   with the live ripping view and an editable settings form. A view toggle
+//!   switches between the structured progress view and a TUI-emulation view
+//!   (monospace, mirroring the curses layout); both render the same live
+//!   `StatusSnapshot` and the choice persists in localStorage (view-only).
 //! - `GET /events` streams JSON snapshots over SSE.
 //! - `GET /api/status` returns the latest snapshot as JSON (`null` before the
 //!   first one), so clients connecting mid-run or after completion still see
@@ -356,17 +359,49 @@ form .wide { grid-column: 1 / -1; }
 button { background: #1d4d8f; color: #fff; border: 0; padding: .4rem .8rem;
          font: inherit; cursor: pointer; border-radius: .3rem; }
 #settings-status { margin-left: .6rem; }
+.topbar { display: flex; justify-content: space-between; align-items: center;
+          flex-wrap: wrap; gap: .6rem; margin-bottom: .8rem; }
+.view-toggle { display: inline-flex; border: 1px solid #444; border-radius: .3rem;
+          overflow: hidden; }
+.view-btn { background: #222; color: #bbb; border: 0; padding: .3rem .9rem;
+          font: inherit; cursor: pointer; border-radius: 0; }
+.view-btn.active { background: #1d4d8f; color: #fff; }
+.tui { border: 1px solid #444; border-radius: .3rem; overflow: hidden; margin: 1rem 0; }
+.tui-header, .tui-footer { background: #ccc; color: #111; padding: .25rem .6rem;
+          white-space: pre; font-weight: 600; }
+.tui-sub { background: #1a1a1a; color: #999; padding: .15rem .6rem; white-space: pre; }
+.tui-pad { background: #111; color: #ddd; padding: .4rem .6rem; white-space: pre;
+          min-height: 9rem; overflow-x: auto; }
+.tui-pad .active { color: #ffd75e; }
 </style>
 </head>
 <body>
-<h1 id="hdr">jack</h1>
-<div id="sum"></div>
-<div class="controls"><button id="btn-control" type="button">Pause</button></div>
-<img id="cover" src="/cover" alt="cover art" onload="this.style.display='block'">
-<table>
-<thead><tr><th>#</th><th>track</th><th>DAE</th><th>ENC</th></tr></thead>
-<tbody id="tracks"></tbody>
-</table>
+<div class="topbar">
+  <div class="view-toggle" role="group" aria-label="view mode">
+    <button id="btn-view-progress" class="view-btn active" type="button">Progress</button>
+    <button id="btn-view-tui" class="view-btn" type="button">TUI</button>
+  </div>
+  <div class="controls"><button id="btn-control" type="button">Pause</button></div>
+</div>
+
+<div id="view-progress">
+  <h1 id="hdr">jack</h1>
+  <div id="sum"></div>
+  <img id="cover" src="/cover" alt="cover art" onload="this.style.display='block'">
+  <table>
+  <thead><tr><th>#</th><th>track</th><th>DAE</th><th>ENC</th></tr></thead>
+  <tbody id="tracks"></tbody>
+  </table>
+</div>
+
+<div id="view-tui" style="display:none">
+  <div class="tui">
+    <div class="tui-header" id="tui-header">jack</div>
+    <div class="tui-sub" id="tui-sub"></div>
+    <div class="tui-pad" id="tui-pad"></div>
+    <div class="tui-footer" id="tui-footer"></div>
+  </div>
+</div>
 
 <h2>Settings</h2>
 <form id="settings-form">
@@ -425,7 +460,38 @@ function badge(s) {
   b.textContent = s;
   return b;
 }
+
+// view mode: 'progress' (structured table) or 'tui' (terminal emulation);
+// view-only — the toggle changes presentation, not pipeline behaviour
+let viewMode = localStorage.getItem('jack-view-mode') || 'progress';
+let lastSnapshot = null;
+let spinTick = 0;
+const SPINNERS = ['|', '/', '-', '\\'];
+
+function setView(mode) {
+  viewMode = mode;
+  localStorage.setItem('jack-view-mode', mode);
+  document.getElementById('view-progress').style.display = mode === 'progress' ? '' : 'none';
+  document.getElementById('view-tui').style.display = mode === 'tui' ? '' : 'none';
+  document.getElementById('btn-view-progress').classList.toggle('active', mode === 'progress');
+  document.getElementById('btn-view-tui').classList.toggle('active', mode === 'tui');
+}
+document.getElementById('btn-view-progress').addEventListener('click', () => setView('progress'));
+document.getElementById('btn-view-tui').addEventListener('click', () => setView('tui'));
+setView(viewMode); // restore the persisted view mode on load
+
+// animate the TUI footer spinner while that view is showing
+setInterval(() => {
+  spinTick++;
+  if (viewMode === 'tui' && lastSnapshot) renderTuiFooter(lastSnapshot);
+}, 150);
+
 function render(s) {
+  lastSnapshot = s;
+  renderProgress(s);
+  renderTui(s);
+}
+function renderProgress(s) {
   document.getElementById('hdr').textContent = s.release
     ? s.release.artist + ' — ' + s.release.album + '  [' + s.disc_id + ']'
     : 'jack  [' + s.disc_id + ']';
@@ -445,6 +511,51 @@ function render(s) {
   document.getElementById('sum').textContent =
     'DAE ' + dae + '/' + s.tracks.length + ' · ENC ' + enc + '/' + s.tracks.length +
     ' · errors ' + err;
+}
+function renderTui(s) {
+  // header bar (mirrors the curses reverse-video header)
+  document.getElementById('tui-header').textContent = s.release
+    ? ' jack — ' + s.release.artist + ' — ' + s.release.album + '  [' + s.disc_id + ']'
+    : ' jack  [' + s.disc_id + ']';
+  // subtitle: track count / year / genre, or the workdir
+  let sub;
+  if (s.release) {
+    sub = ' ' + s.tracks.length + ' tracks';
+    if (s.release.year) sub += ' · ' + s.release.year;
+    if (s.release.genre) sub += ' · ' + s.release.genre;
+  } else {
+    sub = ' workdir: ' + s.workdir;
+  }
+  document.getElementById('tui-sub').textContent = sub;
+  // track pad: one monospace line per track (curses column layout)
+  const pad = document.getElementById('tui-pad');
+  pad.textContent = '';
+  for (const t of s.tracks) {
+    const div = document.createElement('div');
+    div.textContent =
+      String(t.number).padStart(2) + ' ' +
+      t.name.padEnd(28) + ' ' +
+      t.dae.padEnd(10) + ' ' +
+      t.enc;
+    if (t.dae === 'reading' || t.enc === 'encoding') div.className = 'active';
+    pad.appendChild(div);
+  }
+  renderTuiFooter(s);
+}
+function renderTuiFooter(s) {
+  let dae = 0, enc = 0, err = 0;
+  for (const t of s.tracks) {
+    if (t.dae === 'done') dae++;
+    if (t.enc === 'done') enc++;
+    if (t.dae === 'failed' || t.enc === 'failed') err++;
+  }
+  const face = err > 0 ? ':-[' : ':-)';
+  const spin = SPINNERS[spinTick % SPINNERS.length];
+  document.getElementById('tui-footer').textContent =
+    ' ' + spin + ' DAE:' + dae + '/' + s.tracks.length +
+    ' ENC:' + enc + '/' + s.tracks.length +
+    ' errors:' + err + ' ' + face + (paused ? ' PAUSED' : '') +
+    '   [space] pause';
 }
 
 // pause/resume toggle (mirrors the curses control keys)
@@ -548,6 +659,24 @@ mod tests {
         // ":::2424" → host "::" (IPv6 unspecified), port 2424
         let addr = parse_serve_addr(":::2424").unwrap();
         assert_eq!(addr.port(), 2424);
+    }
+
+    #[test]
+    fn page_has_view_toggle_and_tui() {
+        // the view toggle + TUI-emulation view must be present on the page
+        assert!(PAGE.contains("btn-view-progress"));
+        assert!(PAGE.contains("btn-view-tui"));
+        assert!(PAGE.contains("id=\"view-progress\""));
+        assert!(PAGE.contains("id=\"view-tui\""));
+        // the TUI emulation mirrors the curses layout (header/pad/footer)
+        assert!(PAGE.contains("id=\"tui-header\""));
+        assert!(PAGE.contains("id=\"tui-pad\""));
+        assert!(PAGE.contains("id=\"tui-footer\""));
+        // the chosen view mode persists across reloads
+        assert!(PAGE.contains("jack-view-mode"));
+        // both views render the same live snapshot
+        assert!(PAGE.contains("function renderTui"));
+        assert!(PAGE.contains("function renderProgress"));
     }
 
     #[test]
