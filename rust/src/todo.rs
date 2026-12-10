@@ -96,7 +96,8 @@ fn parse_track_num(spec: &str, s: &str) -> Result<u32, TodoError> {
 }
 
 /// DAE (digital audio extraction / ripping) state of a track.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DaeStatus {
     #[default]
     Pending,
@@ -106,7 +107,8 @@ pub enum DaeStatus {
 }
 
 /// Encoding state of a track.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EncStatus {
     #[default]
     Pending,

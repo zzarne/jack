@@ -19,6 +19,7 @@ pub mod progress;
 pub mod todo;
 pub mod toc;
 pub mod ui;
+pub mod web;
 pub mod workdir;
 
 pub use cdtime::{CDTime, CDDA_BLOCKS_PER_SECOND};

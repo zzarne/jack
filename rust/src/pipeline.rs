@@ -305,7 +305,7 @@ pub struct Report {
 }
 
 /// Per-track status for UI rendering.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct TrackStatus {
     pub number: u32,
     pub name: String,
@@ -314,7 +314,7 @@ pub struct TrackStatus {
 }
 
 /// A snapshot of the pipeline state, emitted on the status stream for UIs.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct StatusSnapshot {
     pub workdir: PathBuf,
     pub disc_id: String,
@@ -352,6 +352,12 @@ impl<'a> Pipeline<'a> {
     /// Subscribe to the status stream (for UIs to render live progress).
     pub fn subscribe(&self) -> broadcast::Receiver<StatusSnapshot> {
         self.status_tx.subscribe()
+    }
+
+    /// Clone of the status channel's sender (for long-lived consumers such as
+    /// the web server, which subscribes a fresh receiver per client).
+    pub fn status_sender(&self) -> broadcast::Sender<StatusSnapshot> {
+        self.status_tx.clone()
     }
 
     /// Resolve the image file path (image mode) or `None` (device mode).

@@ -15,7 +15,7 @@ use jack_rs::{
     pipeline,
     toc,
     ui::{DumbUi, Ui},
-    workdir,
+    web, workdir,
 };
 
 #[tokio::main]
@@ -98,6 +98,12 @@ async fn main() -> Result<()> {
         if let Some(release) = result.releases.first() {
             pipe = pipe.with_release(release.clone());
         }
+    }
+
+    // web UI (if --serve given): runs alongside the terminal UI
+    if let Some(spec) = &opts.serve {
+        let addr = web::parse_serve_addr(spec)?;
+        web::spawn(addr, pipe.status_sender())?;
     }
 
     // run the pipeline with a UI rendering live status (dumb backend for now;
