@@ -13,6 +13,10 @@
 pub mod cdtime;
 pub mod config;
 pub mod discid;
+pub mod pipeline;
+pub mod progress;
+pub mod todo;
 pub mod toc;
+pub mod workdir;
 
 pub use cdtime::{CDTime, CDDA_BLOCKS_PER_SECOND};

@@ -1,0 +1,793 @@
+//! Rip/encode orchestration: DAE workers produce WAVs, encoder workers
+//! consume them, honouring `--encoders`, `--read-ahead`, `--max-load`,
+//! `--nice`, and the format options.
+//!
+//! Replaces the original's single-threaded `select()` loop and global state
+//! (main_loop.py) with tokio tasks and owned state. Concurrency is bounded by
+//! semaphores (one per stage) plus a read-ahead budget; the run writes typed
+//! progress events to `jack.progress` and returns a [`Report`].
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use thiserror::Error;
+use tokio::process::Command;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+
+use crate::config::Options;
+use crate::progress::{self, ProgressEvent, TrackKey, What};
+use crate::todo::{self, DaeStatus, EncStatus, TodoItem};
+use crate::toc::{Toc, TocEntry};
+
+/// Errors from the pipeline.
+#[derive(Debug, Error)]
+pub enum PipelineError {
+    #[error("unknown encoder '{0}' (try oggenc, lame, flac, fdkaac)")]
+    UnknownEncoder(String),
+    #[error("cannot access '{path}': {source}")]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("image format '{0}' not supported (need .wav, .bin, .raw, .cdr)")]
+    BadImage(String),
+    #[error("no image file: pass --from-image or a TOC with FILE statements")]
+    NoImage,
+    #[error("ripper failed for track {track}: {status}")]
+    RipperFailed { track: u32, status: String },
+    #[error("encoder failed for track {track}: {status}")]
+    EncoderFailed { track: u32, status: String },
+    #[error("todo error: {0}")]
+    Todo(#[from] todo::TodoError),
+    #[error("task join error: {0}")]
+    Join(String),
+}
+
+/// Optional metadata for pretag placeholders (`%t/%a/%l/%g/%y`). The pipeline
+/// slice does not query metadata yet, so these default to empty.
+#[derive(Clone, Debug, Default)]
+pub struct TrackMeta {
+    pub artist: String,
+    pub album: String,
+    pub title: String,
+    pub genre: String,
+    pub year: String,
+}
+
+/// An encoder backend with its command templates (from the original's
+/// helpers.py). Placeholders: `%o` output, `%i` input WAV (`-` for OTF),
+/// `%n` track number, `%d` device, `%r` bitrate (× factor), `%q` VBR quality,
+/// and pretags `%t/%a/%l/%g/%y` (only when `can_pretag`).
+#[derive(Clone, Debug)]
+pub struct EncoderSpec {
+    pub name: &'static str,
+    pub ext: &'static str,
+    pub cbr_cmd: &'static str,
+    pub vbr_cmd: &'static str,
+    pub otf_cmd: &'static str,
+    pub vbr_otf_cmd: &'static str,
+    pub can_pretag: bool,
+    pub bitrate_factor: u32,
+    pub inverse_quality: bool,
+}
+
+/// Built-in encoder helpers (original helpers.py). `flac` has no CBR variant
+/// upstream, so its CBR command falls back to the VBR one.
+pub fn encoder_spec(name: &str) -> Result<EncoderSpec, PipelineError> {
+    let spec = match name {
+        "oggenc" => EncoderSpec {
+            name: "oggenc",
+            ext: ".ogg",
+            cbr_cmd: "oggenc -o %o -b %r %i",
+            vbr_cmd: "oggenc -o %o -q %q %i",
+            otf_cmd: "oggenc -o %o -b %r -",
+            vbr_otf_cmd: "oggenc -o %o -q %q -",
+            can_pretag: true,
+            bitrate_factor: 1,
+            inverse_quality: false,
+        },
+        "lame" => EncoderSpec {
+            name: "lame",
+            ext: ".mp3",
+            cbr_cmd: "lame --preset cbr %r --strictly-enforce-ISO %i %o",
+            vbr_cmd: "lame --preset standard --vbr-new --nohist --strictly-enforce-ISO %i %o",
+            otf_cmd: "lame --preset cbr %r --strictly-enforce-ISO - %o",
+            vbr_otf_cmd: "lame --preset standard --vbr-new --nohist --strictly-enforce-ISO - %o",
+            can_pretag: false,
+            bitrate_factor: 1,
+            inverse_quality: true,
+        },
+        "flac" => EncoderSpec {
+            name: "flac",
+            ext: ".flac",
+            cbr_cmd: "flac -o %o %i",
+            vbr_cmd: "flac -o %o %i",
+            otf_cmd: "flac --force-raw-format --endian=big --sign=signed --channels 2 --bps 16 --sample-rate 44100 -o %o -",
+            vbr_otf_cmd: "flac --force-raw-format --endian=big --sign=signed --channels 2 --bps 16 --sample-rate 44100 -o %o -",
+            can_pretag: false,
+            bitrate_factor: 1,
+            inverse_quality: false,
+        },
+        "fdkaac" => EncoderSpec {
+            name: "fdkaac",
+            ext: ".m4a",
+            cbr_cmd: "fdkaac --moov-before-mdat --bitrate-mode 0 --bitrate %r -o %o %i",
+            vbr_cmd: "fdkaac --moov-before-mdat --bitrate-mode 5 -o %o %i",
+            otf_cmd: "fdkaac --moov-before-mdat --bitrate-mode 0 --bitrate %r -o %o -",
+            vbr_otf_cmd: "fdkaac --moov-before-mdat --bitrate-mode 5 -o %o -",
+            can_pretag: false,
+            bitrate_factor: 1,
+            inverse_quality: false,
+        },
+        other => return Err(PipelineError::UnknownEncoder(other.to_string())),
+    };
+    Ok(spec)
+}
+
+/// Substitute placeholders in a command template and build the argv vector.
+pub fn build_command(
+    template: &str,
+    item: &TodoItem,
+    spec: &EncoderSpec,
+    opts: &Options,
+    meta: &TrackMeta,
+    workdir: &Path,
+    otf: bool,
+) -> Vec<String> {
+    let out = item.encoded_path(workdir, spec.ext);
+    let inp = if otf {
+        "-".to_string()
+    } else {
+        item.wav_path(workdir).to_string_lossy().into_owned()
+    };
+    let quality = if spec.inverse_quality {
+        (10 - opts.quality.clamp(-1, 10)).min(9) as f64
+    } else {
+        opts.quality as f64
+    };
+    let mut args = Vec::new();
+    for token in template.split_whitespace() {
+        let mut arg = token
+            .replace("%o", &out.to_string_lossy())
+            .replace("%i", &inp)
+            .replace("%n", &item.number.to_string())
+            .replace("%d", &opts.device)
+            .replace("%r", &(opts.bitrate * spec.bitrate_factor).to_string())
+            .replace("%q", &format!("{quality:.3}"));
+        if spec.can_pretag {
+            arg = arg
+                .replace("%t", &meta.title)
+                .replace("%a", &meta.artist)
+                .replace("%l", &meta.album)
+                .replace("%g", &meta.genre)
+                .replace("%y", &meta.year);
+        }
+        args.push(arg);
+    }
+    args
+}
+
+/// Build the cdparanoia ripper command (device mode).
+pub fn rip_command(opts: &Options, item: &TodoItem, workdir: &Path, otf: bool) -> Vec<String> {
+    let template = if otf {
+        "cdparanoia --abort-on-skip -e -d %d %n -R -"
+    } else {
+        "cdparanoia --abort-on-skip -d %d %n %o"
+    };
+    let out = item.wav_path(workdir);
+    template
+        .split_whitespace()
+        .map(|token| {
+            token
+                .replace("%d", &opts.device)
+                .replace("%n", &item.number.to_string())
+                .replace("%o", &out.to_string_lossy())
+        })
+        .collect()
+}
+
+/// Prefix an argv vector with `nice -n <level>` when `nice != 0`. The
+/// original uses `os.nice()` in the child; the port uses the `nice` utility
+/// (portable, no libc dependency).
+pub fn apply_nice(mut args: Vec<String>, nice: i32) -> Vec<String> {
+    if nice != 0 {
+        let mut prefixed = vec!["nice".to_string(), "-n".to_string(), nice.to_string()];
+        prefixed.append(&mut args);
+        prefixed
+    } else {
+        args
+    }
+}
+
+/// Parse the first field of `/proc/loadavg`-style text.
+pub fn parse_loadavg(s: &str) -> Option<f64> {
+    s.split_whitespace().next().and_then(|f| f.parse().ok())
+}
+
+/// Read the 1-minute load average; `None` where `/proc` is unavailable.
+pub fn loadavg() -> Option<f64> {
+    parse_loadavg(&std::fs::read_to_string("/proc/loadavg").ok()?)
+}
+
+/// Read one track from a CDDA image into a standard 44-byte-header PCM WAV.
+///
+/// Image formats: `.wav` (44.1 kHz/16-bit/stereo, PCM copied) and
+/// `.bin`/`.raw`/`.cdr` (raw big-endian 16-bit stereo CDDA, byte-swapped to
+/// little-endian for the WAV). The track's whole region (pregap + audio) is
+/// written. Returns the number of PCM bytes written.
+pub fn extract_track_to_wav(
+    image: &Path,
+    entry: &TocEntry,
+    wav: &Path,
+) -> Result<u64, PipelineError> {
+    let ext = image
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !matches!(ext.as_str(), "wav" | "bin" | "raw" | "cdr") {
+        return Err(PipelineError::BadImage(ext));
+    }
+    let is_wav_image = ext == "wav";
+    let pcm_bytes = entry.region_length() * todo::CDDA_BLOCKSIZE;
+
+    let data = std::fs::read(image).map_err(|source| PipelineError::Io {
+        path: image.to_path_buf(),
+        source,
+    })?;
+    let start = entry.region_start() * todo::CDDA_BLOCKSIZE + if is_wav_image { 44 } else { 0 };
+    let end = start + pcm_bytes;
+    if end > data.len() as u64 {
+        return Err(PipelineError::Io {
+            path: image.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "image too small for track {}: need {end} bytes, have {}",
+                    entry.number,
+                    data.len()
+                ),
+            ),
+        });
+    }
+    let mut pcm = data[start as usize..end as usize].to_vec();
+    // raw CDDA is big-endian; WAV PCM is little-endian → swap for raw images
+    if !is_wav_image {
+        for pair in pcm.chunks_exact_mut(2) {
+            pair.swap(0, 1);
+        }
+    }
+
+    let data_size = pcm.len() as u32;
+    let mut out = Vec::with_capacity(44 + pcm.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&2u16.to_le_bytes()); // 2 channels
+    out.extend_from_slice(&44100u32.to_le_bytes()); // sample rate
+    out.extend_from_slice(&176400u32.to_le_bytes()); // byte rate
+    out.extend_from_slice(&4u16.to_le_bytes()); // block align
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_size.to_le_bytes());
+    out.extend_from_slice(&pcm);
+
+    std::fs::write(wav, out).map_err(|source| PipelineError::Io {
+        path: wav.to_path_buf(),
+        source,
+    })?;
+    Ok(pcm.len() as u64)
+}
+
+/// Per-track final status for the run report.
+#[derive(Clone, Debug)]
+pub struct TrackReport {
+    pub number: u32,
+    pub name: String,
+    pub dae: DaeStatus,
+    pub enc: EncStatus,
+}
+
+/// Result of a pipeline run.
+#[derive(Clone, Debug)]
+pub struct Report {
+    pub workdir: PathBuf,
+    pub tracks: Vec<TrackReport>,
+    pub errors: usize,
+}
+
+/// The rip/encode pipeline.
+pub struct Pipeline<'a> {
+    toc: &'a Toc,
+    opts: &'a Options,
+    workdir: &'a Path,
+}
+
+impl<'a> Pipeline<'a> {
+    pub fn new(toc: &'a Toc, opts: &'a Options, workdir: &'a Path) -> Self {
+        Self { toc, opts, workdir }
+    }
+
+    /// Resolve the image file path (image mode) or `None` (device mode).
+    fn image_path(&self) -> Option<PathBuf> {
+        match &self.opts.from_image {
+            Some(Some(p)) => Some(p.clone()),
+            Some(None) => self.toc.image_file().map(|p| p.to_path_buf()),
+            None => None,
+        }
+    }
+
+    /// Run the full pipeline. Per-track failures are captured in the report
+    /// (marked `Failed`) rather than aborting the run.
+    pub async fn run(&self) -> Result<Report, PipelineError> {
+        let spec = encoder_spec(&self.opts.encoder_name)?;
+        let items = todo::build_todo(self.toc, self.opts.tracks.as_deref())?;
+        let image = self.image_path();
+        let progress_path = self.workdir.join("jack.progress");
+        // on-the-fly piping only makes sense when there is no image to read
+        let otf = self.opts.otf && image.is_none();
+
+        let track_sem = Arc::new(Semaphore::new(
+            (self.opts.read_ahead + self.opts.encoders).max(1) as usize,
+        ));
+        let dae_sem = Arc::new(Semaphore::new(self.opts.rippers.max(1) as usize));
+        let enc_sem = Arc::new(Semaphore::new(self.opts.encoders.max(1) as usize));
+
+        let mut set: JoinSet<Result<TrackReport, PipelineError>> = JoinSet::new();
+        for item in items {
+            let entry = self
+                .toc
+                .entries
+                .iter()
+                .find(|e| e.number == item.number)
+                .cloned()
+                .expect("todo item has a TOC entry");
+            let opts = self.opts.clone();
+            let spec = spec.clone();
+            let workdir = self.workdir.to_path_buf();
+            let image = image.clone();
+            let progress_path = progress_path.clone();
+            let meta = TrackMeta::default();
+            let (track_sem, dae_sem, enc_sem) =
+                (track_sem.clone(), dae_sem.clone(), enc_sem.clone());
+            set.spawn(async move {
+                let _track = track_sem.acquire().await.expect("track semaphore");
+                let mut report = TrackReport {
+                    number: item.number,
+                    name: item.name.clone(),
+                    dae: DaeStatus::Pending,
+                    enc: EncStatus::Pending,
+                };
+                let wav = item.wav_path(&workdir);
+                let ev = |what: What, data: &str| {
+                    ProgressEvent::new(TrackKey::Track(item.number), what, data)
+                };
+                // DAE stage
+                {
+                    let _dae = dae_sem.acquire().await.expect("dae semaphore");
+                    let _ = progress::append(&progress_path, &ev(What::DaE, "reading"));
+                    let result = if otf {
+                        do_otf(&item, &spec, &opts, &workdir, &meta).await
+                    } else {
+                        do_dae(&item, &entry, image.as_deref(), &opts, &workdir).await
+                    };
+                    match result {
+                        Ok(()) => {
+                            report.dae = DaeStatus::Done;
+                            let _ = progress::append(&progress_path, &ev(What::DaE, "done"));
+                        }
+                        Err(e) => {
+                            report.dae = DaeStatus::Failed;
+                            let _ =
+                                progress::append(&progress_path, &ev(What::Error, &e.to_string()));
+                        }
+                    }
+                }
+                // ENC stage (skipped for only_dae; OTF encodes inside do_otf)
+                if report.dae == DaeStatus::Done && !opts.only_dae && !otf {
+                    let _enc = enc_sem.acquire().await.expect("enc semaphore");
+                    while loadavg().map_or(false, |l| l >= opts.max_load) {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                    report.enc = EncStatus::Encoding;
+                    let _ = progress::append(&progress_path, &ev(What::Enc, "encoding"));
+                    match do_enc(&item, &spec, &opts, &workdir, &meta).await {
+                        Ok(()) => {
+                            report.enc = EncStatus::Done;
+                            let _ = progress::append(&progress_path, &ev(What::Enc, "done"));
+                            if !opts.keep_wavs {
+                                let _ = tokio::fs::remove_file(&wav).await;
+                            }
+                        }
+                        Err(e) => {
+                            report.enc = EncStatus::Failed;
+                            let _ =
+                                progress::append(&progress_path, &ev(What::Error, &e.to_string()));
+                        }
+                    }
+                } else if otf && report.dae == DaeStatus::Done {
+                    report.enc = EncStatus::Done;
+                }
+                Ok(report)
+            });
+        }
+
+        let mut tracks = Vec::new();
+        let mut errors = 0;
+        while let Some(res) = set.join_next().await {
+            match res {
+                Ok(Ok(report)) => {
+                    if report.dae == DaeStatus::Failed || report.enc == EncStatus::Failed {
+                        errors += 1;
+                    }
+                    tracks.push(report);
+                }
+                Ok(Err(e)) => {
+                    errors += 1;
+                    eprintln!(" *warning* pipeline task error: {e}");
+                }
+                Err(e) => {
+                    errors += 1;
+                    eprintln!(" *warning* pipeline task panicked: {e}");
+                }
+            }
+        }
+        tracks.sort_by_key(|t| t.number);
+        let _ = progress::append(
+            &progress_path,
+            &ProgressEvent::new(TrackKey::All, What::AllDone, "all done"),
+        );
+        Ok(Report {
+            workdir: self.workdir.to_path_buf(),
+            tracks,
+            errors,
+        })
+    }
+}
+
+/// DAE stage: read the image into a WAV, or run the ripper (device mode).
+async fn do_dae(
+    item: &TodoItem,
+    entry: &TocEntry,
+    image: Option<&Path>,
+    opts: &Options,
+    workdir: &Path,
+) -> Result<(), PipelineError> {
+    let wav = item.wav_path(workdir);
+    if let Some(img) = image {
+        let img = img.to_path_buf();
+        let entry = entry.clone();
+        let wav = wav.clone();
+        tokio::task::spawn_blocking(move || extract_track_to_wav(&img, &entry, &wav))
+            .await
+            .map_err(|e| PipelineError::Join(e.to_string()))?
+            .map(|_| ())
+    } else {
+        let args = apply_nice(rip_command(opts, item, workdir, false), opts.nice);
+        let out = run_command(&args).await?;
+        if !out.status.success() {
+            return Err(PipelineError::RipperFailed {
+                track: item.number,
+                status: out.status.to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// ENC stage: run the encoder on the track's WAV, then clean up the WAV
+/// unless `keep_wavs`.
+async fn do_enc(
+    item: &TodoItem,
+    spec: &EncoderSpec,
+    opts: &Options,
+    workdir: &Path,
+    meta: &TrackMeta,
+) -> Result<(), PipelineError> {
+    let template = if opts.vbr { spec.vbr_cmd } else { spec.cbr_cmd };
+    let args = apply_nice(
+        build_command(template, item, spec, opts, meta, workdir, false),
+        opts.nice,
+    );
+    let out = run_command(&args).await?;
+    if !out.status.success() {
+        return Err(PipelineError::EncoderFailed {
+            track: item.number,
+            status: out.status.to_string(),
+        });
+    }
+    let out_path = item.encoded_path(workdir, spec.ext);
+    if !todo::is_encoded_complete(&out_path) {
+        return Err(PipelineError::EncoderFailed {
+            track: item.number,
+            status: "output missing or empty".to_string(),
+        });
+    }
+    if !opts.keep_wavs {
+        let _ = tokio::fs::remove_file(item.wav_path(workdir)).await;
+    }
+    Ok(())
+}
+
+/// OTF stage (device mode): pipe the ripper's stdout into the encoder's
+/// stdin, so no intermediate WAV is written.
+async fn do_otf(
+    item: &TodoItem,
+    spec: &EncoderSpec,
+    opts: &Options,
+    workdir: &Path,
+    meta: &TrackMeta,
+) -> Result<(), PipelineError> {
+    let rip_args = apply_nice(rip_command(opts, item, workdir, true), opts.nice);
+    let enc_template = if opts.vbr { spec.vbr_otf_cmd } else { spec.otf_cmd };
+    let enc_args = apply_nice(
+        build_command(enc_template, item, spec, opts, meta, workdir, true),
+        opts.nice,
+    );
+
+    let mut rip = Command::new(&rip_args[0]);
+    rip.args(&rip_args[1..])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    let mut rip_child = rip.spawn().map_err(|e| PipelineError::Io {
+        path: PathBuf::from(&rip_args[0]),
+        source: e,
+    })?;
+    let mut enc = Command::new(&enc_args[0]);
+    enc.args(&enc_args[1..])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut enc_child = enc.spawn().map_err(|e| PipelineError::Io {
+        path: PathBuf::from(&enc_args[0]),
+        source: e,
+    })?;
+
+    // pipe the ripper's stdout into the encoder's stdin (no intermediate WAV)
+    let mut ripper_out = rip_child
+        .stdout
+        .take()
+        .ok_or_else(|| PipelineError::Join("ripper stdout unavailable".to_string()))?;
+    let mut encoder_in = enc_child
+        .stdin
+        .take()
+        .ok_or_else(|| PipelineError::Join("encoder stdin unavailable".to_string()))?;
+    let copier = tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut ripper_out, &mut encoder_in).await;
+    });
+
+    let rip_status = rip_child
+        .wait()
+        .await
+        .map_err(|e| PipelineError::Join(e.to_string()))?;
+    copier.await.ok();
+    if !rip_status.success() {
+        return Err(PipelineError::RipperFailed {
+            track: item.number,
+            status: rip_status.to_string(),
+        });
+    }
+    let enc_out = enc_child
+        .wait_with_output()
+        .await
+        .map_err(|e| PipelineError::Join(e.to_string()))?;
+    if !enc_out.status.success() {
+        return Err(PipelineError::EncoderFailed {
+            track: item.number,
+            status: enc_out.status.to_string(),
+        });
+    }
+    let out = item.encoded_path(workdir, spec.ext);
+    if !todo::is_encoded_complete(&out) {
+        return Err(PipelineError::EncoderFailed {
+            track: item.number,
+            status: "output missing or empty".to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Run a command (argv[0] = program) capturing stdout/stderr; error on a
+/// non-zero exit.
+async fn run_command(args: &[String]) -> Result<std::process::Output, PipelineError> {
+    let mut cmd = Command::new(&args[0]);
+    cmd.args(&args[1..])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd.output().await.map_err(|e| PipelineError::Io {
+        path: PathBuf::from(&args[0]),
+        source: e,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::toc::{Media, TrackType, TocEntry};
+
+    fn item(n: u32) -> TodoItem {
+        TodoItem::new(n)
+    }
+
+    fn sample_entry() -> TocEntry {
+        TocEntry {
+            number: 1,
+            track_type: TrackType::Audio,
+            copy: true,
+            preemphasis: false,
+            channels: 2,
+            media: Media::Image,
+            image_name: Some("data.bin".into()),
+            image_offset: 0,
+            start: 11,
+            length: 100,
+            pregap: 11,
+            mcn: None,
+            isrc: None,
+        }
+    }
+
+    #[test]
+    fn encoder_specs_have_extensions() {
+        for name in ["oggenc", "lame", "flac", "fdkaac"] {
+            let spec = encoder_spec(name).unwrap();
+            assert!(!spec.ext.is_empty());
+            assert!(!spec.vbr_cmd.is_empty());
+        }
+        assert!(encoder_spec("nope").is_err());
+    }
+
+    #[test]
+    fn build_command_substitutes() {
+        let opts = Options::default(); // vbr=true, quality=6, bitrate=160
+        let spec = encoder_spec("oggenc").unwrap();
+        let item = item(3);
+        let meta = TrackMeta::default();
+        let args = build_command(
+            spec.vbr_cmd,
+            &item,
+            &spec,
+            &opts,
+            &meta,
+            Path::new("/w"),
+            false,
+        );
+        // "oggenc -o %o -q %q %i"
+        assert_eq!(args[0], "oggenc");
+        assert_eq!(args[1], "-o");
+        assert_eq!(args[2], "/w/track_03.ogg");
+        assert_eq!(args[3], "-q");
+        assert_eq!(args[4], "6.000");
+        assert_eq!(args[5], "/w/track_03.wav");
+
+        // OTF replaces the input with stdin
+        let args = build_command(
+            spec.vbr_otf_cmd,
+            &item,
+            &spec,
+            &opts,
+            &meta,
+            Path::new("/w"),
+            true,
+        );
+        assert!(args.contains(&"-".to_string()));
+    }
+
+    #[test]
+    fn build_command_cbr_and_pretag() {
+        let mut opts = Options::default();
+        opts.vbr = false;
+        let spec = encoder_spec("fdkaac").unwrap();
+        let args = build_command(
+            spec.cbr_cmd,
+            &item(1),
+            &spec,
+            &opts,
+            &TrackMeta::default(),
+            Path::new("/w"),
+            false,
+        );
+        // bitrate 160 substituted for %r
+        assert!(args.contains(&"160".to_string()));
+        // oggenc (can_pretag) fills pretag placeholders
+        let ogg = encoder_spec("oggenc").unwrap();
+        let meta = TrackMeta {
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            genre: "Rock".into(),
+            year: "2020".into(),
+        };
+        let args = build_command(
+            "enc %t %a %l %g %y %o %i",
+            &item(2),
+            &ogg,
+            &opts,
+            &meta,
+            Path::new("/w"),
+            false,
+        );
+        assert_eq!(args[1], "Song");
+        assert_eq!(args[2], "Artist");
+    }
+
+    #[test]
+    fn rip_command_device() {
+        let opts = Options::default();
+        let args = rip_command(&opts, &item(2), Path::new("/w"), false);
+        // "cdparanoia --abort-on-skip -d %d %n %o"
+        assert_eq!(args[0], "cdparanoia");
+        assert!(args.contains(&"-d".to_string()));
+        assert!(args.contains(&"/dev/cdrom".to_string()));
+        assert!(args.contains(&"2".to_string()));
+        assert!(args.contains(&"/w/track_02.wav".to_string()));
+    }
+
+    #[test]
+    fn apply_nice_prefixes() {
+        let args = vec!["prog".to_string(), "x".to_string()];
+        assert_eq!(apply_nice(args, 0), vec!["prog", "x"]);
+        let niced = apply_nice(vec!["prog".to_string()], 12);
+        assert_eq!(niced, vec!["nice", "-n", "12", "prog"]);
+    }
+
+    #[test]
+    fn parse_loadavg_first_field() {
+        assert_eq!(parse_loadavg("0.42 1.00 2.00 1/123 456"), Some(0.42));
+        assert_eq!(parse_loadavg(""), None);
+    }
+
+    #[test]
+    fn extract_raw_image_to_wav() {
+        let dir = std::env::temp_dir().join("jackrs-pipeline-img");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // raw big-endian image: region (11 + 100) blocks = 111 * 2352 bytes
+        let entry = sample_entry();
+        let blocks = entry.region_length();
+        let mut raw = Vec::new();
+        for i in 0..blocks {
+            // a known big-endian sample pattern: 0x1234 per sample
+            let sample: u16 = 0x1234;
+            raw.extend_from_slice(&[(i & 0xff) as u8, sample.to_be_bytes()[0]]);
+            raw.extend_from_slice(&[0x00, (sample.to_be_bytes()[1])]);
+        }
+        // pad to full region size (each block = 2352 bytes = 1176 samples)
+        raw.resize(blocks as usize * 2352, 0);
+        let img = dir.join("data.bin");
+        std::fs::write(&img, &raw).unwrap();
+
+        let wav = dir.join("track_01.wav");
+        let written = extract_track_to_wav(&img, &entry, &wav).unwrap();
+        assert_eq!(written, blocks * 2352);
+        let data = std::fs::read(&wav).unwrap();
+        assert_eq!(&data[0..4], b"RIFF");
+        assert_eq!(&data[8..12], b"WAVE");
+        assert_eq!(&data[36..40], b"data");
+        // PCM size in header == written
+        let pcm_size = u32::from_le_bytes([data[40], data[41], data[42], data[43]]) as usize;
+        assert_eq!(pcm_size, written as usize);
+        assert_eq!(data.len(), 44 + pcm_size);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_rejects_bad_extension() {
+        let dir = std::env::temp_dir().join("jackrs-pipeline-bad");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("data.xyz");
+        std::fs::write(&img, b"x").unwrap();
+        assert!(matches!(
+            extract_track_to_wav(&img, &sample_entry(), &dir.join("o.wav")),
+            Err(PipelineError::BadImage(_))
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

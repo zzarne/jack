@@ -117,6 +117,10 @@ pub struct Cli {
     #[arg(short = 'e', long)]
     pub encoders: Option<u32>,
 
+    /// How many tracks to rip in parallel [default: 1]
+    #[arg(long)]
+    pub rippers: Option<u32>,
+
     /// How many WAVs to read in advance [default: 99]
     #[arg(short = 'a', long)]
     pub read_ahead: Option<u32>,
@@ -355,6 +359,7 @@ pub struct Options {
     pub quality: i32,
     pub bitrate: u32,
     pub encoders: u32,
+    pub rippers: u32,
     pub read_ahead: u32,
     pub nice: i32,
     pub max_load: f64,
@@ -393,6 +398,7 @@ impl Default for Options {
             quality: 6,
             bitrate: 160,
             encoders: 1,
+            rippers: 1,
             read_ahead: 99,
             nice: 12,
             max_load: 10.0,
@@ -464,6 +470,11 @@ impl Options {
             }
             "encoders" => {
                 self.encoders = need_value(key, value)?
+                    .parse()
+                    .map_err(|_| format!("option '{key}' needs an integer"))?
+            }
+            "rippers" => {
+                self.rippers = need_value(key, value)?
                     .parse()
                     .map_err(|_| format!("option '{key}' needs an integer"))?
             }
@@ -545,6 +556,9 @@ impl Options {
         }
         if let Some(v) = cli.encoders {
             self.encoders = v;
+        }
+        if let Some(v) = cli.rippers {
+            self.rippers = v;
         }
         if let Some(v) = cli.read_ahead {
             self.read_ahead = v;
@@ -637,6 +651,7 @@ impl Options {
         add("quality", self.quality.to_string());
         add("bitrate", self.bitrate.to_string());
         add("encoders", self.encoders.to_string());
+        add("rippers", self.rippers.to_string());
         add("read_ahead", self.read_ahead.to_string());
         add("nice", self.nice.to_string());
         add("max_load", self.max_load.to_string());

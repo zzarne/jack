@@ -138,6 +138,64 @@ impl Toc {
     pub fn audio_tracks(&self) -> impl Iterator<Item = &TocEntry> {
         self.entries.iter().filter(|e| e.is_ripped())
     }
+
+    /// Render as a cdrdao-style TOC (round-trips with [`parse_cdrdao_toc`]).
+    ///
+    /// Mirrors the original's `cdrdao_puttoc` (functions.py): an optional
+    /// `CATALOG` (MCN), a `CD_DA` header, a `// DB-ID=` comment, and one
+    /// block per track. The `FILE` name uses the disc's shared image (when
+    /// all tracks live in one image) so re-reading infers image mode;
+    /// otherwise a per-track `track_NN.wav` name is used.
+    pub fn to_cdrdao(&self) -> String {
+        let mut out = String::new();
+        if let Some(mcn) = self.entries.first().and_then(|e| e.mcn.as_deref()) {
+            out.push_str(&format!("// MCN\nCATALOG \"{mcn}\"\n\n"));
+        }
+        out.push_str("CD_DA\n\n");
+        let ids = crate::discid::from_toc(self);
+        out.push_str(&format!("// DB-ID={}\n\n", ids.freedb));
+        let shared_image = self
+            .image_file()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned());
+        for e in &self.entries {
+            out.push_str(&format!("// Track {}\n", e.number));
+            out.push_str(match e.track_type {
+                TrackType::Audio => "TRACK AUDIO\n",
+                TrackType::Other => "TRACK MODE1\n",
+            });
+            out.push_str(if e.copy { "COPY\n" } else { "NO COPY\n" });
+            out.push_str(if e.preemphasis {
+                "PRE_EMPHASIS\n"
+            } else {
+                "NO PRE_EMPHASIS\n"
+            });
+            out.push_str(match e.channels {
+                2 => "TWO_CHANNEL_AUDIO\n",
+                4 => "FOUR_CHANNEL_AUDIO\n",
+                _ => "// not supported by jack!\n",
+            });
+            if let Some(isrc) = &e.isrc {
+                out.push_str(&format!("ISRC \"{isrc}\"\n"));
+            }
+            let file_name = shared_image
+                .clone()
+                .unwrap_or_else(|| format!("track_{}.wav", e.number));
+            out.push_str(&format!(
+                "FILE \"{}\" 0 {}\n",
+                file_name,
+                CDTime::from_blocks(e.region_length())
+            ));
+            if e.pregap > 0 {
+                out.push_str(&format!(
+                    "START {}\n",
+                    CDTime::from_blocks(e.pregap)
+                ));
+            }
+            out.push_str("\n");
+        }
+        out
+    }
 }
 
 #[derive(Debug, Error)]
