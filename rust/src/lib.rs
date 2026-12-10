@@ -13,6 +13,7 @@
 pub mod cdtime;
 pub mod config;
 pub mod discid;
+pub mod metadata;
 pub mod pipeline;
 pub mod progress;
 pub mod todo;

@@ -18,6 +18,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::config::Options;
+use crate::metadata::Release;
 use crate::progress::{self, ProgressEvent, TrackKey, What};
 use crate::todo::{self, DaeStatus, EncStatus, TodoItem};
 use crate::toc::{Toc, TocEntry};
@@ -307,11 +308,23 @@ pub struct Pipeline<'a> {
     toc: &'a Toc,
     opts: &'a Options,
     workdir: &'a Path,
+    release: Option<Release>,
 }
 
 impl<'a> Pipeline<'a> {
     pub fn new(toc: &'a Toc, opts: &'a Options, workdir: &'a Path) -> Self {
-        Self { toc, opts, workdir }
+        Self {
+            toc,
+            opts,
+            workdir,
+            release: None,
+        }
+    }
+
+    /// Attach the matched release (for pretags: artist/album/title/genre/year).
+    pub fn with_release(mut self, release: Release) -> Self {
+        self.release = Some(release);
+        self
     }
 
     /// Resolve the image file path (image mode) or `None` (device mode).
@@ -327,7 +340,27 @@ impl<'a> Pipeline<'a> {
     /// (marked `Failed`) rather than aborting the run.
     pub async fn run(&self) -> Result<Report, PipelineError> {
         let spec = encoder_spec(&self.opts.encoder_name)?;
-        let items = todo::build_todo(self.toc, self.opts.tracks.as_deref())?;
+        let mut items = todo::build_todo(self.toc, self.opts.tracks.as_deref())?;
+        // resume: skip tracks whose artifacts already exist (unless overwriting)
+        if !self.opts.overwrite {
+            for item in &mut items {
+                let encoded = item.encoded_path(self.workdir, spec.ext);
+                if todo::is_encoded_complete(&encoded) {
+                    item.dae = DaeStatus::Done;
+                    item.enc = EncStatus::Done;
+                } else if let Some(e) = self
+                    .toc
+                    .entries
+                    .iter()
+                    .find(|e| e.number == item.number)
+                {
+                    let wav = item.wav_path(self.workdir);
+                    if todo::is_wav_complete(&wav, e.pregap, e.length) {
+                        item.dae = DaeStatus::Done;
+                    }
+                }
+            }
+        }
         let image = self.image_path();
         let progress_path = self.workdir.join("jack.progress");
         // on-the-fly piping only makes sense when there is no image to read
@@ -338,6 +371,7 @@ impl<'a> Pipeline<'a> {
         ));
         let dae_sem = Arc::new(Semaphore::new(self.opts.rippers.max(1) as usize));
         let enc_sem = Arc::new(Semaphore::new(self.opts.encoders.max(1) as usize));
+        let release = self.release.clone();
 
         let mut set: JoinSet<Result<TrackReport, PipelineError>> = JoinSet::new();
         for item in items {
@@ -353,7 +387,7 @@ impl<'a> Pipeline<'a> {
             let workdir = self.workdir.to_path_buf();
             let image = image.clone();
             let progress_path = progress_path.clone();
-            let meta = TrackMeta::default();
+            let release = release.clone();
             let (track_sem, dae_sem, enc_sem) =
                 (track_sem.clone(), dae_sem.clone(), enc_sem.clone());
             set.spawn(async move {
@@ -361,15 +395,30 @@ impl<'a> Pipeline<'a> {
                 let mut report = TrackReport {
                     number: item.number,
                     name: item.name.clone(),
-                    dae: DaeStatus::Pending,
-                    enc: EncStatus::Pending,
+                    dae: item.dae,
+                    enc: item.enc,
                 };
                 let wav = item.wav_path(&workdir);
+                let meta = release
+                    .as_ref()
+                    .map(|r| TrackMeta {
+                        artist: r.artist.clone(),
+                        album: r.album.clone(),
+                        title: r
+                            .tracks
+                            .iter()
+                            .find(|t| t.number == item.number)
+                            .map(|t| t.title.clone())
+                            .unwrap_or_default(),
+                        genre: r.genre.clone().unwrap_or_default(),
+                        year: r.year.clone().unwrap_or_default(),
+                    })
+                    .unwrap_or_default();
                 let ev = |what: What, data: &str| {
                     ProgressEvent::new(TrackKey::Track(item.number), what, data)
                 };
-                // DAE stage
-                {
+                // DAE stage (skipped when already complete)
+                if report.dae != DaeStatus::Done {
                     let _dae = dae_sem.acquire().await.expect("dae semaphore");
                     let _ = progress::append(&progress_path, &ev(What::DaE, "reading"));
                     let result = if otf {
@@ -389,8 +438,13 @@ impl<'a> Pipeline<'a> {
                         }
                     }
                 }
-                // ENC stage (skipped for only_dae; OTF encodes inside do_otf)
-                if report.dae == DaeStatus::Done && !opts.only_dae && !otf {
+                // ENC stage (skipped when complete; only_dae skips it; OTF
+                // encodes inside do_otf)
+                if report.dae == DaeStatus::Done
+                    && report.enc != EncStatus::Done
+                    && !opts.only_dae
+                    && !otf
+                {
                     let _enc = enc_sem.acquire().await.expect("enc semaphore");
                     while loadavg().map_or(false, |l| l >= opts.max_load) {
                         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -411,7 +465,7 @@ impl<'a> Pipeline<'a> {
                                 progress::append(&progress_path, &ev(What::Error, &e.to_string()));
                         }
                     }
-                } else if otf && report.dae == DaeStatus::Done {
+                } else if otf && report.dae == DaeStatus::Done && report.enc != EncStatus::Done {
                     report.enc = EncStatus::Done;
                 }
                 Ok(report)
@@ -495,6 +549,11 @@ async fn do_enc(
         build_command(template, item, spec, opts, meta, workdir, false),
         opts.nice,
     );
+    // when overwriting, remove any existing output so the encoder recreates it
+    if opts.overwrite {
+        let out_path = item.encoded_path(workdir, spec.ext);
+        let _ = tokio::fs::remove_file(&out_path).await;
+    }
     let out = run_command(&args).await?;
     if !out.status.success() {
         return Err(PipelineError::EncoderFailed {

@@ -33,7 +33,7 @@ pub enum ConfigError {
 }
 
 /// Metadata server choice.
-#[derive(Clone, Debug, PartialEq, Eq, Default, ValueEnum)]
+#[derive(Clone, Debug, PartialEq, Eq, Default, ValueEnum, serde::Serialize, serde::Deserialize)]
 pub enum MetadataServer {
     #[default]
     Musicbrainz,

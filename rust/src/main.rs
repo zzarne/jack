@@ -11,6 +11,7 @@ use jack_rs::{
     cdtime::CDTime,
     config::{self, Options},
     discid,
+    metadata,
     pipeline,
     todo::{DaeStatus, EncStatus},
     toc, workdir,
@@ -81,14 +82,31 @@ async fn main() -> Result<()> {
         );
     }
 
-    // find/create the workdir and run the pipeline
+    // find/create the workdir
     let wd = workdir::find_or_create(&toc, &opts)?;
     println!(
         "workdir: {}{}",
         wd.path.display(),
         if wd.created { " (created)" } else { "" }
     );
-    let pipe = pipeline::Pipeline::new(&toc, &opts, &wd.path);
+
+    // query metadata (best-effort); the top match feeds the encoder pretags
+    let cache = metadata::Cache::xdg();
+    let mut pipe = pipeline::Pipeline::new(&toc, &opts, &wd.path);
+    match metadata::query(opts.server.clone(), &ids, &toc, &cache).await {
+        Ok(result) => {
+            if let Some(release) = result.releases.first() {
+                println!(
+                    "metadata: {} - {} ({})",
+                    release.artist,
+                    release.album,
+                    release.year.as_deref().unwrap_or("?")
+                );
+                pipe = pipe.with_release(release.clone());
+            }
+        }
+        Err(e) => eprintln!(" *warning* metadata query failed: {e}"),
+    }
     let report = pipe.run().await?;
 
     println!("The final status was:");
