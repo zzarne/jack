@@ -1,0 +1,13 @@
+[package]
+name = "jack-rs"
+version = "0.1.0"
+edition = "2024"
+description = "A clean Rust reimplementation of the Jack CLI CD ripper"
+license = "GPL-2.0-or-later"
+repository = "https://github.com/jack-cli-cd-ripper/jack"
+readme = "README.md"
+
+[dependencies]
+anyhow = "1"
+thiserror = "2"
+clap = { version = "4", features = ["derive"] }

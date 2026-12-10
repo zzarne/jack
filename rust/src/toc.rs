@@ -1,0 +1,642 @@
+//! TOC model and cdrdao TOC file parser.
+//!
+//! The cdrdao format (what `--from-tocfile` reads) looks like:
+//!
+//! ```text
+//! CD_DA
+//!
+//! CATALOG "0000000000000"
+//!
+//! // Track 1
+//! TRACK AUDIO
+//! COPY
+//! NO PRE_EMPHASIS
+//! TWO_CHANNEL_AUDIO
+//! FILE "data.bin" 0 07:15:01
+//!
+//! // Track 2
+//! TRACK AUDIO
+//! COPY
+//! NO PRE_EMPHASIS
+//! TWO_CHANNEL_AUDIO
+//! FILE "data.bin" 07:15:01 05:42:38
+//! START 00:00:11
+//! ```
+//!
+//! Note: this is cdrdao syntax, *not* cuesheet.
+//!
+//! # Layout model
+//!
+//! A `START mm:ss:ff` statement marks a pregap of P blocks: the track's
+//! audio begins P blocks after its sequential position and its audio
+//! length is the declared length minus P. The pregap region belongs to
+//! the track and precedes its audio. For track 1 the pregap region simply
+//! starts at disc offset 0. A track 1 without `START` but with `SILENCE`
+//! uses the silence total as its pregap (jack 1.3 compatibility, kept).
+//!
+//! Invariant per track *i*: `start_i = end_of_track_(i-1) + pregap_i` and
+//! `pregap_i + length_i = declared_i` (the region the track occupies).
+//!
+//! The original's "virtual track 0" trick is folded into this model: it
+//! exists only to hold track 1's pregap, which here is just track 1's own
+//! `pregap` field. The declared image-offset token of `FILE` lines is
+//! informational; image positions are tracked sequentially and restart
+//! at 0 whenever a new image file begins.
+
+use std::path::{Path, PathBuf};
+
+use thiserror::Error;
+
+use crate::cdtime::CDTime;
+
+/// Audio vs. data ("other") track. Only audio tracks are ripped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackType {
+    Audio,
+    Other,
+}
+
+/// Where a track's audio comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Media {
+    Image,
+    Cd,
+}
+
+/// One TOC entry (track).
+///
+/// `start` and `length` are in CDDA blocks and already account for the
+/// track's pregap (see module docs). `image_offset` is the offset of the
+/// track's audio within its `image_name` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TocEntry {
+    pub number: u32,
+    pub track_type: TrackType,
+    /// Whether the track may be copied (cdrdao `COPY` / `NO COPY`).
+    pub copy: bool,
+    pub preemphasis: bool,
+    /// 1, 2 or 4 channels; 0 for data tracks (not applicable).
+    pub channels: u8,
+    pub media: Media,
+    /// Image file this track is read from; relative names resolve
+    /// against the TOC file's directory.
+    pub image_name: Option<PathBuf>,
+    /// Block offset of the track's audio within `image_name`.
+    pub image_offset: u64,
+    /// Block offset of the track's audio start within the disc.
+    pub start: u64,
+    /// Audio length in blocks (excluding pregap).
+    pub length: u64,
+    /// Pregap in blocks (region before `start`, attributed to this track).
+    pub pregap: u64,
+    /// Media catalog number (MCN), from the `CATALOG` statement.
+    pub mcn: Option<String>,
+    pub isrc: Option<String>,
+}
+
+impl TocEntry {
+    /// Whether this track gets ripped (audio only).
+    pub fn is_ripped(&self) -> bool {
+        self.track_type == TrackType::Audio
+    }
+
+    /// First block of the track's region (pregap included).
+    pub fn region_start(&self) -> u64 {
+        self.start - self.pregap
+    }
+
+    /// Total blocks the track occupies (pregap + audio).
+    pub fn region_length(&self) -> u64 {
+        self.pregap + self.length
+    }
+}
+
+/// A parsed TOC: the real tracks (cdrdao's virtual track 0 is folded into
+/// the pregap handling and not part of `entries`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Toc {
+    pub entries: Vec<TocEntry>,
+    /// Total blocks covered by all track regions (incl. pregaps).
+    pub end_pos: u64,
+}
+
+impl Toc {
+    /// The single image file all tracks live in, if they share one.
+    pub fn image_file(&self) -> Option<&Path> {
+        let mut iter = self.entries.iter().map(|e| e.image_name.as_deref());
+        let Some(Some(first)) = iter.next() else {
+            return None;
+        };
+        if iter.all(|n| n == Some(first)) {
+            Some(first)
+        } else {
+            None
+        }
+    }
+
+    /// The ripped (audio) tracks.
+    pub fn audio_tracks(&self) -> impl Iterator<Item = &TocEntry> {
+        self.entries.iter().filter(|e| e.is_ripped())
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum TocError {
+    #[error("cannot read TOC file '{path}': {source}")]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("malformed TOC line '{line}': {reason}")]
+    Malformed { line: String, reason: String },
+    #[error("TOC file contains no tracks")]
+    NoTracks,
+}
+
+/// Parse a cdrdao-style TOC file.
+pub fn parse_cdrdao_toc(path: &Path) -> Result<Toc, TocError> {
+    let content = std::fs::read_to_string(path).map_err(|source| TocError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+
+    let mut parser = CdrdaoParser::new(dir);
+    for line in content.lines() {
+        parser.feed(line)?;
+    }
+    parser.finish()
+}
+
+/// Mutable state of the line-based cdrdao parser.
+struct CdrdaoParser {
+    dir: PathBuf,
+    num: u32,
+    mcn: Option<String>,
+    end_pos: u64,
+    image_pos: u64,
+    entries: Vec<TocEntry>,
+    cur: Option<CurrentTrack>,
+}
+
+/// A track being accumulated from TOC lines.
+struct CurrentTrack {
+    number: u32,
+    track_type: TrackType,
+    copy: bool,
+    preemphasis: bool,
+    channels: u8,
+    isrc: Option<String>,
+    /// Accumulated declared length (FILE + SILENCE blocks).
+    declared: u64,
+    /// Pregap from START (last statement wins).
+    pregap: u64,
+    has_start: bool,
+    /// Accumulated SILENCE blocks (track-1 pregap fallback).
+    silence: u64,
+    image_name: Option<PathBuf>,
+}
+
+impl CdrdaoParser {
+    fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            num: 0,
+            mcn: None,
+            end_pos: 0,
+            image_pos: 0,
+            entries: Vec::new(),
+            cur: None,
+        }
+    }
+
+    fn feed(&mut self, raw: &str) -> Result<(), TocError> {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with("//") {
+            return Ok(());
+        }
+        // cdrdao disc-type headers
+        if matches!(line, "CD_DA" | "CD_ROM" | "CD_ROM_XA") {
+            return Ok(());
+        }
+        if let Some(rest) = strip_keyword(line, "CATALOG") {
+            self.mcn = Some(unquote(rest).to_string());
+            return Ok(());
+        }
+        if let Some(rest) = strip_keyword(line, "TRACK") {
+            self.close_current();
+            let track_type = if rest.trim() == "AUDIO" {
+                TrackType::Audio
+            } else {
+                TrackType::Other
+            };
+            self.num += 1;
+            self.cur = Some(CurrentTrack {
+                number: self.num,
+                track_type,
+                copy: true,
+                preemphasis: false,
+                channels: if track_type == TrackType::Audio {
+                    2
+                } else {
+                    0
+                },
+                isrc: None,
+                declared: 0,
+                pregap: 0,
+                has_start: false,
+                silence: 0,
+                image_name: None,
+            });
+            return Ok(());
+        }
+
+        let cur = self.cur.as_mut().ok_or_else(|| TocError::Malformed {
+            line: line.to_string(),
+            reason: "statement outside of a TRACK".to_string(),
+        })?;
+
+        if line == "COPY" {
+            cur.copy = true;
+        } else if line == "NO COPY" {
+            cur.copy = false;
+        } else if line == "PRE_EMPHASIS" {
+            cur.preemphasis = true;
+        } else if line == "NO PRE_EMPHASIS" {
+            cur.preemphasis = false;
+        } else if line == "TWO_CHANNEL_AUDIO" {
+            cur.channels = 2;
+        } else if line == "FOUR_CHANNEL_AUDIO" {
+            cur.channels = 4;
+        } else if let Some(rest) = strip_keyword(line, "ISRC") {
+            cur.isrc = Some(unquote(rest).to_string());
+        } else if let Some(rest) = strip_keyword(line, "FILE") {
+            // FILE "name" <image-offset> <length>
+            let (name, offsets) = split_quoted(rest)?;
+            let toks: Vec<&str> = offsets.split_whitespace().collect();
+            let length_tok = match toks.len() {
+                0 => {
+                    return Err(TocError::Malformed {
+                        line: line.to_string(),
+                        reason: "missing length".to_string(),
+                    })
+                }
+                1 => toks[0],
+                _ => toks[1],
+            };
+            let blocks = parse_time(length_tok, line)?.blocks();
+            let new_image = Some(self.dir.join(name));
+            // sequential image position restarts for each new image file
+            let prev_image = self.entries.last().and_then(|e| e.image_name.clone());
+            if prev_image != new_image {
+                self.image_pos = 0;
+            }
+            cur.declared += blocks;
+            cur.image_name = new_image;
+        } else if let Some(rest) = strip_keyword(line, "START") {
+            if let Some(tok) = rest.split_whitespace().next() {
+                let t = parse_time(tok, line)?;
+                cur.pregap = t.blocks();
+                cur.has_start = true;
+            }
+        } else if let Some(rest) = strip_keyword(line, "SILENCE") {
+            if let Some(tok) = rest.split_whitespace().next() {
+                let blocks = parse_time(tok, line)?.blocks();
+                cur.declared += blocks;
+                cur.silence += blocks;
+            }
+        }
+        // unknown statements are ignored, as in the original
+        Ok(())
+    }
+
+    /// Finalise the current track and fold it into the TOC.
+    fn close_current(&mut self) {
+        let Some(t) = self.cur.take() else {
+            return;
+        };
+        // Track 1 without START: the SILENCE total becomes its pregap.
+        let pregap = if t.number == 1 && !t.has_start {
+            t.silence
+        } else {
+            t.pregap
+        };
+        let channels = match t.track_type {
+            TrackType::Audio if !matches!(t.channels, 1 | 2 | 4) => 2,
+            _ => t.channels,
+        };
+        let audio_length = t.declared.saturating_sub(pregap);
+        let start = self.end_pos + pregap;
+        let image_offset = if t.image_name.is_some() {
+            let offset = self.image_pos;
+            self.image_pos += t.declared;
+            offset
+        } else {
+            0
+        };
+        self.entries.push(TocEntry {
+            number: t.number,
+            track_type: t.track_type,
+            copy: t.copy,
+            preemphasis: t.preemphasis,
+            channels,
+            media: Media::Image,
+            image_name: t.image_name,
+            image_offset,
+            start,
+            length: audio_length,
+            pregap,
+            mcn: self.mcn.clone(),
+            isrc: t.isrc,
+        });
+        self.end_pos += t.declared;
+    }
+
+    fn finish(mut self) -> Result<Toc, TocError> {
+        self.close_current();
+        if self.entries.is_empty() {
+            return Err(TocError::NoTracks);
+        }
+        Ok(Toc {
+            entries: self.entries,
+            end_pos: self.end_pos,
+        })
+    }
+}
+
+/// Strip a leading keyword from a TOC line; `Some(rest)` if it matches
+/// (with a word boundary after the keyword).
+fn strip_keyword<'a>(line: &'a str, keyword: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix(keyword)?;
+    if let Some(first) = rest.chars().next() {
+        if first.is_alphanumeric() || first == '_' {
+            return None; // part of a longer word, e.g. "FILEX"
+        }
+    }
+    let rest = rest.trim_start();
+    if rest.is_empty() {
+        return None;
+    }
+    Some(rest)
+}
+
+/// Extract a quoted (or bare) value from the remainder of a statement.
+fn unquote(rest: &str) -> &str {
+    let rest = rest.trim();
+    if rest.len() >= 2 && rest.starts_with('"') && rest.ends_with('"') {
+        &rest[1..rest.len() - 1]
+    } else {
+        rest
+    }
+}
+
+/// Split `FILE "name" offsets...` into name and offset string.
+fn split_quoted(rest: &str) -> Result<(&str, &str), TocError> {
+    let rest = rest.trim();
+    if let Some(after_quote) = rest.strip_prefix('"') {
+        if let Some((name, offsets)) = after_quote.split_once('"') {
+            return Ok((name, offsets.trim()));
+        }
+    }
+    // bare name without quotes: first whitespace-separated token
+    let mut parts = rest.splitn(2, char::is_whitespace);
+    let name = parts.next().unwrap_or("");
+    let offsets = parts.next().unwrap_or("").trim();
+    if name.is_empty() {
+        return Err(TocError::Malformed {
+            line: rest.to_string(),
+            reason: "missing file name".to_string(),
+        });
+    }
+    Ok((name, offsets))
+}
+
+/// Parse a time token: `mm:ss:ff`, or a bare block count.
+fn parse_time(token: &str, line: &str) -> Result<CDTime, TocError> {
+    if let Ok(t) = CDTime::parse(token) {
+        return Ok(t);
+    }
+    if let Ok(blocks) = token.parse::<u64>() {
+        return Ok(CDTime::from_blocks(blocks));
+    }
+    Err(TocError::Malformed {
+        line: line.to_string(),
+        reason: format!("'{token}' is not mm:ss:ff or a block count"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_dir(name: &str, f: impl FnOnce(&Path)) {
+        let dir = std::env::temp_dir().join(format!("jackrs-toc-{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        f(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_two_tracks_with_pregap() {
+        with_dir("two-tracks", |dir| {
+            let path = dir.join("data.toc");
+            std::fs::write(
+                &path,
+                r#"CD_DA
+
+CATALOG "1234567890123"
+
+// Track 1
+TRACK AUDIO
+COPY
+NO PRE_EMPHASIS
+TWO_CHANNEL_AUDIO
+FILE "data.bin" 0 07:15:01
+
+// Track 2
+TRACK AUDIO
+COPY
+NO PRE_EMPHASIS
+TWO_CHANNEL_AUDIO
+FILE "data.bin" 07:15:01 05:42:38
+START 00:00:11
+"#,
+            )
+            .unwrap();
+            let toc = parse_cdrdao_toc(&path).unwrap();
+            assert_eq!(toc.entries.len(), 2);
+
+            let t1 = &toc.entries[0];
+            assert_eq!(t1.number, 1);
+            assert_eq!(t1.track_type, TrackType::Audio);
+            assert!(t1.is_ripped());
+            assert!(t1.copy);
+            assert!(!t1.preemphasis);
+            assert_eq!(t1.channels, 2);
+            assert_eq!(t1.media, Media::Image);
+            assert_eq!(t1.image_name, Some(dir.join("data.bin")));
+            assert_eq!(t1.image_offset, 0);
+            assert_eq!(t1.start, 0);
+            assert_eq!(t1.length, 7 * 4500 + 15 * 75 + 1); // 32626
+            assert_eq!(t1.pregap, 0);
+            assert_eq!(t1.mcn.as_deref(), Some("1234567890123"));
+            assert_eq!(t1.isrc, None);
+
+            let t2 = &toc.entries[1];
+            assert_eq!(t2.number, 2);
+            // START 11: audio begins 11 blocks after the sequential
+            // position, length shrinks by 11.
+            assert_eq!(t2.start, 32626 + 11);
+            assert_eq!(t2.length, 5 * 4500 + 42 * 75 + 38 - 11); // 25688 - 11
+            assert_eq!(t2.pregap, 11);
+            assert_eq!(t2.image_offset, 32626);
+
+            assert_eq!(toc.end_pos, 32626 + 25688);
+            assert_eq!(toc.image_file(), Some(dir.join("data.bin").as_path()));
+            assert_eq!(toc.audio_tracks().count(), 2);
+        });
+    }
+
+    #[test]
+    fn track1_silence_without_start_becomes_pregap() {
+        with_dir("silence-pregap", |dir| {
+            let path = dir.join("t.toc");
+            std::fs::write(
+                &path,
+                r#"CD_DA
+
+TRACK AUDIO
+FILE "img.bin" 0 05:00:00
+SILENCE 00:00:75
+"#,
+            )
+            .unwrap();
+            let toc = parse_cdrdao_toc(&path).unwrap();
+            assert_eq!(toc.entries.len(), 1);
+            let t = &toc.entries[0];
+            // SILENCE 75 blocks (= 1 second): declared 22500+75,
+            // pregap 75, audio 22500
+            assert_eq!(t.pregap, 75);
+            assert_eq!(t.start, 75);
+            assert_eq!(t.length, 22500);
+            assert_eq!(toc.end_pos, 22575);
+        });
+    }
+
+    #[test]
+    fn data_track_is_not_ripped() {
+        with_dir("data-track", |dir| {
+            let path = dir.join("t.toc");
+            std::fs::write(
+                &path,
+                r#"CD_DA
+
+TRACK MODE1
+FILE "data.bin" 0 10:00:00
+"#,
+            )
+            .unwrap();
+            let toc = parse_cdrdao_toc(&path).unwrap();
+            let t = &toc.entries[0];
+            assert_eq!(t.track_type, TrackType::Other);
+            assert!(!t.is_ripped());
+            assert_eq!(t.channels, 0);
+            // 10 minutes = 10 * 60 * 75 blocks
+            assert_eq!(t.length, 45000);
+        });
+    }
+
+    #[test]
+    fn multi_file_image_has_no_single_image_file() {
+        with_dir("multi-file", |dir| {
+            let path = dir.join("t.toc");
+            std::fs::write(
+                &path,
+                r#"CD_DA
+
+TRACK AUDIO
+FILE "disc1.bin" 0 05:00:00
+
+TRACK AUDIO
+FILE "disc2.bin" 0 05:00:00
+"#,
+            )
+            .unwrap();
+            let toc = parse_cdrdao_toc(&path).unwrap();
+            assert_eq!(toc.image_file(), None);
+            assert_eq!(toc.entries[0].image_offset, 0);
+            // second track starts a fresh image file at offset 0
+            assert_eq!(toc.entries[1].image_offset, 0);
+            assert_eq!(toc.entries[1].image_name, Some(dir.join("disc2.bin")));
+        });
+    }
+
+    #[test]
+    fn malformed_lines_are_rejected() {
+        with_dir("malformed", |dir| {
+            let path = dir.join("bad.toc");
+            std::fs::write(
+                &path,
+                r#"CD_DA
+
+TRACK AUDIO
+FILE "img.bin" 0 not-a-time
+"#,
+            )
+            .unwrap();
+            assert!(matches!(
+                parse_cdrdao_toc(&path),
+                Err(TocError::Malformed { .. })
+            ));
+
+            let path = dir.join("empty.toc");
+            std::fs::write(&path, "CD_DA\n\nCATALOG \"123\"\n").unwrap();
+            assert!(matches!(parse_cdrdao_toc(&path), Err(TocError::NoTracks)));
+        });
+    }
+
+    #[test]
+    fn statement_outside_track_is_rejected() {
+        with_dir("outside-track", |dir| {
+            let path = dir.join("t.toc");
+            std::fs::write(&path, "CD_DA\n\nFILE \"img.bin\" 0 05:00:00\n").unwrap();
+            assert!(matches!(
+                parse_cdrdao_toc(&path),
+                Err(TocError::Malformed { .. })
+            ));
+        });
+    }
+
+    #[test]
+    fn region_invariant_holds() {
+        with_dir("region-invariant", |dir| {
+            let path = dir.join("t.toc");
+            std::fs::write(
+                &path,
+                r#"CD_DA
+
+TRACK AUDIO
+FILE "img.bin" 0 03:00:00
+START 00:00:30
+
+TRACK AUDIO
+FILE "img.bin" 0 03:00:00
+"#,
+            )
+            .unwrap();
+            let toc = parse_cdrdao_toc(&path).unwrap();
+            let mut expected_pos = 0u64;
+            for t in &toc.entries {
+                assert_eq!(t.region_start(), expected_pos);
+                assert_eq!(t.start + t.length, expected_pos + t.region_length());
+                expected_pos += t.region_length();
+            }
+            assert_eq!(toc.end_pos, expected_pos);
+        });
+    }
+}
