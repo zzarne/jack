@@ -173,6 +173,11 @@ pub struct Cli {
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     pub embed_albumart: Option<bool>,
 
+    /// Discogs personal access token (enables the Discogs cover-art fallback;
+    /// Discogs requires authentication). Empty disables it [default: ""]
+    #[arg(long)]
+    pub discogs_token: Option<String>,
+
     // -- workdir & tracks --
     /// Where to create directories and put the files [default: .]
     #[arg(short = 'w', long)]
@@ -400,6 +405,9 @@ pub struct Options {
     pub set_tag: bool,
     pub fetch_albumart: bool,
     pub embed_albumart: bool,
+    /// Discogs personal access token for the Discogs cover-art fallback
+    /// (empty disables it; Discogs requires authentication).
+    pub discogs_token: String,
     // workdir & tracks
     pub workdir: PathBuf,
     pub scan_dirs: u32,
@@ -444,6 +452,7 @@ impl Default for Options {
             set_tag: true,
             fetch_albumart: true,
             embed_albumart: true,
+            discogs_token: String::new(),
             workdir: ".".into(),
             scan_dirs: 2,
             search: vec![".".to_string()],
@@ -540,6 +549,7 @@ impl Options {
             "set_tag" => self.set_tag = need_bool(key, value)?,
             "fetch_albumart" => self.fetch_albumart = need_bool(key, value)?,
             "embed_albumart" => self.embed_albumart = need_bool(key, value)?,
+            "discogs_token" => self.discogs_token = need_value(key, value)?.to_string(),
             "workdir" => self.workdir = PathBuf::from(need_value(key, value)?),
             "scan_dirs" => {
                 self.scan_dirs = need_value(key, value)?
@@ -639,6 +649,9 @@ impl Options {
         if let Some(v) = cli.embed_albumart {
             self.embed_albumart = v;
         }
+        if let Some(v) = &cli.discogs_token {
+            self.discogs_token = v.clone();
+        }
         if let Some(v) = &cli.workdir {
             self.workdir.clone_from(v);
         }
@@ -722,6 +735,7 @@ impl Options {
         add("set_tag", self.set_tag.to_string());
         add("fetch_albumart", self.fetch_albumart.to_string());
         add("embed_albumart", self.embed_albumart.to_string());
+        add("discogs_token", self.discogs_token.clone());
         add("workdir", self.workdir.display().to_string());
         add("scan_dirs", self.scan_dirs.to_string());
         add("search", self.search.join(" "));
@@ -937,6 +951,7 @@ quality: 7
             RcEntry::new("search", Some("a b,c".into())),
             RcEntry::new("rename_fmt", Some("%l - %n - %t".into())),
             RcEntry::new("dir_template", Some("%a/%l/%n".into())),
+            RcEntry::new("discogs_token", Some("mytoken".into())),
             RcEntry::new("set_tag", Some("false".into())),
         ];
         for entry in &cases {
@@ -959,6 +974,7 @@ quality: 7
         );
         assert_eq!(opts.rename_fmt, "%l - %n - %t");
         assert_eq!(opts.dir_template, "%a/%l/%n");
+        assert_eq!(opts.discogs_token, "mytoken");
         assert!(!opts.set_tag);
     }
 

@@ -53,6 +53,7 @@ const EDITABLE: &[&str] = &[
     "set_tag",
     "fetch_albumart",
     "embed_albumart",
+    "discogs_token",
 ];
 
 /// Shared state for the web server.
@@ -317,6 +318,8 @@ button { background: #1d4d8f; color: #fff; border: 0; padding: .4rem .8rem;
   <input id="f-fetch_albumart" name="fetch_albumart" type="checkbox">
   <label for="f-embed_albumart">embed cover art</label>
   <input id="f-embed_albumart" name="embed_albumart" type="checkbox">
+  <label for="f-discogs_token" class="wide">Discogs token (cover-art fallback; empty disables)</label>
+  <input id="f-discogs_token" name="discogs_token" type="text" class="wide">
   <label for="f-rename_fmt" class="wide">naming template (%a artist, %l album, %n number, %t title, %y year, %g genre)</label>
   <input id="f-rename_fmt" name="rename_fmt" type="text" class="wide">
   <label for="f-dir_template" class="wide">directory template (%a artist, %l album; / separates levels, empty = flat)</label>

@@ -1,7 +1,8 @@
 //! Album art: fetch cover art from providers and embed it into encoded files.
 //!
 //! Providers are tried in order — the Cover Art Archive (by MusicBrainz
-//! release id), then iTunes (by artist + album) — and the first hit wins.
+//! release id), iTunes (by artist + album), then Discogs (by artist + album,
+//! requiring an access token) — and the first hit wins.
 //! Fetching and embedding are gated separately (`fetch_albumart`,
 //! `embed_albumart`), mirroring the original's separation. Only JPEG/PNG are
 //! accepted (as in the original). The fetchers are best-effort: a provider
@@ -87,6 +88,40 @@ pub fn upscale_itunes_url(url: &str) -> String {
     url.replace("100x100bb", "600x600bb")
 }
 
+/// Parse a Discogs database-search response, returning the first result's
+/// release id (to fetch full-size images from `/releases/{id}`). Discogs ids
+/// are numeric, but a string id is accepted too.
+pub fn parse_discogs_search_id(json: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    v.get("results")?
+        .as_array()?
+        .first()?
+        .get("id")
+        .and_then(|i| {
+            i.as_str()
+                .map(|s| s.to_string())
+                .or_else(|| i.as_u64().map(|n| n.to_string()))
+        })
+}
+
+/// Parse a Discogs release response, returning the best image URL. Prefers a
+/// `primary`-typed image and its largest size (`uri600`, falling back to
+/// `uri300`, `thumb`, `uri150`).
+pub fn parse_discogs_release_image(json: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let images = v.get("images")?.as_array()?;
+    let primary = images
+        .iter()
+        .find(|img| img.get("type").and_then(|t| t.as_str()) == Some("primary"))
+        .or_else(|| images.first())?;
+    for key in ["uri600", "uri300", "thumb", "uri150"] {
+        if let Some(url) = primary.get(key).and_then(|u| u.as_str()) {
+            return Some(url.to_string());
+        }
+    }
+    None
+}
+
 const USER_AGENT: &str = "jack-rs/0.1 (https://github.com/jack-cli-cd-ripper/jack)";
 
 /// GET a URL, returning the response body as text; error on non-success.
@@ -148,9 +183,10 @@ fn urlencode(s: &str) -> String {
 }
 
 /// Fetch cover art for a release: try the Cover Art Archive (by MusicBrainz
-/// release id), then iTunes (by artist + album). Best-effort — returns `None`
-/// when no provider has art.
-pub async fn fetch_cover_art(release: &Release) -> Option<AlbumArt> {
+/// release id), then iTunes (by artist + album), then Discogs (by artist +
+/// album, requiring `discogs_token`). Best-effort — returns `None` when no
+/// provider has art.
+pub async fn fetch_cover_art(release: &Release, discogs_token: &str) -> Option<AlbumArt> {
     // Cover Art Archive (only for MusicBrainz releases; their `id` is a real
     // MB release id, unlike freedb/gnudb where it is the disc id).
     if release.source == MetadataServer::Musicbrainz
@@ -160,7 +196,16 @@ pub async fn fetch_cover_art(release: &Release) -> Option<AlbumArt> {
         return Some(art);
     }
     // iTunes fallback (search by artist + album).
-    fetch_itunes(&release.artist, &release.album).await
+    if let Some(art) = fetch_itunes(&release.artist, &release.album).await {
+        return Some(art);
+    }
+    // Discogs fallback (requires an access token; an empty token skips it).
+    if !discogs_token.is_empty()
+        && let Some(art) = fetch_discogs(&release.artist, &release.album, discogs_token).await
+    {
+        return Some(art);
+    }
+    None
 }
 
 /// Fetch cover art from the Cover Art Archive by MusicBrainz release id:
@@ -184,6 +229,33 @@ async fn fetch_itunes(artist: &str, album: &str) -> Option<AlbumArt> {
     let json = http_get_text(&url).await.ok()?;
     let img_url = parse_itunes_artwork_url(&json)?;
     let data = http_get_bytes(&upscale_itunes_url(&img_url)).await.ok()?;
+    AlbumArt::from_data(data)
+}
+
+/// Fetch cover art from Discogs: search by artist + album, take the top
+/// release, then download its primary (largest) image. Discogs requires an
+/// access token, so an empty token skips it (returns `None`); any failure is
+/// best-effort (`None`).
+async fn fetch_discogs(artist: &str, album: &str, token: &str) -> Option<AlbumArt> {
+    if token.is_empty() {
+        return None;
+    }
+    let term = format!("{artist} {album}").trim().to_string();
+    let search_url = format!(
+        "https://api.discogs.com/database/search?q={}&type=release&token={}",
+        urlencode(&term),
+        urlencode(token)
+    );
+    let json = http_get_text(&search_url).await.ok()?;
+    let release_id = parse_discogs_search_id(&json)?;
+    let release_url = format!(
+        "https://api.discogs.com/releases/{}?token={}",
+        release_id,
+        urlencode(token)
+    );
+    let json = http_get_text(&release_url).await.ok()?;
+    let img_url = parse_discogs_release_image(&json)?;
+    let data = http_get_bytes(&img_url).await.ok()?;
     AlbumArt::from_data(data)
 }
 
@@ -267,5 +339,44 @@ mod tests {
     fn urlencode_search_term() {
         assert_eq!(urlencode("Front 242 Headhunter"), "Front%20242%20Headhunter");
         assert_eq!(urlencode("a-b.c~d_e"), "a-b.c~d_e");
+    }
+
+    #[test]
+    fn parse_discogs_search_id_picks_first() {
+        // numeric id (Discogs' actual shape)
+        let json = r#"{"results": [{"id": 12345, "title": "Album"}, {"id": 999}]}"#;
+        assert_eq!(parse_discogs_search_id(json), Some("12345".to_string()));
+        // a string id is accepted too
+        assert_eq!(
+            parse_discogs_search_id(r#"{"results": [{"id": "777"}]}"#),
+            Some("777".to_string())
+        );
+        assert_eq!(parse_discogs_search_id(r#"{"results": []}"#), None);
+        assert_eq!(parse_discogs_search_id("{}"), None);
+    }
+
+    #[test]
+    fn parse_discogs_release_image_prefers_primary_largest() {
+        let json = r#"{"images": [
+            {"type": "secondary", "uri600": "https://d/secondary600.jpg"},
+            {"type": "primary", "uri300": "https://d/primary300.jpg",
+             "uri600": "https://d/primary600.jpg"}
+        ]}"#;
+        assert_eq!(
+            parse_discogs_release_image(json),
+            Some("https://d/primary600.jpg".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_discogs_release_image_falls_back() {
+        // no "primary" type and only the smallest size present
+        let json = r#"{"images": [{"uri150": "https://d/only150.jpg"}]}"#;
+        assert_eq!(
+            parse_discogs_release_image(json),
+            Some("https://d/only150.jpg".to_string())
+        );
+        assert_eq!(parse_discogs_release_image(r#"{"images": []}"#), None);
+        assert_eq!(parse_discogs_release_image("{}"), None);
     }
 }

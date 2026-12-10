@@ -103,7 +103,7 @@ async fn main() -> Result<()> {
         // fetch cover art (best-effort) when enabled; it is embedded into
         // the encoded files and served by the web UI at GET /cover
         if opts.fetch_albumart
-            && let Some(art) = albumart::fetch_cover_art(release).await
+            && let Some(art) = albumart::fetch_cover_art(release, &opts.discogs_token).await
         {
             album_art = Some(art.clone());
             pipe = pipe.with_album_art(art);
