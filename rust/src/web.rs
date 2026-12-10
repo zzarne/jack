@@ -1,21 +1,61 @@
 //! Web UI: a minimal reactive page plus a Server-Sent-Events stream.
 //!
 //! `--serve [ip:]port` starts an axum server that renders the same
-//! [`StatusSnapshot`] stream the terminal UIs consume: `GET /` serves a
-//! self-contained page (inline CSS/JS, no external assets), `GET /events`
-//! streams JSON snapshots over SSE. Bind failures surface synchronously from
-//! [`spawn`]; serve errors are logged by the background task.
+//! [`StatusSnapshot`] stream the terminal UIs consume:
+//!
+//! - `GET /` serves a self-contained page (inline CSS/JS, no external assets)
+//!   with the live ripping view and an editable settings form.
+//! - `GET /events` streams JSON snapshots over SSE.
+//! - `GET /api/settings` / `POST /api/settings` read and update the ripping
+//!   settings; edits are validated with the same [`Options::apply_rc`] used by
+//!   the rc files and persisted to the user rc (merging, not clobbering).
+//!
+//! Bind failures surface synchronously from [`spawn`]; serve errors are logged
+//! by the background task.
 
+use std::collections::HashMap;
 use std::net::{SocketAddr, ToSocketAddrs};
+use std::path::PathBuf;
+use std::sync::Mutex;
 
+use axum::extract::State;
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::Html;
+use axum::response::{Html, Json};
+use axum::http::StatusCode;
 use axum::routing::get;
 use axum::Router;
+use serde_json::{json, Map, Value};
 use tokio::sync::broadcast;
 use tokio_stream::{StreamExt, wrappers::BroadcastStream};
 
+use crate::config::{Options, RcEntry};
 use crate::pipeline::StatusSnapshot;
+
+/// The editable ripping/encoding settings exposed by the web UI (rc keys).
+const EDITABLE: &[&str] = &[
+    "encoder_name",
+    "vbr",
+    "quality",
+    "bitrate",
+    "encoders",
+    "rippers",
+    "read_ahead",
+    "nice",
+    "max_load",
+    "keep_wavs",
+    "only_dae",
+    "otf",
+    "create_dirs",
+];
+
+/// Shared state for the web server.
+pub struct WebState {
+    status_tx: broadcast::Sender<StatusSnapshot>,
+    /// User rc file that settings edits are persisted to.
+    rc_path: PathBuf,
+    /// Current options; edits are applied here and persisted to `rc_path`.
+    opts: Mutex<Options>,
+}
 
 /// Parse `[ip:]port` into a [`SocketAddr`].
 ///
@@ -44,17 +84,26 @@ pub fn parse_serve_addr(spec: &str) -> anyhow::Result<SocketAddr> {
 /// process may exit without awaiting it (the server dies with the process).
 pub fn spawn(
     addr: SocketAddr,
-    tx: broadcast::Sender<StatusSnapshot>,
+    status_tx: broadcast::Sender<StatusSnapshot>,
+    rc_path: PathBuf,
+    opts: Options,
 ) -> std::io::Result<tokio::task::JoinHandle<()>> {
     let listener = std::net::TcpListener::bind(addr)?;
     listener.set_nonblocking(true)?;
     let listener = tokio::net::TcpListener::from_std(listener)?;
-    // the sender is the shared state; each SSE client subscribes its own
-    // receiver from it so connections do not compete with each other
+    let state = std::sync::Arc::new(WebState {
+        status_tx,
+        rc_path,
+        opts: Mutex::new(opts),
+    });
     let app = Router::new()
         .route("/", get(index))
         .route("/events", get(events))
-        .with_state(tx);
+        .route(
+            "/api/settings",
+            get(get_settings).post(post_settings),
+        )
+        .with_state(state);
     Ok(tokio::spawn(async move {
         eprintln!("web UI: http://{addr}");
         if let Err(e) = axum::serve(listener, app).await {
@@ -63,7 +112,7 @@ pub fn spawn(
     }))
 }
 
-/// The self-contained reactive page (inline CSS/JS; no external assets).
+/// The self-contained reactive page: live ripping view + settings form.
 async fn index() -> Html<&'static str> {
     Html(PAGE)
 }
@@ -71,9 +120,9 @@ async fn index() -> Html<&'static str> {
 /// SSE stream of status snapshots. Each client gets a fresh receiver so
 /// connections do not compete with each other.
 async fn events(
-    axum::extract::State(tx): axum::extract::State<broadcast::Sender<StatusSnapshot>>,
+    State(state): State<std::sync::Arc<WebState>>,
 ) -> Sse<impl tokio_stream::Stream<Item = Result<Event, std::convert::Infallible>>> {
-    let rx = tx.subscribe();
+    let rx = state.status_tx.subscribe();
     let stream = BroadcastStream::new(rx)
         // skip snapshots dropped because the client lagged behind
         .filter_map(|item| item.ok())
@@ -84,6 +133,78 @@ async fn events(
         })
         .map(Ok);
     Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+/// Current settings as a JSON object (rc key → string value).
+async fn get_settings(State(state): State<std::sync::Arc<WebState>>) -> Json<Value> {
+    let opts = state.opts.lock().unwrap();
+    Json(Value::Object(settings_map(&opts)))
+}
+
+/// Update settings from a JSON object (rc key → string value). Edits are
+/// validated with [`Options::apply_rc`] and persisted to the user rc; an
+/// invalid value rejects the whole batch (400) without changing anything.
+async fn post_settings(
+    State(state): State<std::sync::Arc<WebState>>,
+    Json(edits): Json<HashMap<String, String>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    // validate + apply to a copy; commit only if every edit is valid
+    let mut new_opts = state.opts.lock().unwrap().clone();
+    let mut errors = Vec::new();
+    let mut applied: Vec<RcEntry> = Vec::new();
+    for (key, value) in &edits {
+        if !EDITABLE.contains(&key.as_str()) {
+            errors.push(format!("unknown option '{key}'"));
+            continue;
+        }
+        match new_opts.apply_rc(&RcEntry::new(key.clone(), Some(value.clone()))) {
+            Ok(()) => applied.push(RcEntry::new(key.clone(), Some(value.clone()))),
+            Err(e) => errors.push(e),
+        }
+    }
+    if !errors.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "errors": errors })),
+        ));
+    }
+    // persist (merge into the existing rc, preserving other entries)
+    if let Err(e) = persist_settings(&state.rc_path, &applied) {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "errors": [format!("rc write: {e}")] })),
+        ));
+    }
+    // commit the new options
+    let settings = Value::Object(settings_map(&new_opts));
+    *state.opts.lock().unwrap() = new_opts;
+    Ok(Json(json!({ "ok": true, "settings": settings })))
+}
+
+/// Build the settings JSON object (editable keys → current values).
+fn settings_map(opts: &Options) -> Map<String, Value> {
+    let mut map = Map::new();
+    for key in EDITABLE {
+        if let Some(value) = opts.get(key) {
+            map.insert((*key).to_string(), Value::String(value));
+        }
+    }
+    map
+}
+
+/// Merge edited entries into the existing rc file (creating it if absent),
+/// preserving any other entries already present.
+fn persist_settings(rc_path: &PathBuf, edits: &[RcEntry]) -> Result<(), crate::config::ConfigError> {
+    let mut entries = std::fs::read_to_string(rc_path)
+        .map(|text| crate::config::parse_rc(&text).entries)
+        .unwrap_or_default();
+    for edit in edits {
+        match entries.iter_mut().find(|e| e.key == edit.key) {
+            Some(e) => e.value = edit.value.clone(),
+            None => entries.push(edit.clone()),
+        }
+    }
+    crate::config::write_rc(rc_path, &entries)
 }
 
 /// The page markup. Kept as a const so the web slice has no template assets.
@@ -98,6 +219,7 @@ const PAGE: &str = r#"<!doctype html>
 body { font: 14px/1.5 ui-monospace, monospace; background: #111; color: #ddd;
        margin: 2rem auto; max-width: 46rem; padding: 0 1rem; }
 h1 { font-size: 1.1rem; font-weight: 600; color: #9cf; }
+h2 { font-size: 1rem; font-weight: 600; color: #9cf; margin-top: 2rem; }
 table { border-collapse: collapse; width: 100%; margin: 1rem 0; }
 td, th { padding: .3rem .5rem; border-bottom: 1px solid #333; text-align: left; }
 .badge { padding: .1rem .5rem; border-radius: .6rem; font-size: .8rem; }
@@ -108,16 +230,54 @@ td, th { padding: .3rem .5rem; border-bottom: 1px solid #333; text-align: left; 
 .pulse { animation: pulse 1.2s infinite; }
 @keyframes pulse { 50% { opacity: .5; } }
 #sum { color: #999; }
+form { display: grid; grid-template-columns: max-content 1fr; gap: .4rem .8rem;
+       align-items: center; }
+form label { color: #bbb; }
+form input[type=text], form input[type=number] {
+       background: #222; color: #ddd; border: 1px solid #444; padding: .2rem .4rem;
+       font: inherit; width: 12rem; }
+form .wide { grid-column: 1 / -1; }
+button { background: #1d4d8f; color: #fff; border: 0; padding: .4rem .8rem;
+         font: inherit; cursor: pointer; border-radius: .3rem; }
+#settings-status { margin-left: .6rem; }
 </style>
 </head>
 <body>
 <h1 id="hdr">jack</h1>
+<div id="sum"></div>
 <table>
 <thead><tr><th>#</th><th>track</th><th>DAE</th><th>ENC</th></tr></thead>
 <tbody id="tracks"></tbody>
 </table>
-<div id="sum"></div>
+
+<h2>Settings</h2>
+<form id="settings-form">
+  <label for="f-encoder_name">encoder</label>
+  <input id="f-encoder_name" name="encoder_name" type="text">
+  <label for="f-quality">quality (VBR, -1..10)</label>
+  <input id="f-quality" name="quality" type="number" min="-1" max="10">
+  <label for="f-bitrate">bitrate (CBR, kbit/s)</label>
+  <input id="f-bitrate" name="bitrate" type="number" min="1">
+  <label for="f-encoders">encoders (parallel)</label>
+  <input id="f-encoders" name="encoders" type="number" min="1">
+  <label for="f-rippers">rippers (parallel)</label>
+  <input id="f-rippers" name="rippers" type="number" min="1">
+  <label for="f-nice">nice level</label>
+  <input id="f-nice" name="nice" type="number">
+  <label for="f-max_load">max load</label>
+  <input id="f-max_load" name="max_load" type="number" step="0.1">
+  <label for="f-vbr">variable bitrate</label>
+  <input id="f-vbr" name="vbr" type="checkbox">
+  <label for="f-keep_wavs">keep WAVs</label>
+  <input id="f-keep_wavs" name="keep_wavs" type="checkbox">
+  <div class="wide">
+    <button type="submit">Save settings</button>
+    <span id="settings-status"></span>
+  </div>
+</form>
+
 <script>
+// live ripping view over SSE
 const es = new EventSource('/events');
 es.onmessage = e => render(JSON.parse(e.data));
 es.onerror = () => {
@@ -151,6 +311,42 @@ function render(s) {
     'DAE ' + dae + '/' + s.tracks.length + ' · ENC ' + enc + '/' + s.tracks.length +
     ' · errors ' + err;
 }
+
+// settings form: prefill from the server, submit edits back
+fetch('/api/settings').then(r => r.json()).then(s => {
+  for (const [k, v] of Object.entries(s)) {
+    const el = document.getElementById('f-' + k);
+    if (!el) continue;
+    if (el.type === 'checkbox') el.checked = (v === 'true');
+    else el.value = v;
+  }
+}).catch(() => {});
+document.getElementById('settings-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  const status = document.getElementById('settings-status');
+  const edits = {};
+  for (const el of document.querySelectorAll('#settings-form [name]')) {
+    edits[el.name] = el.type === 'checkbox' ? (el.checked ? 'true' : 'false') : el.value;
+  }
+  try {
+    const res = await fetch('/api/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(edits),
+    });
+    const data = await res.json();
+    if (res.ok) {
+      status.textContent = 'saved';
+      status.style.color = '#7ee787';
+    } else {
+      status.textContent = (data.errors || ['error']).join('; ');
+      status.style.color = '#ff7b72';
+    }
+  } catch (err) {
+    status.textContent = String(err);
+    status.style.color = '#ff7b72';
+  }
+});
 </script>
 </body>
 </html>
@@ -205,7 +401,7 @@ mod tests {
     fn snapshot_serializes_for_sse() {
         use crate::config::MetadataServer;
         use crate::metadata::Release;
-        use crate::pipeline::{TrackStatus, TrackReport};
+        use crate::pipeline::{TrackReport, TrackStatus};
         use crate::todo::{DaeStatus, EncStatus};
 
         let snap = StatusSnapshot {
@@ -238,5 +434,64 @@ mod tests {
             dae: DaeStatus::Done,
             enc: EncStatus::Done,
         };
+    }
+
+    #[test]
+    fn settings_map_has_editable_keys() {
+        let opts = Options::default();
+        let map = settings_map(&opts);
+        for key in EDITABLE {
+            assert!(map.contains_key(*key), "missing editable key {key}");
+        }
+        // values are strings (rc format)
+        assert_eq!(map["encoder_name"], Value::String("oggenc".into()));
+    }
+
+    #[test]
+    fn persist_settings_merges_into_existing_rc() {
+        let dir = std::env::temp_dir().join(format!("jackrs-web-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rc = dir.join("jack4rc");
+        // seed an rc with an unrelated entry that must survive
+        std::fs::write(
+            &rc,
+            "#jackrc-version:31\nripper: cdrdao\nsearch: [music]\n",
+        )
+        .unwrap();
+
+        let edits = vec![
+            RcEntry::new("encoder_name", Some("flac".into())),
+            RcEntry::new("quality", Some("7".into())),
+        ];
+        persist_settings(&rc, &edits).unwrap();
+
+        let text = std::fs::read_to_string(&rc).unwrap();
+        // edited keys present
+        assert!(text.contains("encoder_name: flac"));
+        assert!(text.contains("quality: 7"));
+        // unrelated entries preserved
+        assert!(text.contains("ripper: cdrdao"));
+        assert!(text.contains("search: [music]"));
+        // version line preserved by write_rc
+        assert!(text.contains("#jackrc-version:31"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_settings_updates_existing_key() {
+        let dir = std::env::temp_dir().join(format!("jackrs-web2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rc = dir.join("jack4rc");
+        std::fs::write(&rc, "#jackrc-version:31\nencoder_name: oggenc\n").unwrap();
+
+        let edits = vec![RcEntry::new("encoder_name", Some("lame".into()))];
+        persist_settings(&rc, &edits).unwrap();
+
+        let text = std::fs::read_to_string(&rc).unwrap();
+        assert!(text.contains("encoder_name: lame"));
+        assert!(!text.contains("encoder_name: oggenc"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

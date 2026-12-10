@@ -100,10 +100,11 @@ async fn main() -> Result<()> {
         }
     }
 
-    // web UI (if --serve given): runs alongside the terminal UI
+    // web UI (if --serve given): runs alongside the terminal UI; settings
+    // edits are persisted to the user rc
     if let Some(spec) = &opts.serve {
         let addr = web::parse_serve_addr(spec)?;
-        web::spawn(addr, pipe.status_sender())?;
+        web::spawn(addr, pipe.status_sender(), paths.user.clone(), opts.clone())?;
     }
 
     // run the pipeline with a UI rendering live status (backend chosen by the
