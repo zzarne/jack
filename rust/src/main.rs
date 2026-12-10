@@ -40,6 +40,7 @@ fn main() -> anyhow::Result<()> {
 
     if let Some(path) = cli.from_tocfile.as_deref() {
         let toc = toc::parse_cdrdao_toc(path)?;
+        let ids = jack_rs::discid::from_toc(&toc);
         let image = toc
             .image_file()
             .map(|p| p.display().to_string())
@@ -49,6 +50,10 @@ fn main() -> anyhow::Result<()> {
             toc.entries.len(),
             toc.end_pos,
             image
+        );
+        println!(
+            "disc ids: musicbrainz={} freedb={}",
+            ids.musicbrainz, ids.freedb
         );
         for t in &toc.entries {
             let kind = if t.is_ripped() { "audio" } else { "data" };

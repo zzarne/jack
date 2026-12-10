@@ -11,6 +11,7 @@
 //! See README.md for the full design.
 
 pub mod cdtime;
+pub mod discid;
 pub mod toc;
 
 pub use cdtime::{CDTime, CDDA_BLOCKS_PER_SECOND};
