@@ -373,14 +373,21 @@ pub fn parse_rc(text: &str) -> RcFile {
     file
 }
 
-/// Strip a trailing `# comment` from a value, respecting double quotes.
+/// Strip a trailing `# comment` from a value, respecting single and double
+/// quotes — so a `#` inside a quoted entry (e.g. a regex character class like
+/// `'/#[0-9]+/'` in `unusable_chars`) survives verbatim instead of being
+/// mistaken for a comment.
 fn strip_comment(value: &str) -> String {
-    let mut in_quotes = false;
+    let mut in_dquote = false;
+    let mut in_squote = false;
     let mut chars = value.char_indices();
     while let Some((i, c)) = chars.next() {
         match c {
-            '"' => in_quotes = !in_quotes,
-            '#' if !in_quotes => return value[..i].trim().to_string(),
+            // a quote toggles its own state only when the other is not open,
+            // so mixed/adjacent quotes (`"it's"`, `'#a"b#'`) nest correctly
+            '"' if !in_squote => in_dquote = !in_dquote,
+            '\'' if !in_dquote => in_squote = !in_squote,
+            '#' if !in_dquote && !in_squote => return value[..i].trim().to_string(),
             _ => {}
         }
     }
@@ -1148,6 +1155,22 @@ quality: 7
                 RcEntry::new("search", Some("[music, rock]".to_string())),
                 RcEntry::new("quality", Some("7".to_string())),
             ]
+        );
+    }
+
+    #[test]
+    fn parse_rc_hash_inside_quotes_is_not_a_comment() {
+        // a `#` inside quotes (e.g. a regex character class in unusable_chars)
+        // is part of the value; only an unquoted `#` strips the rest as a
+        // comment
+        let file = parse_rc("unusable_chars: ['#', '/#/']  # trailing\n");
+        assert!(file.warnings.is_empty());
+        assert_eq!(
+            file.entries,
+            vec![RcEntry::new(
+                "unusable_chars",
+                Some("['#', '/#/']".to_string())
+            )]
         );
     }
 
