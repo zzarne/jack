@@ -16,7 +16,8 @@ use crate::pipeline::TrackMeta;
 /// - `%l` album
 /// - `%n` track number (two-digit zero-padded, the original's `%02d` default)
 /// - `%t` track title
-/// - `%y` year
+/// - `%y` / `%Y` year (both accepted; the original used `%Y` in dir
+///   templates and `%y` elsewhere)
 /// - `%g` genre
 /// - `%%` a literal percent
 ///
@@ -34,7 +35,9 @@ pub fn track_stem(template: &str, meta: &TrackMeta, number: u32) -> String {
             Some('l') => out.push_str(&meta.album),
             Some('n') => out.push_str(&format!("{number:02}")),
             Some('t') => out.push_str(&meta.title),
-            Some('y') => out.push_str(&meta.year),
+            // %y and %Y both mean year (the original used %Y in dir
+            // templates and %y in others; accept both)
+            Some('y') | Some('Y') => out.push_str(&meta.year),
             Some('g') => out.push_str(&meta.genre),
             Some('%') => out.push('%'),
             // unknown token: pass through unchanged
@@ -144,6 +147,13 @@ mod tests {
     fn all_placeholders() {
         let stem = track_stem("%y %g %a %l %n %t", &meta(), 3);
         assert_eq!(stem, "1999 Electro Front 242 Headhunter 2000 03 Headhunter 2000 (Empirion mix)");
+    }
+
+    #[test]
+    fn upper_year_alias() {
+        // %Y is the original's year token in dir templates; same as %y
+        assert_eq!(track_stem("%a -%Y %l", &meta(), 1), "Front 242 -1999 Headhunter 2000");
+        assert_eq!(track_stem("%Y", &meta(), 1), track_stem("%y", &meta(), 1));
     }
 
     #[test]

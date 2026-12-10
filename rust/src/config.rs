@@ -499,12 +499,19 @@ impl Options {
         match key {
             "ripper" => self.ripper = need_value(key, value)?.to_string(),
             "device" => self.device = need_value(key, value)?.to_string(),
-            "encoder_name" => self.encoder_name = need_value(key, value)?.to_string(),
+            // `encoder` is the original's key for the encoder name
+            "encoder_name" | "encoder" => {
+                self.encoder_name = need_value(key, value)?.to_string()
+            }
             "vbr" => self.vbr = need_bool(key, value)?,
-            "quality" => {
-                let q: i32 = need_value(key, value)?
-                    .parse()
-                    .map_err(|_| format!("option '{key}' needs an integer (-1..=10)"))?;
+            // `vbr_quality` is the original's key for the VBR quality; the
+            // original allowed a float (e.g. 6.5), so parse a number and
+            // round to the port's integer scale
+            "quality" | "vbr_quality" => {
+                let q = need_value(key, value)?
+                    .parse::<f64>()
+                    .map_err(|_| format!("option '{key}' needs a number (-1..=10)"))?
+                    .round() as i32;
                 if !(-1..=10).contains(&q) {
                     return Err(format!("quality {q} out of range (-1..=10)"));
                 }
@@ -549,7 +556,10 @@ impl Options {
             "set_tag" => self.set_tag = need_bool(key, value)?,
             "fetch_albumart" => self.fetch_albumart = need_bool(key, value)?,
             "embed_albumart" => self.embed_albumart = need_bool(key, value)?,
-            "discogs_token" => self.discogs_token = need_value(key, value)?.to_string(),
+            // `discogs_albumart_token` is the original's key for the token
+            "discogs_token" | "discogs_albumart_token" => {
+                self.discogs_token = need_value(key, value)?.to_string()
+            }
             "workdir" => self.workdir = PathBuf::from(need_value(key, value)?),
             "scan_dirs" => {
                 self.scan_dirs = need_value(key, value)?
@@ -976,6 +986,29 @@ quality: 7
         assert_eq!(opts.dir_template, "%a/%l/%n");
         assert_eq!(opts.discogs_token, "mytoken");
         assert!(!opts.set_tag);
+    }
+
+    #[test]
+    fn apply_rc_accepts_original_key_aliases() {
+        // the original ~/.jack4rc uses these key names; map them to the
+        // port's options so an existing rc imports cleanly
+        let mut opts = Options::default();
+        assert!(opts
+            .apply_rc(&RcEntry::new("encoder", Some("flac".into())))
+            .is_ok());
+        assert_eq!(opts.encoder_name, "flac");
+        // the original allowed a float quality; 6.5 rounds to 7
+        assert!(opts
+            .apply_rc(&RcEntry::new("vbr_quality", Some("6.5".into())))
+            .is_ok());
+        assert_eq!(opts.quality, 7);
+        assert!(opts
+            .apply_rc(&RcEntry::new(
+                "discogs_albumart_token",
+                Some("tok".into())
+            ))
+            .is_ok());
+        assert_eq!(opts.discogs_token, "tok");
     }
 
     #[test]
