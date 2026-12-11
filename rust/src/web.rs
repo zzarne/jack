@@ -833,7 +833,10 @@ button:disabled { background: #333; color: #888; cursor: default; }
    spans to the left/right borders. */
 #header { display: flex; align-items: center; justify-content: space-between; gap: .8rem;
           position: sticky; top: 0; z-index: 20; background: #111;
-          padding: .6rem 1.5rem; border-bottom: 1px solid #2a2a2a; }
+          padding: .3rem 1.5rem; border-bottom: 1px solid #2a2a2a;
+          /* stable height: the player (audio controls) fits within it, so the
+             header doesn't resize when the player appears/disappears */
+          min-height: 2.5rem; }
 /* tab bar */
 #tabbar { display: flex; gap: .3rem; flex-wrap: wrap; align-items: center; }
 .tab { background: #222; color: #bbb; border: 1px solid #444; padding: .3rem .7rem;
@@ -858,9 +861,11 @@ button:disabled { background: #333; color: #888; cursor: default; }
           cursor: pointer; font-size: .85rem; margin-left: .3rem; }
 .artifact-delete:hover { color: #ff7b72; }
 tr.playing { background: #16202e; }
-/* now-playing player (top-right of the header; persistent across tabs while audio plays) */
-#now-playing { display: flex; align-items: center; gap: .8rem; background: #1a1a1a;
-          border: 1px solid #444; border-radius: .3rem; padding: .5rem .8rem; flex: 0 0 auto; }
+/* now-playing player: floats top-right of the header (no panel/background —
+   just the title + audio controls); compact so it fits the header's stable
+   min-height without resizing it. Persistent across tabs while audio plays. */
+#now-playing { display: flex; align-items: center; gap: .8rem;
+          padding: 0; flex: 0 0 auto; }
 /* full-width page: the content sections carry their own horizontal padding so
    they line up with the header (which spans to the borders) */
 #rip-section, #library-section, #settings-section { padding: 1rem 1.5rem; }
@@ -2088,6 +2093,9 @@ mod tests {
         assert!(PAGE.contains("id=\"btn-add\""));
         // the header is anchored (sticky) so the tabs stay at the top on scroll
         assert!(PAGE.contains("position: sticky"));
+        // the header has a stable min-height so the player appearing/disappearing
+        // doesn't resize it (the layout below stays put)
+        assert!(PAGE.contains("min-height: 2.5rem"));
         // the settings tab is labeled "Settings" (not "Global")
         assert!(PAGE.contains(">Settings</button>"));
         assert!(!PAGE.contains(">Global</button>"));
