@@ -555,8 +555,10 @@ button:disabled { background: #333; color: #888; cursor: default; }
           font-weight: 700; }
 /* per-track row controls: play (primary), collapse toggle (subtle), delete */
 .track-play { background: #1d4d8f; color: #fff; border: 0; border-radius: .3rem;
-          padding: .15rem .5rem; cursor: pointer; font-size: .85rem; line-height: 1.2; }
+          padding: 0; width: 1.7rem; height: 1.5rem; cursor: pointer; display: inline-flex;
+          align-items: center; justify-content: center; vertical-align: middle; }
 .track-play:hover { background: #2a5ca8; }
+.track-play svg { display: block; }
 .track-toggle { background: transparent; color: #9cf; border: 0; padding: .1rem .35rem;
           cursor: pointer; font-size: .9rem; }
 .track-toggle:hover { color: #fff; }
@@ -701,6 +703,11 @@ const SPINNERS = ['|', '/', '-', '\\'];
 let artifactsByTrack = {}; // { track: { dae: <path|null>, enc: <path|null> } } — drives the delete buttons
 let currentTrack = null;   // { disc, track, name } loaded in the player
 let playQueue = [];        // [{number, name}] of the playing disc (for auto-advance)
+
+// inline SVG icons for the play button — font-independent (the ⏸/▶ unicode
+// glyphs fall back to an emoji font for some codepoints) and inherit currentColor
+const ICON_PLAY = '<svg viewBox="0 0 16 16" width="11" height="11" fill="currentColor" aria-hidden="true"><path d="M4.5 2.3v11.4L13.4 8z"/></svg>';
+const ICON_PAUSE = '<svg viewBox="0 0 16 16" width="11" height="11" fill="currentColor" aria-hidden="true"><path d="M4 2.5h3.1v11H4zM8.9 2.5H12v11H8.9z"/></svg>';
 
 // --- tab bar ---
 function renderTabBar() {
@@ -1010,7 +1017,7 @@ function renderProgress(s) {
       play.type = 'button';
       play.className = 'track-play';
       play.title = 'play track ' + t.number;
-      play.textContent = '\u25b6';
+      play.innerHTML = ICON_PLAY;
       play.addEventListener('click', () => playTrack(s.disc_id, t.number, t.name));
       playCell.appendChild(play);
     }
@@ -1266,7 +1273,7 @@ function updatePlayState() {
     const btn = tr.querySelector('.track-play');
     if (!btn) return; // a track with nothing to play has no button, but still highlights
     const playing = isCurrent && !player.paused;
-    btn.textContent = playing ? '\u23f8' : '\u25b6';
+    btn.innerHTML = playing ? ICON_PAUSE : ICON_PLAY;
     btn.title = (playing ? 'pause' : 'play') + ' track ' + tr.dataset.track;
   });
 }
@@ -1473,6 +1480,9 @@ mod tests {
         assert!(PAGE.contains("function playTrack"));
         assert!(PAGE.contains("id=\"now-playing\""));
         assert!(PAGE.contains("/api/track-audio?disc="));
+        // the play/pause icons are inline SVG (font-independent, no emoji frame)
+        assert!(PAGE.contains("ICON_PLAY"));
+        assert!(PAGE.contains("ICON_PAUSE"));
         // the play button only appears when there is something to play (a live
         // encoded file or WAV), and the artifact map stays fresh mid-rip
         assert!(
