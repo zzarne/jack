@@ -496,6 +496,7 @@ h2 { font-size: 1rem; font-weight: 600; color: #9cf; margin-top: 2rem; }
 table { border-collapse: collapse; width: 100%; margin: 1rem 0; }
 td, th { padding: .3rem .5rem; border-bottom: 1px solid #333; text-align: left; }
 .badge { padding: .1rem .5rem; border-radius: .6rem; font-size: .8rem; }
+.track-length { color: #8b949e; font-size: .85rem; white-space: nowrap; }
 .pending { background: #333; color: #999; }
 .reading, .encoding { background: #7a5b00; color: #ffd75e; }
 .done { background: #1d4d1d; color: #7ee787; }
@@ -1021,7 +1022,15 @@ function renderProgress(s) {
       play.addEventListener('click', () => playTrack(s.disc_id, t.number, t.name));
       playCell.appendChild(play);
     }
-    tr.insertCell().textContent = t.name;
+    // track name + length (MM:SS.FF) after it
+    const nameCell = tr.insertCell();
+    nameCell.textContent = t.name;
+    if (t.length) {
+      const len = document.createElement('span');
+      len.className = 'track-length';
+      len.textContent = ' ' + t.length;
+      nameCell.appendChild(len);
+    }
     // DAE (badge + delete the wav, when it exists)
     const daeCell = tr.insertCell();
     daeCell.appendChild(badge(t.dae));
@@ -1079,6 +1088,7 @@ function renderTui(s) {
     div.textContent =
       String(t.number).padStart(2) + ' ' +
       t.name.padEnd(28) + ' ' +
+      t.length.padEnd(9) + ' ' +
       t.dae.padEnd(10) + ' ' +
       t.enc;
     if (t.dae === 'reading' || t.enc === 'encoding') div.className = 'active';
@@ -1470,6 +1480,15 @@ mod tests {
         assert!(PAGE.contains("/api/track-details?disc="));
         assert!(PAGE.contains("details-list"));
         assert!(PAGE.contains("no provenance yet"));
+    }
+
+    #[test]
+    fn page_shows_track_length() {
+        // each track row shows its length (MM:SS.FF) after the name, in both
+        // the progress view (a muted span) and the TUI view (a column)
+        assert!(PAGE.contains("track-length"));
+        assert!(PAGE.contains("len.textContent = ' ' + t.length"));
+        assert!(PAGE.contains("t.length.padEnd(9)"));
     }
 
     #[test]
@@ -2036,6 +2055,7 @@ mod tests {
             tracks: vec![TrackStatus {
                 number: 1,
                 name: "track_01".into(),
+                length: "04:19.06".into(),
                 dae: DaeStatus::Reading,
                 enc: EncStatus::Pending,
                 selected: true,
@@ -2047,6 +2067,7 @@ mod tests {
         assert!(json.contains("\"disc_id\":\"p1.XXX\""));
         assert!(json.contains("\"dae\":\"reading\""));
         assert!(json.contains("\"selected\":true"));
+        assert!(json.contains("\"length\":\"04:19.06\""));
         // the unused imports keep the test honest about the types involved
         let _ = TrackReport {
             number: 1,

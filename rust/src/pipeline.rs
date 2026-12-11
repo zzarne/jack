@@ -28,6 +28,7 @@ use tokio::sync::{Semaphore, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::albumart::AlbumArt;
+use crate::cdtime::CDTime;
 use crate::config::{MetadataServer, Options, RipperMode};
 use crate::db::{ArtifactRecord, Db};
 use crate::discid;
@@ -465,6 +466,9 @@ pub struct Report {
 pub struct TrackStatus {
     pub number: u32,
     pub name: String,
+    /// Track length from the TOC, formatted `MM:SS.FF` (CDDA frames as the
+    /// fractional part) for display after the name.
+    pub length: String,
     pub dae: DaeStatus,
     pub enc: EncStatus,
     /// Whether the track is selected for processing (the web UI checkbox).
@@ -513,6 +517,7 @@ pub fn build_track_statuses(
                 } else {
                     title
                 },
+                length: CDTime::from_blocks(e.length).to_display_string(),
                 dae: item.map(|i| i.dae).unwrap_or_default(),
                 enc: item.map(|i| i.enc).unwrap_or_default(),
                 selected: item.is_some(),

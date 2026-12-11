@@ -83,6 +83,13 @@ impl CDTime {
     pub fn to_cdrdao_string(&self) -> String {
         format!("{:02}:{:02}:{:02}", self.mm, self.ss, self.ff)
     }
+
+    /// Zero-padded `mm:ss.ff` — the compact track-length display (the web UI's
+    /// per-track length, e.g. `07:15.12`). Frames are hundredths-of-a-track in
+    /// the CDDA sense (0–74), not hundredths of a second.
+    pub fn to_display_string(&self) -> String {
+        format!("{:02}:{:02}.{:02}", self.mm, self.ss, self.ff)
+    }
 }
 
 impl std::fmt::Display for CDTime {
@@ -138,5 +145,14 @@ mod tests {
     fn display_is_padded() {
         assert_eq!(CDTime::from_blocks(3661).to_string(), "00:48:61");
         assert_eq!(CDTime::ZERO.to_string(), "00:00:00");
+    }
+
+    #[test]
+    fn display_string_uses_dot_before_frames() {
+        // 32637 blocks = 7m15s12f → "07:15.12"
+        assert_eq!(CDTime::from_blocks(32637).to_display_string(), "07:15.12");
+        assert_eq!(CDTime::ZERO.to_display_string(), "00:00.00");
+        // 74 frames == 0s 74f, normalised
+        assert_eq!(CDTime::from_blocks(74).to_display_string(), "00:00.74");
     }
 }

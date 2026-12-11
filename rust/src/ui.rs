@@ -547,6 +547,7 @@ mod tests {
                 TrackStatus {
                     number: 1,
                     name: "track_01".into(),
+                    length: "04:19.06".into(),
                     dae: DaeStatus::Done,
                     enc: EncStatus::Done,
                     selected: true,
@@ -555,6 +556,7 @@ mod tests {
                 TrackStatus {
                     number: 2,
                     name: "track_02".into(),
+                    length: "03:23.57".into(),
                     dae: DaeStatus::Reading,
                     enc: EncStatus::Pending,
                     selected: true,
