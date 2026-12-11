@@ -554,6 +554,67 @@ impl SessionManager {
             .map_err(|e| SessionError::Db(e.to_string()))
     }
 
+    /// The path of the track's playable audio artifact — the latest non-deleted
+    /// encoded file (e.g. flac), falling back to the WAV when nothing is encoded
+    /// yet. `None` when the track has no live artifact. The caller serves the
+    /// file (and 404s when it is missing on disk).
+    pub fn track_audio_path(
+        &self,
+        disc_id: &str,
+        track: u32,
+    ) -> Result<Option<PathBuf>, SessionError> {
+        let _tab = self.find(disc_id)?;
+        let rows = self
+            .db
+            .track_artifacts(disc_id, track)
+            .map_err(|e| SessionError::Db(e.to_string()))?;
+        let live: Vec<&crate::db::ArtifactRow> = rows.iter().filter(|r| !r.deleted).collect();
+        // prefer the latest encoded artifact; fall back to the wav
+        let pick = live
+            .iter()
+            .rev()
+            .find(|r| r.artifact != "wav")
+            .or_else(|| live.iter().rev().find(|r| r.artifact == "wav"));
+        Ok(pick.map(|r| PathBuf::from(&r.path)))
+    }
+
+    /// Delete one of a track's artifacts: remove the file from disk and mark it
+    /// deleted in the provenance DB. `kind` is `"dae"` (the WAV) or `"enc"` (the
+    /// encoded file). A no-op when the track has no live artifact of that kind.
+    pub fn delete_artifact(
+        &self,
+        disc_id: &str,
+        track: u32,
+        kind: &str,
+    ) -> Result<(), SessionError> {
+        let _tab = self.find(disc_id)?;
+        let rows = self
+            .db
+            .track_artifacts(disc_id, track)
+            .map_err(|e| SessionError::Db(e.to_string()))?;
+        // the latest live artifact of the requested kind
+        let want_wav = kind == "dae";
+        let pick = rows.iter().rev().filter(|r| !r.deleted).find(|r| {
+            if want_wav {
+                r.artifact == "wav"
+            } else {
+                r.artifact != "wav"
+            }
+        });
+        if let Some(r) = pick {
+            // remove the file (a missing file is fine — the DB mark is the point)
+            match std::fs::remove_file(&r.path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(SessionError::Db(format!("remove {}: {e}", r.path))),
+            }
+            self.db
+                .mark_deleted(disc_id, track, &r.path)
+                .map_err(|e| SessionError::Db(e.to_string()))?;
+        }
+        Ok(())
+    }
+
     /// Find a tab by disc id.
     pub fn find(&self, disc_id: &str) -> Result<Arc<RipTab>, SessionError> {
         let tabs = self.tabs.lock().unwrap();

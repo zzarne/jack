@@ -30,7 +30,7 @@ use axum::Router;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::{Html, Json};
+use axum::response::{Html, IntoResponse, Json};
 use axum::routing::{delete, get, post};
 use serde_json::{Value, json};
 use tokio_stream::{StreamExt, wrappers::BroadcastStream};
@@ -85,6 +85,9 @@ pub fn spawn(
         .route("/api/control", post(post_control))
         .route("/api/select", post(post_select))
         .route("/api/track-details", get(get_track_details))
+        .route("/api/track-audio", get(get_track_audio))
+        .route("/api/delete-artifact", post(post_delete_artifact))
+        .route("/api/artifacts", get(get_artifacts))
         .route("/api/settings", get(get_settings).post(post_settings))
         .with_state(state);
     Ok(tokio::spawn(async move {
@@ -296,6 +299,122 @@ async fn get_track_details(
     Ok(Json(json!({ "artifacts": rows })))
 }
 
+/// Serve a track's playable audio (the encoded file, or the WAV when nothing is
+/// encoded yet) so the web UI can play it. 400 on a missing/invalid query,
+/// 404 when the track has no playable artifact or the file is gone from disk.
+async fn get_track_audio(
+    State(state): State<Arc<WebState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> axum::response::Response {
+    let json_err =
+        |code: StatusCode, msg: String| (code, Json(json!({ "errors": [msg] }))).into_response();
+    let disc = match params.get("disc") {
+        Some(d) => d,
+        None => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "a 'disc' query parameter is required".to_string(),
+            );
+        }
+    };
+    let track = match params.get("track").and_then(|s| s.parse::<u32>().ok()) {
+        Some(t) => t,
+        None => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "a numeric 'track' query parameter is required".to_string(),
+            );
+        }
+    };
+    match state.session.track_audio_path(disc, track) {
+        Ok(Some(path)) => match tokio::fs::read(&path).await {
+            Ok(bytes) => (
+                StatusCode::OK,
+                [(axum::http::header::CONTENT_TYPE, audio_mime(&path))],
+                bytes,
+            )
+                .into_response(),
+            Err(_) => json_err(
+                StatusCode::NOT_FOUND,
+                format!("cannot read the audio file for track {track}"),
+            ),
+        },
+        Ok(None) => json_err(
+            StatusCode::NOT_FOUND,
+            "this track has no playable artifact yet".to_string(),
+        ),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// Delete one of a track's artifacts: `{"disc": …, "track": N, "kind":
+/// "dae"|"enc"}`. Removes the file and marks it deleted in the provenance DB.
+async fn post_delete_artifact(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let disc = body.get("disc").and_then(|v| v.as_str()).unwrap_or("");
+    if disc.is_empty() {
+        return Err(bad_request("a 'disc' is required"));
+    }
+    let track = body
+        .get("track")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| bad_request("a 'track' number is required"))? as u32;
+    let kind = body.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+    if kind != "dae" && kind != "enc" {
+        return Err(bad_request("'kind' must be 'dae' or 'enc'"));
+    }
+    state
+        .session
+        .delete_artifact(disc, track, kind)
+        .map_err(session_err)?;
+    Ok(Json(json!({ "ok": true, "track": track, "kind": kind })))
+}
+
+/// Which artifacts exist per track for a disc (drives the web UI's per-artifact
+/// delete buttons): `{ "tracks": { "<n>": { "dae": <path|null>, "enc":
+/// <path|null> } } }`. Only non-deleted artifacts are listed. Unknown disc → 404.
+async fn get_artifacts(
+    State(state): State<Arc<WebState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let disc = params
+        .get("disc")
+        .ok_or_else(|| bad_request("a 'disc' query parameter is required"))?;
+    state.session.find(disc).map_err(session_err)?;
+    let rows = state
+        .session
+        .db()
+        .artifacts_for_disc(disc)
+        .map_err(|e| session_err(SessionError::Db(e.to_string())))?;
+    let mut tracks = serde_json::Map::new();
+    for r in rows.iter().filter(|r| !r.deleted) {
+        let entry = tracks
+            .entry(r.track_number.to_string())
+            .or_insert_with(|| json!({ "dae": null, "enc": null }));
+        if r.artifact == "wav" {
+            entry["dae"] = json!(r.path);
+        } else {
+            entry["enc"] = json!(r.path);
+        }
+    }
+    Ok(Json(json!({ "tracks": tracks })))
+}
+
+/// Map an artifact file's extension to its audio MIME type.
+fn audio_mime(path: &std::path::Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+        "flac" => "audio/flac",
+        "mp3" => "audio/mpeg",
+        "ogg" | "oga" => "audio/ogg",
+        "wav" => "audio/wav",
+        "m4a" | "aac" => "audio/mp4",
+        "opus" => "audio/opus",
+        _ => "application/octet-stream",
+    }
+}
+
 /// Current settings as a JSON object (rc key → string value): the global set
 /// (no `disc`) or a disc tab's rip-relevant subset (`?disc=`).
 async fn get_settings(
@@ -434,10 +553,24 @@ button:disabled { background: #333; color: #888; cursor: default; }
 #btn-add { background: #1d4d1d; color: #7ee787; border: 1px solid #444;
           padding: .3rem .8rem; cursor: pointer; border-radius: .3rem; font: inherit;
           font-weight: 700; }
+/* per-track row controls: play (primary), collapse toggle (subtle), delete */
+.track-play { background: #1d4d8f; color: #fff; border: 0; border-radius: .3rem;
+          padding: .15rem .5rem; cursor: pointer; font-size: .85rem; line-height: 1.2; }
+.track-play:hover { background: #2a5ca8; }
+.track-toggle { background: transparent; color: #9cf; border: 0; padding: .1rem .35rem;
+          cursor: pointer; font-size: .9rem; }
+.track-toggle:hover { color: #fff; }
+.artifact-delete { background: transparent; color: #999; border: 0; padding: .1rem .3rem;
+          cursor: pointer; font-size: .85rem; margin-left: .3rem; }
+.artifact-delete:hover { color: #ff7b72; }
+tr.playing { background: #16202e; }
+/* now-playing bar (persistent across tabs while audio plays) */
+#now-playing { display: flex; align-items: center; gap: .8rem; background: #1a1a1a;
+          border: 1px solid #444; border-radius: .3rem; padding: .5rem .8rem; margin-bottom: .8rem; }
+#np-title { color: #9cf; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+          max-width: 16rem; }
+#now-playing audio { flex: 1; min-width: 0; height: 2rem; }
 /* per-track collapsible details (timeline + provenance) */
-.track-toggle { background: #222; color: #9cf; border: 1px solid #444; padding: .05rem .45rem;
-          cursor: pointer; font-size: .85rem; line-height: 1.3; border-radius: .25rem; }
-.track-toggle:hover { background: #333; color: #fff; border-color: #666; }
 tr.track-details > td { background: #1a1a1a; border-bottom: 1px solid #333;
           padding: .5rem .8rem .6rem 2rem; }
 .details-list { display: flex; flex-direction: column; gap: .35rem; }
@@ -455,6 +588,11 @@ tr.track-details > td { background: #1a1a1a; border-bottom: 1px solid #333;
 <div id="tabbar">
   <button class="tab active" id="tab-global" type="button">Global</button>
   <button id="btn-add" type="button" title="Add a rip — reads the drive's TOC">+</button>
+</div>
+
+<div id="now-playing" style="display:none">
+  <span id="np-title"></span>
+  <audio id="player" controls preload="none"></audio>
 </div>
 
 <div id="banner" class="banner" style="display:none" role="alert">
@@ -482,7 +620,7 @@ tr.track-details > td { background: #1a1a1a; border-bottom: 1px solid #333;
     <div id="sum"></div>
     <img id="cover" src="" alt="cover art">
     <table>
-    <thead><tr><th title="select"></th><th>#</th><th>track</th><th>DAE</th><th>ENC</th><th></th></tr></thead>
+    <thead><tr><th title="select"></th><th>#</th><th title="play"></th><th>track</th><th>DAE</th><th>ENC</th><th></th></tr></thead>
     <tbody id="tracks"></tbody>
     </table>
   </div>
@@ -547,7 +685,6 @@ tr.track-details > td { background: #1a1a1a; border-bottom: 1px solid #333;
   <label for="f-replacement_chars" class="wide">replacement chars (positionally paired; shorter list is stretched)</label>
   <input id="f-replacement_chars" name="replacement_chars" type="text" class="wide">
   <div class="wide">
-    <button type="submit">Save settings</button>
     <span id="settings-status"></span>
   </div>
 </form>
@@ -561,6 +698,9 @@ let lastSnapshot = null;
 let viewMode = localStorage.getItem('jack-view-mode') || 'progress';
 let spinTick = 0;
 const SPINNERS = ['|', '/', '-', '\\'];
+let artifactsByTrack = {}; // { track: { dae: <path|null>, enc: <path|null> } } — drives the delete buttons
+let currentTrack = null;   // { disc, track, name } loaded in the player
+let playQueue = [];        // [{number, name}] of the playing disc (for auto-advance)
 
 // --- tab bar ---
 function renderTabBar() {
@@ -667,6 +807,7 @@ document.getElementById('btn-add').addEventListener('click', () => addTab());
 
 // --- settings ---
 function loadSettings(disc) {
+  clearTimeout(saveTimer); // a pending auto-save from the previous context must not fire
   const url = disc ? '/api/settings?disc=' + encodeURIComponent(disc) : '/api/settings';
   fetch(url).then(r => r.json()).then(applySettings).catch(() => {});
 }
@@ -685,26 +826,37 @@ function applySettings(s) {
   }
 }
 
-document.getElementById('settings-form').addEventListener('submit', async e => {
-  e.preventDefault();
-  const status = document.getElementById('settings-status');
+// --- settings auto-save (no explicit save button) ---
+let saveTimer = null;
+let statusFadeTimer = null;
+function collectSettings() {
   const edits = {};
   for (const el of document.querySelectorAll('#settings-form [name]')) {
     if (el.style.display === 'none') continue; // skip context-inapplicable fields
     edits[el.name] = el.type === 'checkbox' ? (el.checked ? 'true' : 'false') : el.value;
   }
+  return edits;
+}
+function scheduleAutoSave() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(saveSettings, 500); // debounce: batch rapid edits into one save
+}
+async function saveSettings() {
+  const status = document.getElementById('settings-status');
   const url = selected === 'global' ? '/api/settings'
     : '/api/settings?disc=' + encodeURIComponent(selected);
   try {
     const res = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(edits),
+      body: JSON.stringify(collectSettings()),
     });
     const data = await res.json();
     if (res.ok) {
       status.textContent = 'saved';
       status.style.color = '#7ee787';
+      clearTimeout(statusFadeTimer);
+      statusFadeTimer = setTimeout(() => { status.textContent = ''; }, 1500);
     } else {
       status.textContent = (data.errors || ['error']).join('; ');
       status.style.color = '#ff7b72';
@@ -713,7 +865,14 @@ document.getElementById('settings-form').addEventListener('submit', async e => {
     status.textContent = String(err);
     status.style.color = '#ff7b72';
   }
-});
+}
+// auto-save on any field change (input covers typing, change covers select/checkbox)
+for (const el of document.querySelectorAll('#settings-form [name]')) {
+  el.addEventListener('input', scheduleAutoSave);
+  el.addEventListener('change', scheduleAutoSave);
+}
+// Enter must not reload the page — auto-save handles persistence
+document.getElementById('settings-form').addEventListener('submit', e => e.preventDefault());
 
 // --- rip view (disc tabs) ---
 function loadRip(disc) {
@@ -722,6 +881,8 @@ function loadRip(disc) {
   // a fresh tab starts with all tracks collapsed and no cached details
   expandedTracks.clear();
   detailsCache.clear();
+  // artifact existence is reloaded per disc (drives the delete buttons)
+  artifactsByTrack = {};
   // reset the view first: a fresh tab is 'filling' with no snapshot yet, and
   // without this the previous tab's tracks/header would linger on screen
   document.getElementById('tracks').innerHTML = '';
@@ -731,6 +892,8 @@ function loadRip(disc) {
   fetch('/api/status?disc=' + encodeURIComponent(disc)).then(r => r.json()).then(s => {
     if (s && s.tracks) render(s);
   }).catch(() => {});
+  // which artifacts exist per track (delete buttons)
+  loadArtifacts(disc);
   // cover art (hidden on error — no art fetched)
   const cover = document.getElementById('cover');
   cover.style.display = 'none';
@@ -829,9 +992,24 @@ function renderProgress(s) {
     cb.title = 'select track ' + t.number + ' for processing';
     cb.addEventListener('change', () => selectTrack(t.number, cb.checked, cb));
     tr.insertCell().textContent = t.number;
+    // ▶ play (its own column, between the number and the name)
+    const playCell = tr.insertCell();
+    const play = document.createElement('button');
+    play.type = 'button';
+    play.className = 'track-play';
+    play.title = 'play track ' + t.number;
+    play.textContent = '\u25b6';
+    play.addEventListener('click', () => playTrack(s.disc_id, t.number, t.name));
+    playCell.appendChild(play);
     tr.insertCell().textContent = t.name;
-    tr.insertCell().appendChild(badge(t.dae));
-    tr.insertCell().appendChild(badge(t.enc));
+    // DAE (badge + delete the wav, when it exists)
+    const daeCell = tr.insertCell();
+    daeCell.appendChild(badge(t.dae));
+    if (artifactExists(t.number, 'dae')) daeCell.appendChild(deleteButton(s.disc_id, t.number, 'dae'));
+    // ENC (badge + delete the encoded file, when it exists)
+    const encCell = tr.insertCell();
+    encCell.appendChild(badge(t.enc));
+    if (artifactExists(t.number, 'enc')) encCell.appendChild(deleteButton(s.disc_id, t.number, 'enc'));
     // toggle at the right end of the row (its own column)
     const toggleCell = tr.insertCell();
     toggleCell.style.textAlign = 'right';
@@ -845,7 +1023,7 @@ function renderProgress(s) {
     // collapsible details row: shown when expanded, hidden entirely when collapsed
     const detailRow = tb.insertRow();
     detailRow.className = 'track-details';
-    detailRow.insertCell().colSpan = 6;
+    detailRow.insertCell().colSpan = 7;
     if (expandedTracks.has(trackKey(s.disc_id, t.number))) {
       detailRow.style.display = '';
       renderTrackDetails(s.disc_id, t.number);
@@ -853,6 +1031,7 @@ function renderProgress(s) {
       detailRow.style.display = 'none';
     }
   }
+  updatePlayState(); // reflect the current playback state on the freshly built rows
   document.getElementById('sum').textContent =
     'DAE ' + dae + '/' + s.tracks.length + ' · ENC ' + enc + '/' + s.tracks.length +
     ' · errors ' + err + (aborted ? ' · aborted ' + aborted : '');
@@ -1040,6 +1219,96 @@ function shortTime(iso) {
   return m ? m[1] + ' ' + m[2] : iso;
 }
 
+// --- playback (one track at a time, auto-advance) ---
+const player = document.getElementById('player');
+const nowPlaying = document.getElementById('now-playing');
+
+function playTrack(disc, track, name) {
+  if (currentTrack && currentTrack.disc === disc && currentTrack.track === track) {
+    // the same track: toggle pause/play
+    if (player.paused) player.play(); else player.pause();
+    return;
+  }
+  currentTrack = { disc, track, name };
+  // capture this disc's track list for auto-advance (the row lives in the open tab)
+  if (lastSnapshot && lastSnapshot.disc_id === disc) {
+    playQueue = lastSnapshot.tracks.map(t => ({ number: t.number, name: t.name }));
+  }
+  player.src = '/api/track-audio?disc=' + encodeURIComponent(disc) + '&track=' + track;
+  document.getElementById('np-title').textContent =
+    (lastSnapshot && lastSnapshot.release)
+      ? lastSnapshot.release.artist + ' — ' + lastSnapshot.release.album
+      : 'jack';
+  nowPlaying.style.display = '';
+  player.play();
+  updatePlayState();
+}
+
+// keep the row play buttons + highlight in sync with the player
+function updatePlayState() {
+  document.querySelectorAll('#tracks tr[data-track]').forEach(tr => {
+    const btn = tr.querySelector('.track-play');
+    if (!btn) return;
+    const isCurrent = currentTrack && currentTrack.disc === tr.dataset.disc
+      && String(currentTrack.track) === tr.dataset.track;
+    const playing = isCurrent && !player.paused;
+    btn.textContent = playing ? '\u23f8' : '\u25b6';
+    btn.title = (playing ? 'pause' : 'play') + ' track ' + tr.dataset.track;
+    tr.classList.toggle('playing', isCurrent);
+  });
+}
+
+// auto-advance: when a track ends, play the next one (stop at the last)
+player.addEventListener('ended', () => {
+  if (!currentTrack || !playQueue.length) return;
+  const idx = playQueue.findIndex(t => t.number === currentTrack.track);
+  if (idx >= 0 && idx < playQueue.length - 1) {
+    const next = playQueue[idx + 1];
+    playTrack(currentTrack.disc, next.number, next.name);
+  }
+});
+player.addEventListener('play', updatePlayState);
+player.addEventListener('pause', updatePlayState);
+
+// --- per-artifact delete (WAV / encoded), shown only when the artifact exists ---
+function artifactExists(track, kind) {
+  const a = artifactsByTrack[track];
+  return !!(a && a[kind]);
+}
+function deleteButton(disc, track, kind) {
+  const del = document.createElement('button');
+  del.type = 'button';
+  del.className = 'artifact-delete';
+  del.title = kind === 'dae'
+    ? 'delete the WAV for track ' + track
+    : 'delete the encoded file for track ' + track;
+  del.textContent = '\uD83D\uDDD1'; // wastebasket
+  del.addEventListener('click', () => deleteArtifact(disc, track, kind));
+  return del;
+}
+function deleteArtifact(disc, track, kind) {
+  if (!confirm('Delete the ' + (kind === 'dae' ? 'WAV' : 'encoded file') + ' for track ' + track + '?')) return;
+  fetch('/api/delete-artifact', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ disc, track, kind }),
+  }).then(r => {
+    if (r.ok) {
+      if (artifactsByTrack[track]) artifactsByTrack[track][kind] = null;
+      if (lastSnapshot) render(lastSnapshot); // refresh the delete buttons
+    } else {
+      showBanner('delete failed for track ' + track);
+    }
+  }).catch(() => showBanner('delete failed for track ' + track));
+}
+// load which artifacts exist per track (drives the delete buttons)
+function loadArtifacts(disc) {
+  fetch('/api/artifacts?disc=' + encodeURIComponent(disc)).then(r => r.json()).then(data => {
+    artifactsByTrack = data.tracks || {};
+    if (lastSnapshot) render(lastSnapshot); // refresh the delete buttons
+  }).catch(() => {});
+}
+
 document.getElementById('btn-rip').addEventListener('click', () => {
   const t = tabs.find(t => t.disc_id === selected);
   const state = t ? t.state : 'ready';
@@ -1178,6 +1447,24 @@ mod tests {
         assert!(PAGE.contains("/api/track-details?disc="));
         assert!(PAGE.contains("details-list"));
         assert!(PAGE.contains("no provenance yet"));
+    }
+
+    #[test]
+    fn page_has_playback_delete_autosave() {
+        // playback: a per-row play button, a persistent now-playing bar, and
+        // the audio endpoint feeding the player
+        assert!(PAGE.contains("track-play"));
+        assert!(PAGE.contains("function playTrack"));
+        assert!(PAGE.contains("id=\"now-playing\""));
+        assert!(PAGE.contains("/api/track-audio?disc="));
+        // per-artifact delete: buttons shown only when the artifact exists
+        assert!(PAGE.contains("artifact-delete"));
+        assert!(PAGE.contains("function deleteArtifact"));
+        assert!(PAGE.contains("/api/delete-artifact"));
+        assert!(PAGE.contains("/api/artifacts?disc="));
+        // settings auto-save (no explicit save button)
+        assert!(PAGE.contains("function scheduleAutoSave"));
+        assert!(!PAGE.contains("Save settings"));
     }
 
     #[test]
@@ -1500,6 +1787,192 @@ mod tests {
         )
         .await
         {
+            Err((status, _)) => assert_eq!(status, StatusCode::BAD_REQUEST),
+            Ok(_) => panic!("missing disc should be rejected"),
+        }
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
+    async fn track_audio_endpoint_serves_artifact() {
+        let (session, wd) = web_session("audio_ep");
+        let state = Arc::new(WebState {
+            session: session.clone(),
+        });
+        let tab = session.add_tab(sample_toc()).unwrap();
+        let disc = tab.disc_id.clone();
+        // record a flac artifact for track 1, backed by a real file
+        let flac = wd.join("t1.flac");
+        std::fs::write(&flac, b"fake flac bytes").unwrap();
+        session
+            .db()
+            .record_artifact(&crate::db::ArtifactRecord {
+                disc_id: disc.clone(),
+                track_number: 1,
+                artifact: "flac".into(),
+                path: flac.to_string_lossy().into_owned(),
+                checksum: None,
+                encoder: Some("flac".into()),
+                settings: None,
+                selected: Some(true),
+                parent_path: Some(wd.join("t1.wav").to_string_lossy().into_owned()),
+            })
+            .unwrap();
+        // GET /api/track-audio?disc=…&track=1 → 200 + audio/flac
+        let resp = get_track_audio(
+            State(state.clone()),
+            Query(
+                [
+                    ("disc".to_string(), disc.clone()),
+                    ("track".to_string(), "1".to_string()),
+                ]
+                .into(),
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or(""),
+            "audio/flac"
+        );
+        // missing disc → 400
+        let resp = get_track_audio(
+            State(state.clone()),
+            Query([("track".to_string(), "1".to_string())].into()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        // a track with no artifact recorded → 404
+        let resp = get_track_audio(
+            State(state.clone()),
+            Query(
+                [
+                    ("disc".to_string(), disc.clone()),
+                    ("track".to_string(), "3".to_string()),
+                ]
+                .into(),
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
+    async fn delete_artifact_endpoint_removes_artifact() {
+        let (session, wd) = web_session("delete_ep");
+        let state = Arc::new(WebState {
+            session: session.clone(),
+        });
+        let tab = session.add_tab(sample_toc()).unwrap();
+        let disc = tab.disc_id.clone();
+        // record a wav + flac for track 1, backed by real files
+        let wav = wd.join("t1.wav");
+        let flac = wd.join("t1.flac");
+        std::fs::write(&wav, b"wav").unwrap();
+        std::fs::write(&flac, b"flac").unwrap();
+        for (artifact, path) in [("wav", &wav), ("flac", &flac)] {
+            session
+                .db()
+                .record_artifact(&crate::db::ArtifactRecord {
+                    disc_id: disc.clone(),
+                    track_number: 1,
+                    artifact: artifact.into(),
+                    path: path.to_string_lossy().into_owned(),
+                    checksum: None,
+                    encoder: None,
+                    settings: None,
+                    selected: Some(true),
+                    parent_path: None,
+                })
+                .unwrap();
+        }
+        // delete the encoded file → the file is gone and marked deleted in the DB
+        let Json(v) = post_delete_artifact(
+            State(state.clone()),
+            Json(json!({ "disc": disc, "track": 1, "kind": "enc" })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(v["ok"], true);
+        assert!(!flac.exists(), "the encoded file is removed from disk");
+        assert!(wav.exists(), "the wav is untouched");
+        let rows = session.db().track_artifacts(&disc, 1).unwrap();
+        assert!(rows.iter().find(|r| r.artifact == "flac").unwrap().deleted);
+        assert!(!rows.iter().find(|r| r.artifact == "wav").unwrap().deleted);
+        // invalid kind → 400
+        match post_delete_artifact(
+            State(state.clone()),
+            Json(json!({ "disc": disc, "track": 1, "kind": "bogus" })),
+        )
+        .await
+        {
+            Err((status, _)) => assert_eq!(status, StatusCode::BAD_REQUEST),
+            Ok(_) => panic!("invalid kind should be rejected"),
+        }
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
+    async fn artifacts_endpoint_lists_existence() {
+        let (session, wd) = web_session("artifacts_ep");
+        let state = Arc::new(WebState {
+            session: session.clone(),
+        });
+        let tab = session.add_tab(sample_toc()).unwrap();
+        let disc = tab.disc_id.clone();
+        // track 1: wav + flac; track 2: flac only (its wav is deleted → excluded)
+        let t1wav = wd.join("t1.wav");
+        let t1flac = wd.join("t1.flac");
+        let t2wav = wd.join("t2.wav");
+        let t2flac = wd.join("t2.flac");
+        for path in [&t1wav, &t1flac, &t2wav, &t2flac] {
+            std::fs::write(path, b"x").unwrap();
+        }
+        for (track, artifact, path) in [
+            (1u32, "wav", &t1wav),
+            (1, "flac", &t1flac),
+            (2, "wav", &t2wav),
+            (2, "flac", &t2flac),
+        ] {
+            session
+                .db()
+                .record_artifact(&crate::db::ArtifactRecord {
+                    disc_id: disc.clone(),
+                    track_number: track,
+                    artifact: artifact.into(),
+                    path: path.to_string_lossy().into_owned(),
+                    checksum: None,
+                    encoder: None,
+                    settings: None,
+                    selected: Some(true),
+                    parent_path: None,
+                })
+                .unwrap();
+        }
+        // the track-2 wav is deleted → excluded from the listing
+        session
+            .db()
+            .mark_deleted(&disc, 2, &t2wav.to_string_lossy())
+            .unwrap();
+        // GET /api/artifacts?disc=… → per-track dae/enc existence
+        let Json(v) = get_artifacts(
+            State(state.clone()),
+            Query([("disc".to_string(), disc.clone())].into()),
+        )
+        .await
+        .unwrap();
+        let tracks = &v["tracks"];
+        assert_eq!(tracks["1"]["dae"].as_str(), Some(t1wav.to_str().unwrap()));
+        assert_eq!(tracks["1"]["enc"].as_str(), Some(t1flac.to_str().unwrap()));
+        // track 2: the deleted wav is gone; only the live flac remains
+        assert_eq!(tracks["2"]["dae"], serde_json::Value::Null);
+        assert_eq!(tracks["2"]["enc"].as_str(), Some(t2flac.to_str().unwrap()));
+        // missing disc → 400
+        match get_artifacts(State(state.clone()), Query([].into())).await {
             Err((status, _)) => assert_eq!(status, StatusCode::BAD_REQUEST),
             Ok(_) => panic!("missing disc should be rejected"),
         }
