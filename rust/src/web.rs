@@ -904,11 +904,21 @@ function loadRip(disc) {
   eventSource.onerror = () => { /* keep the last state; the poll retries */ };
 }
 
+let artifactRefreshPending = false;
 function render(s) {
   lastSnapshot = s;
   renderProgress(s);
   renderTui(s);
   renderBanner(s);
+  // keep the artifact map fresh as tracks complete (drives the play/delete
+  // buttons): refetch once if a finished track has no artifact listed yet —
+  // guarded against re-entry, since loadArtifacts re-renders
+  if (s.tracks && !artifactRefreshPending && s.tracks.some(t =>
+      (t.dae === 'done' || t.enc === 'done') &&
+      !artifactExists(t.number, 'enc') && !artifactExists(t.number, 'dae'))) {
+    artifactRefreshPending = true;
+    loadArtifacts(s.disc_id).finally(() => { artifactRefreshPending = false; });
+  }
 }
 
 // error banner: show `last_error` until dismissed or cleared by a success
@@ -992,15 +1002,18 @@ function renderProgress(s) {
     cb.title = 'select track ' + t.number + ' for processing';
     cb.addEventListener('change', () => selectTrack(t.number, cb.checked, cb));
     tr.insertCell().textContent = t.number;
-    // ▶ play (its own column, between the number and the name)
+    // ▶ play (its own column, between the number and the name) — only when
+    // there is something to play (a live encoded file or WAV)
     const playCell = tr.insertCell();
-    const play = document.createElement('button');
-    play.type = 'button';
-    play.className = 'track-play';
-    play.title = 'play track ' + t.number;
-    play.textContent = '\u25b6';
-    play.addEventListener('click', () => playTrack(s.disc_id, t.number, t.name));
-    playCell.appendChild(play);
+    if (artifactExists(t.number, 'enc') || artifactExists(t.number, 'dae')) {
+      const play = document.createElement('button');
+      play.type = 'button';
+      play.className = 'track-play';
+      play.title = 'play track ' + t.number;
+      play.textContent = '\u25b6';
+      play.addEventListener('click', () => playTrack(s.disc_id, t.number, t.name));
+      playCell.appendChild(play);
+    }
     tr.insertCell().textContent = t.name;
     // DAE (badge + delete the wav, when it exists)
     const daeCell = tr.insertCell();
@@ -1247,14 +1260,14 @@ function playTrack(disc, track, name) {
 // keep the row play buttons + highlight in sync with the player
 function updatePlayState() {
   document.querySelectorAll('#tracks tr[data-track]').forEach(tr => {
-    const btn = tr.querySelector('.track-play');
-    if (!btn) return;
     const isCurrent = currentTrack && currentTrack.disc === tr.dataset.disc
       && String(currentTrack.track) === tr.dataset.track;
+    tr.classList.toggle('playing', isCurrent);
+    const btn = tr.querySelector('.track-play');
+    if (!btn) return; // a track with nothing to play has no button, but still highlights
     const playing = isCurrent && !player.paused;
     btn.textContent = playing ? '\u23f8' : '\u25b6';
     btn.title = (playing ? 'pause' : 'play') + ' track ' + tr.dataset.track;
-    tr.classList.toggle('playing', isCurrent);
   });
 }
 
@@ -1301,12 +1314,15 @@ function deleteArtifact(disc, track, kind) {
     }
   }).catch(() => showBanner('delete failed for track ' + track));
 }
-// load which artifacts exist per track (drives the delete buttons)
+// load which artifacts exist per track (drives the play/delete buttons)
 function loadArtifacts(disc) {
-  fetch('/api/artifacts?disc=' + encodeURIComponent(disc)).then(r => r.json()).then(data => {
-    artifactsByTrack = data.tracks || {};
-    if (lastSnapshot) render(lastSnapshot); // refresh the delete buttons
-  }).catch(() => {});
+  return fetch('/api/artifacts?disc=' + encodeURIComponent(disc))
+    .then(r => r.json())
+    .then(data => {
+      artifactsByTrack = data.tracks || {};
+      if (lastSnapshot) render(lastSnapshot); // refresh the play/delete buttons
+    })
+    .catch(() => {});
 }
 
 document.getElementById('btn-rip').addEventListener('click', () => {
@@ -1457,6 +1473,14 @@ mod tests {
         assert!(PAGE.contains("function playTrack"));
         assert!(PAGE.contains("id=\"now-playing\""));
         assert!(PAGE.contains("/api/track-audio?disc="));
+        // the play button only appears when there is something to play (a live
+        // encoded file or WAV), and the artifact map stays fresh mid-rip
+        assert!(
+            PAGE.contains(
+                "if (artifactExists(t.number, 'enc') || artifactExists(t.number, 'dae'))"
+            )
+        );
+        assert!(PAGE.contains("artifactRefreshPending"));
         // per-artifact delete: buttons shown only when the artifact exists
         assert!(PAGE.contains("artifact-delete"));
         assert!(PAGE.contains("function deleteArtifact"));
