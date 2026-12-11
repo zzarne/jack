@@ -14,7 +14,7 @@
 //!   the first); `GET /api/events?disc=` streams snapshots over SSE.
 //! - `GET /cover?disc=` serves the tab's cover art (404 when none).
 //! - `POST /api/control` with `{"action": …, "disc": …}` steers a rip
-//!   (`start`/`pause`/`resume`/`refresh_meta`/`refresh_art`).
+//!   (`start`/`abort`/`refresh_meta`/`refresh_art`).
 //! - `GET`/`POST /api/settings` (optional `?disc=`) read/update settings; a
 //!   disc edit is transient (seeded from the global), a global edit persists to
 //!   the user rc (merging, not clobbering).
@@ -206,7 +206,7 @@ async fn cover(
     }
 }
 
-/// Rip control from the page: `{"action": "start"|"pause"|"resume"|
+/// Rip control from the page: `{"action": "start"|"abort"|
 /// "refresh_meta"|"refresh_art", "disc": …}`. `start` spawns the tab's rip;
 /// the rest steer the running pipeline (mirroring the curses control keys).
 async fn post_control(
@@ -223,13 +223,12 @@ async fn post_control(
             state.session.start(disc).map_err(session_err)?;
             return Ok(Json(json!({ "ok": true, "action": action })));
         }
-        "pause" => Control::Pause,
-        "resume" => Control::Resume,
+        "abort" => Control::Abort,
         "refresh_meta" => Control::RefreshMeta,
         "refresh_art" => Control::RefreshArt,
         _ => {
             return Err(bad_request(
-                "action must be 'start', 'pause', 'resume', 'refresh_meta', or 'refresh_art'",
+                "action must be 'start', 'abort', 'refresh_meta', or 'refresh_art'",
             ))
         }
     };
@@ -310,6 +309,7 @@ td, th { padding: .3rem .5rem; border-bottom: 1px solid #333; text-align: left; 
 .reading, .encoding { background: #7a5b00; color: #ffd75e; }
 .done { background: #1d4d1d; color: #7ee787; }
 .failed { background: #6e1f1f; color: #ff7b72; }
+.aborted { background: #7a3d00; color: #ffb454; }
 .pulse { animation: pulse 1.2s infinite; }
 @keyframes pulse { 50% { opacity: .5; } }
 #sum { color: #999; }
@@ -422,8 +422,6 @@ button:disabled { background: #333; color: #888; cursor: default; }
   <input id="f-bitrate" name="bitrate" type="number" min="1">
   <label for="f-encoders">encoders (parallel)</label>
   <input id="f-encoders" name="encoders" type="number" min="1">
-  <label for="f-rippers">rippers (parallel)</label>
-  <input id="f-rippers" name="rippers" type="number" min="1">
   <label for="f-ripper_mode">ripper backend</label>
   <select id="f-ripper_mode" name="ripper_mode">
     <option value="lib">lib (in-process)</option>
@@ -561,7 +559,7 @@ function closeTab(disc) {
   const t = tabs.find(t => t.disc_id === disc);
   const state = t ? t.state : 'ready';
   // a current rip needs confirmation (it will be cancelled)
-  if ((state === 'running' || state === 'paused') &&
+  if (state === 'running' &&
       !confirm('This rip is ' + state + '. Close the tab and cancel it?')) {
     return;
   }
@@ -726,11 +724,12 @@ function renderProgress(s) {
     : 'jack  [' + s.disc_id + ']';
   const tb = document.getElementById('tracks');
   tb.textContent = '';
-  let dae = 0, enc = 0, err = 0;
+  let dae = 0, enc = 0, err = 0, aborted = 0;
   for (const t of s.tracks) {
     if (t.dae === 'done') dae++;
     if (t.enc === 'done') enc++;
     if (t.dae === 'failed' || t.enc === 'failed') err++;
+    if (t.dae === 'aborted' || t.enc === 'aborted') aborted++;
     const tr = tb.insertRow();
     tr.insertCell().textContent = t.number;
     tr.insertCell().textContent = t.name;
@@ -739,7 +738,7 @@ function renderProgress(s) {
   }
   document.getElementById('sum').textContent =
     'DAE ' + dae + '/' + s.tracks.length + ' · ENC ' + enc + '/' + s.tracks.length +
-    ' · errors ' + err;
+    ' · errors ' + err + (aborted ? ' · aborted ' + aborted : '');
 }
 function renderTui(s) {
   // header bar (mirrors the curses reverse-video header)
@@ -772,18 +771,19 @@ function renderTui(s) {
   renderTuiFooter(s);
 }
 function renderTuiFooter(s) {
-  let dae = 0, enc = 0, err = 0;
+  let dae = 0, enc = 0, err = 0, aborted = 0;
   for (const t of s.tracks) {
     if (t.dae === 'done') dae++;
     if (t.enc === 'done') enc++;
     if (t.dae === 'failed' || t.enc === 'failed') err++;
+    if (t.dae === 'aborted' || t.enc === 'aborted') aborted++;
   }
   const face = err > 0 ? ':-[' : ':-)';
   const spin = SPINNERS[spinTick % SPINNERS.length];
   document.getElementById('tui-footer').textContent =
     ' ' + spin + ' DAE:' + dae + '/' + s.tracks.length +
     ' ENC:' + enc + '/' + s.tracks.length +
-    ' errors:' + err + ' ' + face;
+    ' errors:' + err + (aborted ? ' aborted:' + aborted : '') + ' ' + face;
 }
 
 // --- rip control (state machine) ---
@@ -798,16 +798,14 @@ function ripAction(action) {
 document.getElementById('btn-rip').addEventListener('click', () => {
   const t = tabs.find(t => t.disc_id === selected);
   const state = t ? t.state : 'ready';
-  let action;
-  if (state === 'running') action = 'pause';
-  else if (state === 'paused') action = 'resume';
-  else action = 'start'; // ready / finished / failed
+  // running → abort (stop the rip); ready / finished / failed → start
+  const action = state === 'running' ? 'abort' : 'start';
   ripAction(action);
 });
 document.getElementById('btn-refresh-meta').addEventListener('click', () => ripAction('refresh_meta'));
 document.getElementById('btn-refresh-art').addEventListener('click', () => ripAction('refresh_art'));
 
-// the Start/Pause/Resume button follows the selected tab's lifecycle state
+// the Start/Abort button follows the selected tab's lifecycle state
 function updateRipButton() {
   const btn = document.getElementById('btn-rip');
   const t = tabs.find(t => t.disc_id === selected);
@@ -816,8 +814,7 @@ function updateRipButton() {
   switch (t.state) {
     case 'filling': btn.textContent = 'Preparing\u2026'; btn.disabled = true; break;
     case 'ready': btn.textContent = 'Start'; break;
-    case 'running': btn.textContent = 'Pause'; break;
-    case 'paused': btn.textContent = 'Resume'; break;
+    case 'running': btn.textContent = 'Abort'; break;
     case 'finished': btn.textContent = 'Start'; break; // re-rip
     case 'failed': btn.textContent = 'Start'; break;   // retry
     default: btn.textContent = 'Start';
@@ -892,7 +889,7 @@ mod tests {
         assert!(PAGE.contains("getElementById('btn-add').addEventListener('click'"));
         // disc tabs carry a close (x) affordance
         assert!(PAGE.contains("tab-x"));
-        // the tab lifecycle drives the Start/Pause/Resume button
+        // the tab lifecycle drives the Start/Abort button
         assert!(PAGE.contains("id=\"btn-rip\""));
         assert!(PAGE.contains("function updateRipButton"));
     }
@@ -990,8 +987,8 @@ mod tests {
         .unwrap();
         assert_eq!(v["action"], "start");
         assert_eq!(*tab.state.lock().unwrap(), RipState::Running);
-        // pause / resume / refresh route to the rip's control channel
-        for action in ["pause", "resume", "refresh_meta", "refresh_art"] {
+        // abort / refresh route to the rip's control channel
+        for action in ["abort", "refresh_meta", "refresh_art"] {
             let Json(v) = post_control(
                 State(state.clone()),
                 Json(json!({ "action": action, "disc": tab.disc_id })),
@@ -1001,7 +998,7 @@ mod tests {
             assert_eq!(v["action"], action);
         }
         // missing disc → 400
-        match post_control(State(state.clone()), Json(json!({ "action": "pause" }))).await {
+        match post_control(State(state.clone()), Json(json!({ "action": "abort" }))).await {
             Err((status, _)) => assert_eq!(status, StatusCode::BAD_REQUEST),
             Ok(_) => panic!("missing disc should be rejected"),
         }

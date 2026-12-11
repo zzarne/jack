@@ -125,8 +125,8 @@ impl DumbUi {
 
 /// The curses backend: a full-screen ratatui interface mirroring the original's
 /// look — a reverse-video header and footer, a scrollable track pad, and an
-/// animated spinner. Keys: `q` quit, `j`/`k` (or arrows) scroll, `space`/`p`
-/// pause/resume the pipeline, `r` full refresh (metadata + cover art), `?` help.
+/// animated spinner. Keys: `q` quit, `j`/`k` (or arrows) scroll, `x` abort the
+/// rip, `r` full refresh (metadata + cover art), `?` help.
 pub struct CursesUi {
     snapshot: Option<StatusSnapshot>,
     scroll: u16,
@@ -135,8 +135,6 @@ pub struct CursesUi {
     final_report: Option<Report>,
     /// Pipeline control channel (None → no control keys, e.g. in tests).
     control_tx: Option<mpsc::UnboundedSender<Control>>,
-    /// Local display of the paused state (toggled by the pause key).
-    paused: bool,
 }
 
 impl CursesUi {
@@ -148,7 +146,6 @@ impl CursesUi {
             tick: 0,
             final_report: None,
             control_tx: None,
-            paused: false,
         }
     }
 
@@ -187,16 +184,10 @@ impl CursesUi {
                 self.show_help = false;
                 false
             }
-            // pipeline control: toggle pause/resume, or full refresh (meta+art)
-            KeyCode::Char(' ') | KeyCode::Char('p') | KeyCode::Char('P') => {
-                self.paused = !self.paused;
-                let cmd = if self.paused {
-                    Control::Pause
-                } else {
-                    Control::Resume
-                };
+            // pipeline control: abort the rip, or full refresh (meta+art)
+            KeyCode::Char('x') | KeyCode::Char('X') => {
                 if let Some(tx) = &self.control_tx {
-                    let _ = tx.send(cmd);
+                    let _ = tx.send(Control::Abort);
                 }
                 false
             }
@@ -280,10 +271,9 @@ impl CursesUi {
             None => (0, 0, 0, 0),
         };
         let face = if errors > 0 { ":-[" } else { ":-)" };
-        let paused_mark = if self.paused { " PAUSED" } else { "" };
         let footer = format!(
-            " {} DAE:{}/{} ENC:{}/{} errors:{} {}{}   [q]uit [?]help ",
-            spinner, dae_done, total, enc_done, total, errors, face, paused_mark
+            " {} DAE:{}/{} ENC:{}/{} errors:{} {}   [x]abort [q]uit [?]help ",
+            spinner, dae_done, total, enc_done, total, errors, face
         );
         frame.render_widget(
             Block::new().style(Style::default().add_modifier(Modifier::REVERSED)),
@@ -300,7 +290,7 @@ impl CursesUi {
                 "j / Down    scroll down",
                 "k / Up      scroll up",
                 "PgDn/PgUp   scroll a page",
-                "space / p   pause / resume",
+                "x           abort the rip",
                 "r           refresh metadata",
                 "?           toggle this help",
                 "Esc         close help",
@@ -532,6 +522,7 @@ fn fmt_dae(s: DaeStatus) -> &'static str {
         DaeStatus::Reading => "reading",
         DaeStatus::Done => "done",
         DaeStatus::Failed => "FAILED",
+        DaeStatus::Aborted => "ABORTED",
     }
 }
 
@@ -542,6 +533,7 @@ fn fmt_enc(s: EncStatus) -> &'static str {
         EncStatus::Encoding => "encoding",
         EncStatus::Done => "done",
         EncStatus::Failed => "FAILED",
+        EncStatus::Aborted => "ABORTED",
     }
 }
 
@@ -604,6 +596,7 @@ mod tests {
                 },
             ],
             errors: 0,
+            aborted: false,
         }
     }
 
@@ -714,17 +707,11 @@ mod tests {
     }
 
     #[test]
-    fn curses_pause_key_toggles() {
+    fn curses_abort_key_does_not_quit() {
         let mut ui = CursesUi::new();
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        let space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE);
-        assert!(!ui.handle_key(space));
-        assert!(ui.paused, "space pauses");
-        assert!(!ui.handle_key(space));
-        assert!(!ui.paused, "space again resumes");
-        let p = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE);
-        assert!(!ui.handle_key(p));
-        assert!(ui.paused, "'p' also pauses");
+        let x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
+        assert!(!ui.handle_key(x), "abort key does not quit");
     }
 
     #[tokio::test]
@@ -732,26 +719,26 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut ui = CursesUi::new().with_control(tx);
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        let space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE);
-        ui.handle_key(space);
-        assert_eq!(rx.recv().await.unwrap(), Control::Pause);
-        ui.handle_key(space);
-        assert_eq!(rx.recv().await.unwrap(), Control::Resume);
+        let x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
+        ui.handle_key(x);
+        assert_eq!(rx.recv().await.unwrap(), Control::Abort);
         let r = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE);
         ui.handle_key(r);
         assert_eq!(rx.recv().await.unwrap(), Control::RefreshAll);
     }
 
     #[test]
-    fn curses_render_shows_paused() {
+    fn curses_render_shows_aborted() {
         use ratatui::{Terminal, backend::TestBackend};
         let mut ui = CursesUi::new();
-        ui.snapshot = Some(snapshot());
-        ui.paused = true;
+        let mut s = snapshot();
+        s.tracks[1].dae = DaeStatus::Aborted;
+        s.tracks[1].enc = EncStatus::Aborted;
+        ui.snapshot = Some(s);
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal.draw(|frame| ui.render(frame)).unwrap();
         let buf = terminal.backend().buffer();
         let text: String = buf.content().iter().map(|c| c.symbol()).collect();
-        assert!(text.contains("PAUSED"));
+        assert!(text.contains("ABORTED"));
     }
 }

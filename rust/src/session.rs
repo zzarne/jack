@@ -15,18 +15,17 @@
 //!
 //! ```text
 //! Filling ──▶ Ready ──▶ Running ──▶ Finished
-//!                │          │  ▲
-//!                │          ▼  │ (resume)
-//!                │        Paused
-//!                └── (re-rip) ──▶ Running
+//!               │          │
+//!               │          ▼ abort
+//!               └── Ready (resume / re-rip)
 //! ```
 //!
 //! - **Filling**: metadata + cover art are being filled (cache-first query);
 //!   Start is disabled ("Preparing…").
 //! - **Ready**: fill done; Start enabled.
-//! - **Running**: the rip pipeline runs; the button shows Pause.
-//! - **Paused**: paused via control; the button shows Resume.
-//! - **Finished / Failed**: the rip ended; Start re-rips.
+//! - **Running**: the rip pipeline runs; the button shows Abort.
+//! - **Finished / Failed**: the rip ended; Start re-rips. Abort stops a run
+//!   and returns it to Ready, so a later Start resumes the incomplete tracks.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -54,7 +53,6 @@ pub const EDITABLE: &[&str] = &[
     "quality",
     "bitrate",
     "encoders",
-    "rippers",
     "ripper_mode",
     "read_ahead",
     "nice",
@@ -85,7 +83,6 @@ pub const CD_EDITABLE: &[&str] = &[
     "quality",
     "bitrate",
     "encoders",
-    "rippers",
     "create_dirs",
     "artifacts_with_tracks",
     "dir_template",
@@ -109,8 +106,6 @@ pub enum RipState {
     Ready,
     /// Rip running.
     Running,
-    /// Rip paused by the user.
-    Paused,
     /// Rip finished (Start re-rips).
     Finished,
     /// Rip failed (Start retries).
@@ -118,9 +113,9 @@ pub enum RipState {
 }
 
 impl RipState {
-    /// Whether this tab currently has an active rip (running or paused).
+    /// Whether this tab currently has an active rip (running).
     pub fn is_active(&self) -> bool {
-        matches!(self, RipState::Running | RipState::Paused)
+        matches!(self, RipState::Running)
     }
 }
 
@@ -347,13 +342,13 @@ impl SessionManager {
 
     /// Start the rip for `disc_id`. Gates on one active rip at a time: the tab
     /// must be startable (Ready/Finished/Failed) and no other tab may be
-    /// running/paused. Sets the tab Running and spawns the rip task.
+    /// running. Sets the tab Running and spawns the rip task.
     pub fn start(&self, disc_id: &str) -> Result<Arc<RipTab>, SessionError> {
         let tab = self.find(disc_id)?;
         let state = {
             let s = *tab.state.lock().unwrap();
             match s {
-                RipState::Running | RipState::Paused => return Err(SessionError::Busy),
+                RipState::Running => return Err(SessionError::Busy),
                 RipState::Filling => return Err(SessionError::Preparing),
                 RipState::Ready | RipState::Finished | RipState::Failed => s,
             }
@@ -683,7 +678,16 @@ async fn run_rip(
     }
     pipe = pipe.with_control(control_rx);
     match pipe.run().await {
-        Ok(_) => *tab.state.lock().unwrap() = RipState::Finished,
+        Ok(report) => {
+            // abort → back to Ready (a later Start resumes the incomplete
+            // tracks); a clean run → Finished
+            let state = if report.aborted {
+                RipState::Ready
+            } else {
+                RipState::Finished
+            };
+            *tab.state.lock().unwrap() = state;
+        }
         Err(_) => *tab.state.lock().unwrap() = RipState::Failed,
     }
 }
@@ -932,10 +936,10 @@ mod tests {
         let tab = session.add_tab(sample_toc()).unwrap();
         *tab.state.lock().unwrap() = RipState::Ready;
         // before start there is no control channel
-        assert!(session.control(&tab.disc_id, Control::Pause).is_err());
+        assert!(session.control(&tab.disc_id, Control::Abort).is_err());
         session.start(&tab.disc_id).unwrap();
         // once running, control routes to the rip's channel
-        assert!(session.control(&tab.disc_id, Control::Pause).is_ok());
+        assert!(session.control(&tab.disc_id, Control::Abort).is_ok());
         let _ = std::fs::remove_dir_all(&wd);
     }
 

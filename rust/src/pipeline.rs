@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use thiserror::Error;
 use tokio::process::Command;
-use tokio::sync::{broadcast, mpsc, Semaphore, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, Semaphore, watch};
 use tokio::task::JoinSet;
 
 use crate::albumart::AlbumArt;
@@ -61,6 +61,8 @@ pub enum PipelineError {
     Join(String),
     #[error("tagging error: {0}")]
     Tag(String),
+    #[error("aborted")]
+    Aborted,
 }
 
 /// Metadata for a track: the core fields (artist/album/title/genre/year) feed
@@ -454,6 +456,9 @@ pub struct Report {
     pub workdir: PathBuf,
     pub tracks: Vec<TrackReport>,
     pub errors: usize,
+    /// Whether the run was aborted (the user stopped it): the tab returns to
+    /// Ready so a later Start resumes the incomplete tracks.
+    pub aborted: bool,
 }
 
 /// Per-track status for UI rendering.
@@ -485,10 +490,9 @@ pub struct StatusSnapshot {
 /// Control commands from the UI (curses keys / web controls) to the pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Control {
-    /// Stop starting new track work (in-flight stages finish).
-    Pause,
-    /// Resume starting new track work.
-    Resume,
+    /// Stop the rip (hard): cancel all in-flight and queued track work. The
+    /// tab returns to Ready so a later Start resumes the incomplete tracks.
+    Abort,
     /// Force a fresh metadata query (bypassing the cache), replace the live
     /// release, and re-process finished tracks (re-tag). On failure, report
     /// via `last_error` and keep the old metadata.
@@ -501,43 +505,45 @@ pub enum Control {
     RefreshAll,
 }
 
-/// Shared pause state for the pipeline, driven by UI control commands. Uses a
-/// watch channel so tasks can wait race-free while paused.
+/// Shared abort state for the pipeline, driven by the UI's Abort control. Uses
+/// a watch channel so track tasks can observe — and race against —
+/// cancellation race-free.
 #[derive(Clone)]
-pub struct PauseState {
+pub struct AbortState {
     tx: watch::Sender<bool>,
 }
 
-impl PauseState {
+impl AbortState {
     pub fn new() -> Self {
         let (tx, _) = watch::channel(false);
         Self { tx }
     }
-    /// Set the paused state (true = hold off new track starts). Uses
+    /// Trigger the abort (cancels in-flight and queued track work). Uses
     /// `send_replace` so the value updates even before any subscriber exists.
-    pub fn set(&self, paused: bool) {
-        self.tx.send_replace(paused);
+    pub fn abort(&self) {
+        self.tx.send_replace(true);
     }
-    /// Current paused state.
-    pub fn is_paused(&self) -> bool {
+    /// Whether the abort has been triggered.
+    pub fn is_aborted(&self) -> bool {
         *self.tx.borrow()
     }
-    /// A receiver to gate on (one per task).
+    /// A receiver to race against (one per task).
     pub fn subscribe(&self) -> watch::Receiver<bool> {
         self.tx.subscribe()
     }
 }
 
-impl Default for PauseState {
+impl Default for AbortState {
     fn default() -> Self {
         Self::new()
     }
 }
 
-/// Wait while the pipeline is paused; returns once resumed (or the pause
-/// channel closes, in which case we proceed rather than hang).
-async fn wait_if_paused(mut rx: watch::Receiver<bool>) {
-    while *rx.borrow_and_update() {
+/// Wait until the pipeline is aborted; resolves when the abort flag is set (or
+/// the channel closes, in which case we return rather than hang). Used to race
+/// track work against cancellation.
+async fn wait_abort(mut rx: watch::Receiver<bool>) {
+    while !*rx.borrow_and_update() {
         if rx.changed().await.is_err() {
             break;
         }
@@ -694,7 +700,7 @@ pub struct Pipeline<'a> {
     /// updates what `/cover` serves) and the pipeline's control handler.
     art_shared: Arc<Mutex<Option<AlbumArt>>>,
     status_tx: broadcast::Sender<StatusSnapshot>,
-    /// UI control channel (curses pause/resume/refresh), taken by `run`.
+    /// UI control channel (curses abort/refresh), taken by `run`.
     control_rx: Mutex<Option<mpsc::UnboundedReceiver<Control>>>,
 }
 
@@ -741,7 +747,7 @@ impl<'a> Pipeline<'a> {
         self
     }
 
-    /// Attach the UI control channel (curses pause/resume/refresh keys). The
+    /// Attach the UI control channel (curses abort/refresh keys). The
     /// receiver is taken by [`Pipeline::run`]; without it the pipeline runs
     /// unattended (no control keys).
     pub fn with_control(self, rx: mpsc::UnboundedReceiver<Control>) -> Self {
@@ -855,13 +861,13 @@ impl<'a> Pipeline<'a> {
         let _ = self.status_tx.send(shared.lock().unwrap().clone());
 
         // pipeline control (curses keys / web controls): a handler task applies
-        // UI commands — pause/resume gate new track starts; the refresh
-        // commands re-query / re-fetch (bypassing the caches), update the live
-        // shared state, and re-process finished tracks. Without a control
-        // channel the pipeline runs unattended.
-        let pause = PauseState::new();
+        // UI commands — abort cancels the track work; the refresh commands
+        // re-query / re-fetch (bypassing the caches), update the live shared
+        // state, and re-process finished tracks. Without a control channel the
+        // pipeline runs unattended.
+        let abort = AbortState::new();
         if let Some(mut control_rx) = self.control_rx.lock().unwrap().take() {
-            let handler_pause = pause.clone();
+            let handler_abort = abort.clone();
             let handler_shared = shared.clone();
             let handler_tx = self.status_tx.clone();
             let handler_toc = self.toc.clone();
@@ -872,12 +878,8 @@ impl<'a> Pipeline<'a> {
             tokio::spawn(async move {
                 while let Some(cmd) = control_rx.recv().await {
                     let (want_meta, want_art) = match cmd {
-                        Control::Pause => {
-                            handler_pause.set(true);
-                            continue;
-                        }
-                        Control::Resume => {
-                            handler_pause.set(false);
+                        Control::Abort => {
+                            handler_abort.abort();
                             continue;
                         }
                         Control::RefreshMeta => (true, false),
@@ -903,6 +905,9 @@ impl<'a> Pipeline<'a> {
         // total track count, captured before `items` is consumed by the loop
         let total = items.len() as u32;
         let mut set: JoinSet<Result<TrackReport, PipelineError>> = JoinSet::new();
+        // TOC-ordered starts: each track waits for the previous track's start
+        // signal (a oneshot chain) before it begins, so tracks start 1→2→3…
+        let mut pending_start_rx: Option<oneshot::Receiver<()>> = None;
         for item in items {
             let entry = self
                 .toc
@@ -920,13 +925,33 @@ impl<'a> Pipeline<'a> {
             let status_tx = self.status_tx.clone();
             let shared = shared.clone();
             let art_shared = self.art_shared.clone();
-            let pause_rx = pause.subscribe();
+            let abort_rx = abort.subscribe();
             let (track_sem, dae_sem, enc_sem) =
                 (track_sem.clone(), dae_sem.clone(), enc_sem.clone());
+            // TOC-ordered starts: this track waits for the previous track's
+            // start signal (`wait_rx`) before it begins; `start_tx` wakes the
+            // next track when this one starts.
+            let wait_rx = pending_start_rx.take();
+            let (start_tx, next_start_rx) = oneshot::channel();
             set.spawn(async move {
-                // pause gate: hold off starting this track until resumed
-                wait_if_paused(pause_rx).await;
+                // TOC-ordered start gate: hold this track until the previous
+                // one has started (or abort — it is cancelled before it begins)
+                if let Some(mut rx) = wait_rx {
+                    tokio::select! {
+                        _ = &mut rx => {}
+                        _ = wait_abort(abort_rx.clone()) => {
+                            return Ok(TrackReport {
+                                number: item.number,
+                                name: item.name.clone(),
+                                dae: DaeStatus::Aborted,
+                                enc: EncStatus::Aborted,
+                            });
+                        }
+                    }
+                }
                 let _track = track_sem.acquire().await.expect("track semaphore");
+                // signal: this track has started (wake the next track's gate)
+                let _ = start_tx.send(());
                 let mut report = TrackReport {
                     number: item.number,
                     name: item.name.clone(),
@@ -964,19 +989,31 @@ impl<'a> Pipeline<'a> {
                         let _ = status_tx.send(snap);
                     }
                 };
-                // DAE stage (skipped when already complete)
+                // DAE stage (skipped when already complete); raced against
+                // abort so a hard stop cancels the read promptly (the ripper
+                // child is kill_on_drop, so it is killed when the race is lost)
                 if report.dae != DaeStatus::Done {
-                    let _dae = dae_sem.acquire().await.expect("dae semaphore");
-                    let _ = progress::append(&progress_path, &ev(What::DaE, "reading"));
-                    let result = if otf {
-                        do_otf(&item, &spec, &opts, &workdir, &meta).await
-                    } else {
-                        do_dae(&item, &entry, image.as_deref(), &opts, &workdir).await
+                    let dae_result = tokio::select! {
+                        r = async {
+                            let _dae = dae_sem.acquire().await.expect("dae semaphore");
+                            let _ =
+                                progress::append(&progress_path, &ev(What::DaE, "reading"));
+                            if otf {
+                                do_otf(&item, &spec, &opts, &workdir, &meta).await
+                            } else {
+                                do_dae(&item, &entry, image.as_deref(), &opts, &workdir).await
+                            }
+                        } => r,
+                        _ = wait_abort(abort_rx.clone()) => Err(PipelineError::Aborted),
                     };
-                    match result {
+                    match dae_result {
                         Ok(()) => {
                             report.dae = DaeStatus::Done;
                             let _ = progress::append(&progress_path, &ev(What::DaE, "done"));
+                        }
+                        Err(PipelineError::Aborted) => {
+                            // hard abort: keep the partial WAV, mark aborted
+                            report.dae = DaeStatus::Aborted;
                         }
                         Err(e) => {
                             report.dae = DaeStatus::Failed;
@@ -987,20 +1024,28 @@ impl<'a> Pipeline<'a> {
                     emit(report.dae, report.enc);
                 }
                 // ENC stage (skipped when complete; only_dae skips it; OTF
-                // encodes inside do_otf)
+                // encodes inside do_otf); raced against abort so a hard stop
+                // cancels the encode promptly (the encoder child is
+                // kill_on_drop, so it is killed when the race is lost)
                 if report.dae == DaeStatus::Done
                     && report.enc != EncStatus::Done
                     && !opts.only_dae
                     && !otf
                 {
-                    let _enc = enc_sem.acquire().await.expect("enc semaphore");
-                    while loadavg().map_or(false, |l| l >= opts.max_load) {
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                    }
                     report.enc = EncStatus::Encoding;
                     emit(report.dae, report.enc);
                     let _ = progress::append(&progress_path, &ev(What::Enc, "encoding"));
-                    match do_enc(&item, &spec, &opts, &workdir, &meta).await {
+                    let enc_result = tokio::select! {
+                        r = async {
+                            let _enc = enc_sem.acquire().await.expect("enc semaphore");
+                            while loadavg().map_or(false, |l| l >= opts.max_load) {
+                                tokio::time::sleep(Duration::from_secs(1)).await;
+                            }
+                            do_enc(&item, &spec, &opts, &workdir, &meta).await
+                        } => r,
+                        _ = wait_abort(abort_rx.clone()) => Err(PipelineError::Aborted),
+                    };
+                    match enc_result {
                         Ok(()) => {
                             report.enc = EncStatus::Done;
                             let _ = progress::append(&progress_path, &ev(What::Enc, "done"));
@@ -1008,49 +1053,64 @@ impl<'a> Pipeline<'a> {
                                 let _ = tokio::fs::remove_file(&wav).await;
                             }
                         }
+                        Err(PipelineError::Aborted) => {
+                            // hard abort: remove the partial output, mark aborted
+                            report.enc = EncStatus::Aborted;
+                            let _ = tokio::fs::remove_file(item.encoded_path(&workdir, spec.ext))
+                                .await;
+                        }
                         Err(e) => {
                             report.enc = EncStatus::Failed;
                             let _ =
                                 progress::append(&progress_path, &ev(What::Error, &e.to_string()));
                         }
                     }
+                    emit(report.dae, report.enc);
                 } else if otf && report.dae == DaeStatus::Done && report.enc != EncStatus::Done {
                     report.enc = EncStatus::Done;
                 }
-                // Finalize: rename to the templated name + write tags.
+                // Finalize: rename to the templated name + write tags. Skipped
+                // on abort (the track is incomplete; a later run finalizes it).
                 // Non-fatal: a naming/tagging failure is logged as an `err`
                 // progress event. finalize_track is a no-op when there are no
                 // artifacts (e.g. DAE failed), so this is safe to call always.
                 // The shared art state is read here so a runtime art refresh
                 // (before this track finalizes) is embedded.
-                let art = art_shared.lock().unwrap().clone();
-                match finalize_track(
-                    &item,
-                    &spec,
-                    &opts,
-                    &workdir,
-                    &meta,
-                    total,
-                    art.as_ref(),
-                    &progress_path,
-                )
-                .await
-                {
-                    Ok(rel) => {
-                        // record the final path so a runtime refresh can find
-                        // this finished file to re-tag/re-embed
-                        let mut s = shared.lock().unwrap();
-                        if let Some(t) = s.tracks.iter_mut().find(|t| t.number == item.number) {
-                            t.path = Some(rel);
+                if !*abort_rx.borrow() {
+                    let art = art_shared.lock().unwrap().clone();
+                    match finalize_track(
+                        &item,
+                        &spec,
+                        &opts,
+                        &workdir,
+                        &meta,
+                        total,
+                        art.as_ref(),
+                        &progress_path,
+                    )
+                    .await
+                    {
+                        Ok(rel) => {
+                            // record the final path so a runtime refresh can find
+                            // this finished file to re-tag/re-embed
+                            let mut s = shared.lock().unwrap();
+                            if let Some(t) =
+                                s.tracks.iter_mut().find(|t| t.number == item.number)
+                            {
+                                t.path = Some(rel);
+                            }
                         }
-                    }
-                    Err(e) => {
-                        let _ = progress::append(&progress_path, &ev(What::Error, &e.to_string()));
+                        Err(e) => {
+                            let _ =
+                                progress::append(&progress_path, &ev(What::Error, &e.to_string()));
+                        }
                     }
                 }
                 emit(report.dae, report.enc);
                 Ok(report)
             });
+            // the next track waits for this one's start signal
+            pending_start_rx = Some(next_start_rx);
         }
 
         let mut tracks = Vec::new();
@@ -1082,6 +1142,7 @@ impl<'a> Pipeline<'a> {
             workdir: self.workdir.to_path_buf(),
             tracks,
             errors,
+            aborted: abort.is_aborted(),
         })
     }
 }
@@ -1299,7 +1360,9 @@ async fn do_otf(
     let mut rip = Command::new(&rip_args[0]);
     rip.args(&rip_args[1..])
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
+        .stderr(Stdio::inherit())
+        // kill the child if the OTF future is dropped (abort race lost)
+        .kill_on_drop(true);
     let mut rip_child = rip.spawn().map_err(|e| PipelineError::Io {
         path: PathBuf::from(&rip_args[0]),
         source: e,
@@ -1308,7 +1371,8 @@ async fn do_otf(
     enc.args(&enc_args[1..])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     let mut enc_child = enc.spawn().map_err(|e| PipelineError::Io {
         path: PathBuf::from(&enc_args[0]),
         source: e,
@@ -1364,7 +1428,9 @@ async fn run_command(args: &[String]) -> Result<std::process::Output, PipelineEr
     let mut cmd = Command::new(&args[0]);
     cmd.args(&args[1..])
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        // kill the child if the command future is dropped (abort race lost)
+        .kill_on_drop(true);
     cmd.output().await.map_err(|e| PipelineError::Io {
         path: PathBuf::from(&args[0]),
         source: e,
@@ -1629,40 +1695,143 @@ mod tests {
     }
 
     #[test]
-    fn pause_state_set_and_query() {
-        let pause = PauseState::new();
-        assert!(!pause.is_paused());
-        pause.set(true);
-        assert!(pause.is_paused());
+    fn abort_state_set_and_query() {
+        let abort = AbortState::new();
+        assert!(!abort.is_aborted());
+        abort.abort();
+        assert!(abort.is_aborted());
         // a subscriber sees the current state
-        let mut rx = pause.subscribe();
+        let mut rx = abort.subscribe();
         assert!(*rx.borrow_and_update());
-        pause.set(false);
-        assert!(!pause.is_paused());
     }
 
     #[tokio::test]
-    async fn wait_if_paused_blocks_until_resume() {
-        let pause = PauseState::new();
-        pause.set(true);
-        let rx = pause.subscribe();
+    async fn wait_abort_blocks_until_abort() {
+        let abort = AbortState::new();
+        let rx = abort.subscribe();
         let waiter = tokio::spawn(async move {
-            wait_if_paused(rx).await;
+            wait_abort(rx).await;
         });
-        // give the waiter a moment to block on the paused state
+        // give the waiter a moment to block on the not-aborted state
         tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(!waiter.is_finished(), "should block while paused");
-        pause.set(false);
-        waiter.await.unwrap(); // completes once resumed
+        assert!(!waiter.is_finished(), "should block while not aborted");
+        abort.abort();
+        waiter.await.unwrap(); // completes once aborted
     }
 
     #[tokio::test]
-    async fn wait_if_paused_returns_immediately_when_not_paused() {
-        let pause = PauseState::new();
-        let rx = pause.subscribe();
-        // not paused → completes without blocking
-        tokio::time::timeout(Duration::from_millis(50), wait_if_paused(rx))
+    async fn wait_abort_returns_immediately_when_already_aborted() {
+        let abort = AbortState::new();
+        abort.abort(); // already aborted
+        let rx = abort.subscribe();
+        // already aborted → completes without blocking
+        tokio::time::timeout(Duration::from_millis(50), wait_abort(rx))
             .await
-            .expect("should not block when not paused");
+            .expect("should not block when already aborted");
+    }
+
+    #[tokio::test]
+    async fn abort_then_resume_matches_continuous_rip() {
+        // minimal 2-track TOC with short tracks; `only_dae` so the rip yields
+        // WAV artifacts directly (no encoder binary needed) and the parity
+        // check compares the DAE output
+        let toc_entry = |number: u32, start: u64| TocEntry {
+            number,
+            track_type: TrackType::Audio,
+            copy: true,
+            preemphasis: false,
+            channels: 2,
+            media: Media::Image,
+            image_name: Some("data.bin".into()),
+            image_offset: start,
+            start,
+            length: 150,
+            pregap: 0,
+            mcn: None,
+            isrc: None,
+        };
+        let toc = Toc {
+            entries: vec![toc_entry(1, 0), toc_entry(2, 150)],
+            end_pos: 300,
+        };
+        // deterministic raw CDDA image: 300 blocks × 2352 bytes
+        let write_image = |dir: &Path| {
+            let raw: Vec<u8> = (0..300u64 * 2352)
+                .map(|i| ((i * 37) % 256) as u8)
+                .collect();
+            std::fs::write(dir.join("data.bin"), raw).unwrap();
+        };
+        let test_opts = |dir: &Path| {
+            let mut opts = Options::default();
+            opts.encoder_name = "flac".into();
+            opts.only_dae = true; // WAV output; no encoder binary required
+            opts.from_image = Some(Some(dir.join("data.bin")));
+            opts.workdir = dir.to_path_buf();
+            opts
+        };
+        // every WAV under `dir` (recursive), contents sorted for comparison
+        let wav_bytes = |dir: &Path| -> Vec<Vec<u8>> {
+            let mut wavs = Vec::new();
+            let mut stack = vec![dir.to_path_buf()];
+            while let Some(d) = stack.pop() {
+                if let Ok(rd) = std::fs::read_dir(&d) {
+                    for e in rd.filter_map(|e| e.ok()) {
+                        let p = e.path();
+                        if p.is_dir() {
+                            stack.push(p);
+                        } else if p.extension().map_or(false, |x| x == "wav") {
+                            wavs.push(std::fs::read(&p).unwrap());
+                        }
+                    }
+                }
+            }
+            wavs.sort();
+            wavs
+        };
+
+        // A: a continuous rip (no abort)
+        let dir_a = std::env::temp_dir().join("jackrs-abort-parity-cont");
+        let _ = std::fs::remove_dir_all(&dir_a);
+        std::fs::create_dir_all(&dir_a).unwrap();
+        write_image(&dir_a);
+        {
+            let opts = test_opts(&dir_a);
+            let pipe = Pipeline::new(&toc, &opts, &dir_a);
+            pipe.run().await.unwrap();
+        }
+        let cont_wavs = wav_bytes(&dir_a);
+        assert_eq!(cont_wavs.len(), 2, "the continuous rip yields both tracks");
+
+        // B: abort partway, then resume (a second run finishes the incomplete
+        // tracks — file-based resume skips complete ones and re-rips aborted)
+        let dir_b = std::env::temp_dir().join("jackrs-abort-parity-resume");
+        let _ = std::fs::remove_dir_all(&dir_b);
+        std::fs::create_dir_all(&dir_b).unwrap();
+        write_image(&dir_b);
+        let (control_tx, control_rx) = mpsc::unbounded_channel();
+        let opts_b = test_opts(&dir_b);
+        let pipe_b = Pipeline::new(&toc, &opts_b, &dir_b).with_control(control_rx);
+        // run the rip, sending abort partway through (concurrently via join!,
+        // so the pipeline keeps borrowing the local toc/opts/workdir)
+        let (first, ()) = tokio::join!(
+            pipe_b.run(),
+            async {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                control_tx.send(Control::Abort).unwrap();
+            },
+        );
+        let _ = first.unwrap();
+        // resume: run the same pipeline again to finish the incomplete tracks
+        let second = pipe_b.run().await.unwrap();
+        assert!(!second.aborted, "the resume run completes cleanly");
+        let resume_wavs = wav_bytes(&dir_b);
+
+        // the aborted-and-resumed rip produces the same WAVs as the continuous one
+        assert_eq!(
+            cont_wavs, resume_wavs,
+            "abort + resume matches a continuous rip"
+        );
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 }

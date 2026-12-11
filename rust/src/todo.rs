@@ -104,6 +104,9 @@ pub enum DaeStatus {
     Reading,
     Done,
     Failed,
+    /// The rip was aborted mid-read (the partial WAV is kept; a later run
+    /// re-rips the track because the partial file fails the size check).
+    Aborted,
 }
 
 /// Encoding state of a track.
@@ -117,6 +120,9 @@ pub enum EncStatus {
     Encoding,
     Done,
     Failed,
+    /// The encode was aborted (the partial output is removed; a later run
+    /// re-encodes the track from its WAV).
+    Aborted,
 }
 
 /// One track's todo entry: its number, file-name stem, and pipeline state.

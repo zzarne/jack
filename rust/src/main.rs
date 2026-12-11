@@ -251,7 +251,7 @@ async fn terminal_mode(opts: Options) -> Result<()> {
         }
     }
     // control channel for pipeline control (curses keys): the UI sends
-    // pause/resume/refresh, the pipeline receives them
+    // abort/refresh, the pipeline receives them
     let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel::<pipeline::Control>();
     pipe = pipe.with_control(control_rx);
 
