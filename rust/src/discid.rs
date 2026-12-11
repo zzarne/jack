@@ -114,8 +114,7 @@ fn digit_sum(mut n: u64) -> u64 {
 
 /// Base64 with libdiscid's alphabet (`+`→`.`, `/`→`_`) and `'-'` padding.
 fn base64_custom(data: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._";
     let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
     for chunk in data.chunks(3) {
         let b0 = chunk[0];
@@ -241,8 +240,9 @@ FILE "img.bin" 0 05:00:00
     fn base64_alphabet() {
         // libdiscid alphabet: '+' -> '.', '/' -> '_'
         let enc = base64_custom(&[0xfb, 0xff, 0xef]); // exercises high 6-bit values
-        assert!(enc
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-'));
+        assert!(
+            enc.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+        );
     }
 }

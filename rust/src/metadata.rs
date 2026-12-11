@@ -184,15 +184,11 @@ fn artist_credit_phrase_sort(credits: &[serde_json::Value]) -> String {
 fn artist_credit_names(credits: &[serde_json::Value]) -> Vec<String> {
     let mut out = Vec::new();
     for c in credits {
-        if let Some(name) = c
-            .get("name")
-            .and_then(|n| n.as_str())
-            .or_else(|| {
-                c.get("artist")
-                    .and_then(|a| a.get("name"))
-                    .and_then(|n| n.as_str())
-            })
-        {
+        if let Some(name) = c.get("name").and_then(|n| n.as_str()).or_else(|| {
+            c.get("artist")
+                .and_then(|a| a.get("name"))
+                .and_then(|n| n.as_str())
+        }) {
             if !name.is_empty() {
                 out.push(name.to_string());
             }
@@ -369,9 +365,7 @@ pub fn parse_musicbrainz(json: &str) -> Result<MetadataResult, MetadataError> {
                                 .get("artist-credit")
                                 .and_then(|ac| ac.as_array())
                                 .or_else(|| {
-                                    recording
-                                        .get("artist-credit")
-                                        .and_then(|ac| ac.as_array())
+                                    recording.get("artist-credit").and_then(|ac| ac.as_array())
                                 })
                                 .map(|c| c.as_slice())
                                 .unwrap_or_default();
@@ -714,10 +708,7 @@ impl Cache {
     pub fn xdg() -> Self {
         let base = std::env::var_os("XDG_CACHE_HOME")
             .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .map(|h| PathBuf::from(h).join(".cache"))
-            })
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
             .unwrap_or_else(|| PathBuf::from(".cache"));
         Cache {
             dir: base.join("jack"),
@@ -903,9 +894,7 @@ pub async fn query(
         MetadataServer::Musicbrainz => disc_ids.musicbrainz.clone(),
         MetadataServer::Gnudb | MetadataServer::Freedb => disc_ids.freedb.clone(),
     };
-    if !force_fresh
-        && let Some(result) = cache.get(&server, &key)
-    {
+    if !force_fresh && let Some(result) = cache.get(&server, &key) {
         return Ok(result);
     }
     let result = match server {

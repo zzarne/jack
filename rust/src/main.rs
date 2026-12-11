@@ -19,10 +19,7 @@ use jack_rs::{
     albumart,
     cdtime::CDTime,
     config::{self, Options},
-    db,
-    discid,
-    metadata,
-    pipeline,
+    db, discid, metadata, pipeline,
     session::SessionManager,
     toc,
     ui::{self, Ui},
@@ -178,8 +175,14 @@ async fn terminal_mode(opts: Options) -> Result<()> {
     let cache = metadata::Cache::xdg();
     let mut query_result = None;
     let mut art_files = Vec::new();
-    if let Ok(result) =
-        metadata::query(opts.server.clone(), &ids, &toc, &cache, opts.refresh_metadata).await
+    if let Ok(result) = metadata::query(
+        opts.server.clone(),
+        &ids,
+        &toc,
+        &cache,
+        opts.refresh_metadata,
+    )
+    .await
         && let Some(release) = result.releases.first()
     {
         if opts.fetch_albumart {
@@ -197,16 +200,14 @@ async fn terminal_mode(opts: Options) -> Result<()> {
     // workdir root and metadata/art are cache-only.
     let out_dir = if wd.created && opts.artifacts_with_tracks {
         match &query_result {
-            Some((release, _)) => workdir::rename_to_template(
-                &opts.workdir,
-                &wd.path,
-                &opts,
-                release,
-            )
-            .unwrap_or_else(|e| {
-                eprintln!(" *warning* output dir: {e}");
-                wd.path.clone()
-            }),
+            Some((release, _)) => {
+                workdir::rename_to_template(&opts.workdir, &wd.path, &opts, release).unwrap_or_else(
+                    |e| {
+                        eprintln!(" *warning* output dir: {e}");
+                        wd.path.clone()
+                    },
+                )
+            }
             None => wd.path.clone(),
         }
     } else {

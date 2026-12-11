@@ -32,7 +32,11 @@ pub enum CdTimeError {
 }
 
 impl CDTime {
-    pub const ZERO: Self = Self { mm: 0, ss: 0, ff: 0 };
+    pub const ZERO: Self = Self {
+        mm: 0,
+        ss: 0,
+        ff: 0,
+    };
 
     /// Parse `mm:ss:ff`. Out-of-range components are normalised via
     /// [`CDTime::from_blocks`].

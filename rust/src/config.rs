@@ -380,13 +380,13 @@ pub fn parse_rc(text: &str) -> RcFile {
             None => (line, None),
         };
         if key.is_empty() {
-            file.warnings.push(format!("line {}: empty option name", lineno + 1));
+            file.warnings
+                .push(format!("line {}: empty option name", lineno + 1));
             continue;
         }
         // strip an inline comment (quote-aware) and surrounding quotes
         let value = value.map(strip_comment).map(unquote);
-        file.entries
-            .push(RcEntry::new(key.to_string(), value));
+        file.entries.push(RcEntry::new(key.to_string(), value));
     }
     if let Some(v) = file.version {
         if v != RC_VERSION {
@@ -741,9 +741,7 @@ impl Options {
                     .map_err(|e| format!("option '{key}': {e}"))?
             }
             // `encoder` is the original's key for the encoder name
-            "encoder_name" | "encoder" => {
-                self.encoder_name = need_value(key, value)?.to_string()
-            }
+            "encoder_name" | "encoder" => self.encoder_name = need_value(key, value)?.to_string(),
             "vbr" => self.vbr = need_bool(key, value)?,
             // `vbr_quality` is the original's key for the VBR quality; the
             // original allowed a float (e.g. 6.5), so parse a number and
@@ -985,9 +983,10 @@ impl Options {
         for pair in cli.set.chunks(2) {
             match pair {
                 [key, value] => {
-                    if let Err(w) =
-                        self.apply_rc(&RcEntry::new((*key).to_string(), Some((*value).to_string())))
-                    {
+                    if let Err(w) = self.apply_rc(&RcEntry::new(
+                        (*key).to_string(),
+                        Some((*value).to_string()),
+                    )) {
                         warnings.push(format!("--set {key} {value}: {w}"));
                     }
                 }
@@ -1003,7 +1002,10 @@ impl Options {
         let mut add = |key: &str, value: String| entries.push(RcEntry::new(key, Some(value)));
         add("ripper", self.ripper.clone());
         add("device", self.device.clone());
-        add("ripper_mode", format!("{:?}", self.ripper_mode).to_lowercase());
+        add(
+            "ripper_mode",
+            format!("{:?}", self.ripper_mode).to_lowercase(),
+        );
         add("encoder_name", self.encoder_name.clone());
         add("vbr", self.vbr.to_string());
         add("quality", self.quality.to_string());
@@ -1017,7 +1019,10 @@ impl Options {
         add("only_dae", self.only_dae.to_string());
         add("otf", self.otf.to_string());
         add("create_dirs", self.create_dirs.to_string());
-        add("artifacts_with_tracks", self.artifacts_with_tracks.to_string());
+        add(
+            "artifacts_with_tracks",
+            self.artifacts_with_tracks.to_string(),
+        );
         add("rename_fmt", self.rename_fmt.clone());
         add("dir_template", self.dir_template.clone());
         add("append_year", self.append_year.clone());
@@ -1154,10 +1159,7 @@ pub fn load_rc_layers(paths: &RcPaths) -> (Vec<RcEntry>, Vec<RcEntry>, Vec<Strin
             user = file.entries;
             // migrate: write the XDG rc so legacy files are ignored later
             if let Err(e) = write_rc(&paths.user, &user) {
-                warnings.push(format!(
-                    "migration to {}: {e}",
-                    paths.user.display()
-                ));
+                warnings.push(format!("migration to {}: {e}", paths.user.display()));
             }
         }
     }
@@ -1292,21 +1294,21 @@ quality: 7
         // the original ~/.jack4rc uses these key names; map them to the
         // port's options so an existing rc imports cleanly
         let mut opts = Options::default();
-        assert!(opts
-            .apply_rc(&RcEntry::new("encoder", Some("flac".into())))
-            .is_ok());
+        assert!(
+            opts.apply_rc(&RcEntry::new("encoder", Some("flac".into())))
+                .is_ok()
+        );
         assert_eq!(opts.encoder_name, "flac");
         // the original allowed a float quality; 6.5 rounds to 7
-        assert!(opts
-            .apply_rc(&RcEntry::new("vbr_quality", Some("6.5".into())))
-            .is_ok());
+        assert!(
+            opts.apply_rc(&RcEntry::new("vbr_quality", Some("6.5".into())))
+                .is_ok()
+        );
         assert_eq!(opts.quality, 7);
-        assert!(opts
-            .apply_rc(&RcEntry::new(
-                "discogs_albumart_token",
-                Some("tok".into())
-            ))
-            .is_ok());
+        assert!(
+            opts.apply_rc(&RcEntry::new("discogs_albumart_token", Some("tok".into())))
+                .is_ok()
+        );
         assert_eq!(opts.discogs_token, "tok");
     }
 
@@ -1323,26 +1325,33 @@ quality: 7
     fn apply_rc_ripper_mode() {
         let mut opts = Options::default();
         assert_eq!(opts.ripper_mode, RipperMode::Lib);
-        assert!(opts
-            .apply_rc(&RcEntry::new("ripper_mode", Some("binary".into())))
-            .is_ok());
+        assert!(
+            opts.apply_rc(&RcEntry::new("ripper_mode", Some("binary".into())))
+                .is_ok()
+        );
         assert_eq!(opts.ripper_mode, RipperMode::Binary);
-        assert!(opts.apply_rc(&RcEntry::new("ripper_mode", Some("bogus".into()))).is_err());
+        assert!(
+            opts.apply_rc(&RcEntry::new("ripper_mode", Some("bogus".into())))
+                .is_err()
+        );
     }
 
     #[test]
     fn apply_rc_rejects_bad_values() {
         let mut opts = Options::default();
         assert!(opts.apply_rc(&RcEntry::new("bogus_key", None)).is_err());
-        assert!(opts
-            .apply_rc(&RcEntry::new("vbr", Some("maybe".into())))
-            .is_err());
-        assert!(opts
-            .apply_rc(&RcEntry::new("quality", Some("42".into())))
-            .is_err()); // out of range
-        assert!(opts
-            .apply_rc(&RcEntry::new("bitrate", Some("abc".into())))
-            .is_err());
+        assert!(
+            opts.apply_rc(&RcEntry::new("vbr", Some("maybe".into())))
+                .is_err()
+        );
+        assert!(
+            opts.apply_rc(&RcEntry::new("quality", Some("42".into())))
+                .is_err()
+        ); // out of range
+        assert!(
+            opts.apply_rc(&RcEntry::new("bitrate", Some("abc".into())))
+                .is_err()
+        );
         assert!(opts.apply_rc(&RcEntry::new("encoder_name", None)).is_err()); // needs value
         // defaults untouched after failures
         assert!(opts.vbr);
@@ -1449,9 +1458,10 @@ quality: 7
         );
         // but still accepted as a startup hint from rc / --set
         let mut opts = Options::default();
-        assert!(opts
-            .apply_rc(&RcEntry::new("refresh_metadata", Some("true".into())))
-            .is_ok());
+        assert!(
+            opts.apply_rc(&RcEntry::new("refresh_metadata", Some("true".into())))
+                .is_ok()
+        );
         assert!(opts.refresh_metadata);
     }
 
@@ -1472,17 +1482,15 @@ quality: 7
             ..Default::default()
         };
         assert!(
-            !opts
-                .rc_entries()
-                .iter()
-                .any(|e| e.key == "start_now"),
+            !opts.rc_entries().iter().any(|e| e.key == "start_now"),
             "start_now should not be persisted to rc"
         );
         // but still accepted as a startup hint from rc / --set
         let mut opts = Options::default();
-        assert!(opts
-            .apply_rc(&RcEntry::new("start_now", Some("true".into())))
-            .is_ok());
+        assert!(
+            opts.apply_rc(&RcEntry::new("start_now", Some("true".into())))
+                .is_ok()
+        );
         assert!(opts.start_now);
     }
 
@@ -1491,10 +1499,7 @@ quality: 7
         let home = Path::new("/home/tester");
         let paths = rc_paths(home, None);
         assert_eq!(paths.global, Path::new("/etc/jackrc"));
-        assert_eq!(
-            paths.user,
-            Path::new("/home/tester/.config/jack/jack4rc")
-        );
+        assert_eq!(paths.user, Path::new("/home/tester/.config/jack/jack4rc"));
         assert_eq!(
             paths.legacy,
             vec![
@@ -1564,10 +1569,7 @@ quality: 7
             vec!["a b".to_string(), "c,d".to_string()]
         );
         // a quoted regex entry keeps a space inside a character class
-        assert_eq!(
-            parse_list("['/[^ ]+/']"),
-            vec!["/[^ ]+/".to_string()]
-        );
+        assert_eq!(parse_list("['/[^ ]+/']"), vec!["/[^ ]+/".to_string()]);
     }
 
     #[test]

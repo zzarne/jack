@@ -48,12 +48,11 @@ pub fn tag_file(
             path: path.to_path_buf(),
             source,
         })?;
-    let mut tagged = BoundTaggedFile::read_from(file, ParseOptions::new()).map_err(|e| {
-        TagError::Parse {
+    let mut tagged =
+        BoundTaggedFile::read_from(file, ParseOptions::new()).map_err(|e| TagError::Parse {
             path: path.to_path_buf(),
             message: e.to_string(),
-        }
-    })?;
+        })?;
 
     // ensure there is a primary tag to write into
     if tagged.primary_tag().is_none() {
@@ -78,11 +77,7 @@ pub fn tag_file(
         set_text_if(tag, ItemKey::TrackArtist, &meta.artist); // ARTIST
         set_text_if(tag, ItemKey::TrackArtistSortOrder, &meta.artist_sort); // ARTISTSORT
         set_text_if(tag, ItemKey::AlbumArtist, &meta.album_artist); // ALBUMARTIST
-        set_text_if(
-            tag,
-            ItemKey::AlbumArtistSortOrder,
-            &meta.album_artist_sort,
-        ); // ALBUMARTISTSORT
+        set_text_if(tag, ItemKey::AlbumArtistSortOrder, &meta.album_artist_sort); // ALBUMARTISTSORT
         push_text_values(tag, ItemKey::TrackArtists, &meta.artists); // ARTISTS ×n
         set_text_if(tag, ItemKey::RecordingDate, &meta.year); // DATE (not YEAR)
         set_text_if(tag, ItemKey::OriginalReleaseDate, &meta.original_date); // ORIGINALDATE
@@ -99,35 +94,19 @@ pub fn tag_file(
         }
         set_text_if(tag, ItemKey::Genre, &meta.genre); // GENRE
         set_text_if(tag, ItemKey::OriginalMediaType, &meta.media); // MEDIA
-        push_text_values(
-            tag,
-            ItemKey::CatalogNumber,
-            &meta.catalog_number,
-        ); // CATALOGNUMBER ×n
+        push_text_values(tag, ItemKey::CatalogNumber, &meta.catalog_number); // CATALOGNUMBER ×n
         // RELEASESTATUS — injected after save (no lofty variant)
-        push_text_values(
-            tag,
-            ItemKey::MusicBrainzReleaseType,
-            &meta.release_types,
-        ); // RELEASETYPE ×n
+        push_text_values(tag, ItemKey::MusicBrainzReleaseType, &meta.release_types); // RELEASETYPE ×n
         set_text_if(tag, ItemKey::ReleaseCountry, &meta.release_country); // RELEASECOUNTRY
         set_text_if(tag, ItemKey::Script, &meta.script); // SCRIPT
         set_text_if(tag, ItemKey::Language, &meta.language); // LANGUAGE
         set_text_if(tag, ItemKey::Barcode, &meta.barcode); // BARCODE
         push_text_values(tag, ItemKey::Isrc, &meta.isrcs); // ISRC ×n
         // ASIN — injected after save (no lofty variant)
-        set_text_if(
-            tag,
-            ItemKey::MusicBrainzRecordingId,
-            &meta.recording_id,
-        ); // MUSICBRAINZ_TRACKID
+        set_text_if(tag, ItemKey::MusicBrainzRecordingId, &meta.recording_id); // MUSICBRAINZ_TRACKID
         set_text_if(tag, ItemKey::MusicBrainzTrackId, &meta.track_id); // MUSICBRAINZ_RELEASETRACKID
         set_text_if(tag, ItemKey::MusicBrainzReleaseId, &meta.release_id); // MUSICBRAINZ_ALBUMID
-        push_text_values(
-            tag,
-            ItemKey::MusicBrainzArtistId,
-            &meta.artist_ids,
-        ); // MUSICBRAINZ_ARTISTID ×n
+        push_text_values(tag, ItemKey::MusicBrainzArtistId, &meta.artist_ids); // MUSICBRAINZ_ARTISTID ×n
         push_text_values(
             tag,
             ItemKey::MusicBrainzReleaseArtistId,
@@ -150,10 +129,12 @@ pub fn tag_file(
         }
     }
 
-    tagged.save(WriteOptions::default()).map_err(|e| TagError::Write {
-        path: path.to_path_buf(),
-        message: e.to_string(),
-    })?;
+    tagged
+        .save(WriteOptions::default())
+        .map_err(|e| TagError::Write {
+            path: path.to_path_buf(),
+            message: e.to_string(),
+        })?;
 
     // lofty's `ItemKey` cannot represent every key the original writes; splice
     // the missing ones into the FLAC comment block as raw Vorbis comments.
@@ -302,8 +283,9 @@ pub fn inject_vorbis_comments(path: &Path, inserts: &[VorbisInsert]) -> Result<(
     // clear the last-block flag on the block that was last, then insert the
     // new block right after it (before the audio frames)
     data[off] &= 0x7f;
-    let last_len =
-        ((data[off + 1] as usize) << 16) | ((data[off + 2] as usize) << 8) | (data[off + 3] as usize);
+    let last_len = ((data[off + 1] as usize) << 16)
+        | ((data[off + 2] as usize) << 8)
+        | (data[off + 3] as usize);
     data.splice(off + 4 + last_len..off + 4 + last_len, new_block);
     std::fs::write(path, &data).map_err(|source| TagError::Io {
         path: path.to_path_buf(),
@@ -323,8 +305,8 @@ fn decode_vorbis(payload: &[u8]) -> Result<(Vec<u8>, Vec<(String, String)>), Str
     }
     let vendor = payload[4..4 + vendor_len].to_vec();
     let mut p = 4 + vendor_len;
-    let count = u32::from_le_bytes([payload[p], payload[p + 1], payload[p + 2], payload[p + 3]])
-        as usize;
+    let count =
+        u32::from_le_bytes([payload[p], payload[p + 1], payload[p + 2], payload[p + 3]]) as usize;
     p += 4;
     let mut comments = Vec::with_capacity(count.min(1024));
     for _ in 0..count {
@@ -445,7 +427,10 @@ mod tests {
         let tag = tagged.primary_tag().expect("has a primary tag");
         assert_eq!(tag.artist().as_deref(), Some("Front 242"));
         assert_eq!(tag.album().as_deref(), Some("Headhunter 2000"));
-        assert_eq!(tag.title().as_deref(), Some("Headhunter 2000 (Empirion mix)"));
+        assert_eq!(
+            tag.title().as_deref(),
+            Some("Headhunter 2000 (Empirion mix)")
+        );
         assert_eq!(tag.genre().as_deref(), Some("Electro"));
         assert_eq!(tag.track(), Some(1));
         assert_eq!(tag.track_total(), Some(4));
@@ -555,7 +540,11 @@ mod tests {
         let tagged = lofty::read_from_path(&path).unwrap();
         let tag = tagged.primary_tag().unwrap();
         assert_eq!(tag.item_count(), items1, "re-tagging duplicated items");
-        assert_eq!(tag.picture_count(), pics1, "re-tagging duplicated the picture");
+        assert_eq!(
+            tag.picture_count(),
+            pics1,
+            "re-tagging duplicated the picture"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -578,15 +567,21 @@ mod tests {
                 let vendor_len =
                     u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
                 let mut p = 4 + vendor_len;
-                let count =
-                    u32::from_le_bytes([payload[p], payload[p + 1], payload[p + 2], payload[p + 3]])
-                        as usize;
+                let count = u32::from_le_bytes([
+                    payload[p],
+                    payload[p + 1],
+                    payload[p + 2],
+                    payload[p + 3],
+                ]) as usize;
                 p += 4;
                 let mut out = Vec::new();
                 for _ in 0..count {
-                    let len = u32::from_le_bytes(
-                        [payload[p], payload[p + 1], payload[p + 2], payload[p + 3]],
-                    ) as usize;
+                    let len = u32::from_le_bytes([
+                        payload[p],
+                        payload[p + 1],
+                        payload[p + 2],
+                        payload[p + 3],
+                    ]) as usize;
                     p += 4;
                     let s = String::from_utf8(payload[p..p + len].to_vec()).unwrap();
                     p += len;
@@ -696,7 +691,10 @@ mod tests {
         assert_eq!(get("ORIGINALYEAR"), Some("1998"));
         assert_eq!(get("RELEASESTATUS"), Some("official"));
         assert_eq!(get("ASIN"), Some("B00004ZOY1"));
-        assert_eq!(get("MUSICBRAINZ_DISCID"), Some("p1.FR9JSVzAUta7tApFEMqdaRc4-"));
+        assert_eq!(
+            get("MUSICBRAINZ_DISCID"),
+            Some("p1.FR9JSVzAUta7tApFEMqdaRc4-")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

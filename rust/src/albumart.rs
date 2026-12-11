@@ -75,10 +75,7 @@ fn caa_front<'a>(images: &'a [serde_json::Value]) -> Option<&'a serde_json::Valu
         .find(|img| {
             img.get("types")
                 .and_then(|t| t.as_array())
-                .map(|t| {
-                    t.iter()
-                        .any(|ty| ty.as_str() == Some("Front"))
-                })
+                .map(|t| t.iter().any(|ty| ty.as_str() == Some("Front")))
                 .unwrap_or(false)
         })
         .or_else(|| images.first())
@@ -217,8 +214,7 @@ fn strip_ext(s: &str) -> String {
 
 /// Decode base64url (no padding required), or `None` on an invalid character.
 fn base64url_decode(input: &str) -> Option<Vec<u8>> {
-    const CHARS: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const CHARS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut bits = 0u32;
     let mut nbits = 0u32;
     let mut out = Vec::new();
@@ -358,10 +354,7 @@ impl ArtCache {
     pub fn xdg() -> Self {
         let base = std::env::var_os("XDG_CACHE_HOME")
             .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .map(|h| PathBuf::from(h).join(".cache"))
-            })
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
             .unwrap_or_else(|| PathBuf::from(".cache"));
         Self {
             dir: base.join("jack").join("art"),
@@ -464,11 +457,7 @@ pub async fn fetch_cover_art_files_with_cache(
     {
         files.append(&mut f);
     }
-    if files.is_empty() {
-        None
-    } else {
-        Some(files)
-    }
+    if files.is_empty() { None } else { Some(files) }
 }
 
 /// Fetch cover art bypassing the art cache (a forced re-download from every
@@ -512,11 +501,7 @@ async fn fetch_caa_files(
             });
         }
     }
-    if files.is_empty() {
-        None
-    } else {
-        Some(files)
-    }
+    if files.is_empty() { None } else { Some(files) }
 }
 
 /// Fetch cover art from iTunes: search by artist + album, upscale the first
@@ -540,9 +525,14 @@ async fn fetch_itunes_files(
         safe_art_name(&format!("{artist} - {album}")),
         url_ext(&upscale_itunes_url(&img_url))
     );
-    let art =
-        fetch_cached(cache, "itunes", &filename, &upscale_itunes_url(&img_url), force_fresh)
-            .await?;
+    let art = fetch_cached(
+        cache,
+        "itunes",
+        &filename,
+        &upscale_itunes_url(&img_url),
+        force_fresh,
+    )
+    .await?;
     Some(vec![FetchedArt {
         provider: "itunes",
         filename,
@@ -567,11 +557,7 @@ async fn content_disposition_filename(url: &str) -> Option<String> {
         .trim()
         .trim_matches('"')
         .to_string();
-    if name.is_empty() {
-        None
-    } else {
-        Some(name)
-    }
+    if name.is_empty() { None } else { Some(name) }
 }
 
 /// Fetch cover art from Discogs. With relation ids (from the MB release's
@@ -629,8 +615,7 @@ async fn fetch_discogs_files(
             None => format!("{image_id}.{}", url_ext(&img_url)),
         };
         let filename = format!("jack.discogs.{basename}");
-        if let Some(art) = fetch_cached(cache, "discogs", &filename, &img_url, force_fresh).await
-        {
+        if let Some(art) = fetch_cached(cache, "discogs", &filename, &img_url, force_fresh).await {
             files.push(FetchedArt {
                 provider: "discogs",
                 filename,
@@ -638,11 +623,7 @@ async fn fetch_discogs_files(
             });
         }
     }
-    if files.is_empty() {
-        None
-    } else {
-        Some(files)
-    }
+    if files.is_empty() { None } else { Some(files) }
 }
 
 /// Save fetched art files into a directory under their original-style
@@ -734,7 +715,10 @@ mod tests {
 
     #[test]
     fn urlencode_search_term() {
-        assert_eq!(urlencode("Front 242 Headhunter"), "Front%20242%20Headhunter");
+        assert_eq!(
+            urlencode("Front 242 Headhunter"),
+            "Front%20242%20Headhunter"
+        );
         assert_eq!(urlencode("a-b.c~d_e"), "a-b.c~d_e");
     }
 
@@ -802,15 +786,24 @@ mod tests {
         assert_eq!(
             parse_caa_front_images(json),
             vec![
-                ("original".to_string(), "https://caa.example/front.jpg".to_string()),
-                ("large".to_string(), "https://caa.example/front-large.jpg".to_string()),
+                (
+                    "original".to_string(),
+                    "https://caa.example/front.jpg".to_string()
+                ),
+                (
+                    "large".to_string(),
+                    "https://caa.example/front-large.jpg".to_string()
+                ),
             ]
         );
         // only the thumbnail is offered
         let json = r#"{"images": [{"types": ["Front"], "thumbnails": {"large": "https://caa.example/f-l.jpg"}}]}"#;
         assert_eq!(
             parse_caa_front_images(json),
-            vec![("large".to_string(), "https://caa.example/f-l.jpg".to_string())]
+            vec![(
+                "large".to_string(),
+                "https://caa.example/f-l.jpg".to_string()
+            )]
         );
         // no images / bad json
         assert!(parse_caa_front_images(r#"{"images": []}"#).is_empty());
@@ -820,7 +813,8 @@ mod tests {
     #[test]
     fn discogs_image_id_decodes_s3_source_path() {
         // base64url of "s3://discogs-database-images/R-261718-1449656596-1124.jpeg"
-        let blob = "czM6Ly9kaXNjb2dzLWRhdGFiYXNlLWltYWdlcy9SLTI2MTcxOC0xNDQ5NjU2NTk2LTExMjQuanBlZw==";
+        let blob =
+            "czM6Ly9kaXNjb2dzLWRhdGFiYXNlLWltYWdlcy9SLTI2MTcxOC0xNDQ5NjU2NTk2LTExMjQuanBlZw==";
         let url = format!("https://image.discogs.com/sigabc/600x600/{blob}");
         assert_eq!(
             discogs_image_id(&url),
@@ -832,7 +826,10 @@ mod tests {
 
     #[test]
     fn safe_art_name_maps_unusable_and_caps() {
-        assert_eq!(safe_art_name("Front 242 - Headhunter 2000"), "Front 242 - Headhunter 2000");
+        assert_eq!(
+            safe_art_name("Front 242 - Headhunter 2000"),
+            "Front 242 - Headhunter 2000"
+        );
         assert_eq!(safe_art_name("AC/DC: rock*?\"<>'|´"), "AC-DC- rock-----'--");
         // whitespace runs collapse, result is trimmed and capped
         assert_eq!(safe_art_name("  a   b  "), "a b");
@@ -866,7 +863,11 @@ mod tests {
             Some(jpeg.clone())
         );
         // other providers are separate keys
-        assert!(cache.get("discogs", "jack.caa.front.original.jpg").is_none());
+        assert!(
+            cache
+                .get("discogs", "jack.caa.front.original.jpg")
+                .is_none()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

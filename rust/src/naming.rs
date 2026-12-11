@@ -236,13 +236,11 @@ fn backrefs_to_dollar(s: &str) -> String {
 /// has no alphanumeric characters (e.g. no metadata and a metadata-only
 /// template, leaving just separators), fall back to the pre-metadata working
 /// name `track_%02d`.
-pub fn file_stem(
-    template: &str,
-    meta: &TrackMeta,
-    number: u32,
-    rules: &NamingRules,
-) -> String {
-    let stem = sanitize(&track_stem(template, meta, number, &rules.append_year), rules);
+pub fn file_stem(template: &str, meta: &TrackMeta, number: u32, rules: &NamingRules) -> String {
+    let stem = sanitize(
+        &track_stem(template, meta, number, &rules.append_year),
+        rules,
+    );
     if stem.chars().all(|c| !c.is_alphanumeric()) {
         format!("track_{number:02}")
     } else {
@@ -270,9 +268,7 @@ pub fn dir_parts(
 ) -> Vec<String> {
     let mut parts: Vec<String> = template
         .split('/')
-        .map(|level| {
-            sanitize(&track_stem(level, meta, number, &rules.append_year), rules)
-        })
+        .map(|level| sanitize(&track_stem(level, meta, number, &rules.append_year), rules))
         .filter(|part| !part.is_empty())
         .collect();
     // auto-append the year when the template does not use %Y itself
@@ -297,12 +293,7 @@ pub fn dir_parts(
 /// template is shared. This is the single place where the directory template
 /// and the naming template combine, so the pipeline (rename + resume) and any
 /// UI stay consistent.
-pub fn track_rel_path(
-    rules: &NamingRules,
-    meta: &TrackMeta,
-    number: u32,
-    ext: &str,
-) -> String {
+pub fn track_rel_path(rules: &NamingRules, meta: &TrackMeta, number: u32, ext: &str) -> String {
     let template = rules.file_template(meta);
     let parts = dir_parts(&rules.dir_template, meta, number, rules);
     let stem = file_stem(template, meta, number, rules);
@@ -335,7 +326,10 @@ mod tests {
     #[test]
     fn default_template() {
         let stem = track_stem("%a - %l - %n - %t", &meta(), 1, "");
-        assert_eq!(stem, "Front 242 - Headhunter 2000 - 01 - Headhunter 2000 (Empirion mix)");
+        assert_eq!(
+            stem,
+            "Front 242 - Headhunter 2000 - 01 - Headhunter 2000 (Empirion mix)"
+        );
     }
 
     #[test]
@@ -348,7 +342,10 @@ mod tests {
     #[test]
     fn all_placeholders() {
         let stem = track_stem("%y %g %a %l %n %t", &meta(), 3, "");
-        assert_eq!(stem, "1999 Electro Front 242 Headhunter 2000 03 Headhunter 2000 (Empirion mix)");
+        assert_eq!(
+            stem,
+            "1999 Electro Front 242 Headhunter 2000 03 Headhunter 2000 (Empirion mix)"
+        );
     }
 
     #[test]
@@ -356,9 +353,15 @@ mod tests {
         // %Y is the original's "smart year": it expands to the append_year
         // template when a year is known. With the default empty append_year,
         // %Y renders nothing (matches the original's default dir naming).
-        assert_eq!(track_stem("%a -%Y %l", &meta(), 1, ""), "Front 242 - Headhunter 2000");
+        assert_eq!(
+            track_stem("%a -%Y %l", &meta(), 1, ""),
+            "Front 242 - Headhunter 2000"
+        );
         // %y is still the direct year token
-        assert_eq!(track_stem("%a -%y %l", &meta(), 1, ""), "Front 242 -1999 Headhunter 2000");
+        assert_eq!(
+            track_stem("%a -%y %l", &meta(), 1, ""),
+            "Front 242 -1999 Headhunter 2000"
+        );
     }
 
     #[test]
@@ -374,7 +377,10 @@ mod tests {
             year: String::new(),
             ..meta()
         };
-        assert_eq!(track_stem("%a -%Y %l", &m, 1, "(%y)"), "Front 242 - Headhunter 2000");
+        assert_eq!(
+            track_stem("%a -%Y %l", &m, 1, "(%y)"),
+            "Front 242 - Headhunter 2000"
+        );
     }
 
     #[test]
@@ -546,7 +552,10 @@ mod tests {
     #[test]
     fn dir_parts_default_template() {
         let parts = dir_parts("%a/%l", &meta(), 1, &NamingRules::default());
-        assert_eq!(parts, vec!["Front 242".to_string(), "Headhunter 2000".to_string()]);
+        assert_eq!(
+            parts,
+            vec!["Front 242".to_string(), "Headhunter 2000".to_string()]
+        );
     }
 
     #[test]
@@ -590,7 +599,11 @@ mod tests {
         let parts = dir_parts("%y/%a/%l", &meta(), 1, &NamingRules::default());
         assert_eq!(
             parts,
-            vec!["1999".to_string(), "Front 242".to_string(), "Headhunter 2000".to_string()]
+            vec![
+                "1999".to_string(),
+                "Front 242".to_string(),
+                "Headhunter 2000".to_string()
+            ]
         );
     }
 
@@ -622,7 +635,10 @@ mod tests {
         // %Y → "(1999)" inline in the album level; nothing appended (trimmed)
         assert_eq!(
             parts,
-            vec!["Front 242".to_string(), "(1999) Headhunter 2000".to_string()]
+            vec![
+                "Front 242".to_string(),
+                "(1999) Headhunter 2000".to_string()
+            ]
         );
     }
 

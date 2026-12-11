@@ -141,8 +141,8 @@ impl ProgressEvent {
         let data = parts.next().ok_or("missing 'data' field")?.to_string();
         let data2 = parts.next().map(|s| s.to_string());
         let track = TrackKey::parse(track_field)?;
-        let what = What::parse(what_field)
-            .ok_or_else(|| format!("unknown event kind '{what_field}'"))?;
+        let what =
+            What::parse(what_field).ok_or_else(|| format!("unknown event kind '{what_field}'"))?;
         Ok(Self {
             track,
             what,
@@ -182,14 +182,12 @@ pub struct ProgressLog {
 pub fn read(path: &Path) -> Result<ProgressLog, ProgressError> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(ProgressLog::default())
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ProgressLog::default()),
         Err(source) => {
             return Err(ProgressError::Io {
                 path: path.to_path_buf(),
                 source,
-            })
+            });
         }
     };
     let mut log = ProgressLog::default();
@@ -237,7 +235,10 @@ mod tests {
         assert_eq!(ev.track, TrackKey::Track(1));
         assert_eq!(ev.what, What::DaE);
         assert_eq!(ev.data, "data");
-        assert_eq!(ev.data2.as_deref(), Some("with{SEP}seps".replace("{SEP}", SEP).as_str()));
+        assert_eq!(
+            ev.data2.as_deref(),
+            Some("with{SEP}seps".replace("{SEP}", SEP).as_str())
+        );
     }
 
     #[test]
@@ -254,10 +255,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("jack.progress");
-        append(&path, &ProgressEvent::new(TrackKey::All, What::Mkdir, "jack-x")).unwrap();
-        append(&path, &ProgressEvent::new(TrackKey::Track(1), What::DaE, "reading")).unwrap();
-        append(&path, &ProgressEvent::new(TrackKey::Track(1), What::DaE, "done")).unwrap();
-        append(&path, &ProgressEvent::new(TrackKey::All, What::AllDone, "all done")).unwrap();
+        append(
+            &path,
+            &ProgressEvent::new(TrackKey::All, What::Mkdir, "jack-x"),
+        )
+        .unwrap();
+        append(
+            &path,
+            &ProgressEvent::new(TrackKey::Track(1), What::DaE, "reading"),
+        )
+        .unwrap();
+        append(
+            &path,
+            &ProgressEvent::new(TrackKey::Track(1), What::DaE, "done"),
+        )
+        .unwrap();
+        append(
+            &path,
+            &ProgressEvent::new(TrackKey::All, What::AllDone, "all done"),
+        )
+        .unwrap();
 
         let log = read(&path).unwrap();
         assert!(log.warnings.is_empty());

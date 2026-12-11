@@ -187,10 +187,7 @@ impl Toc {
                 CDTime::from_blocks(e.region_length())
             ));
             if e.pregap > 0 {
-                out.push_str(&format!(
-                    "START {}\n",
-                    CDTime::from_blocks(e.pregap)
-                ));
+                out.push_str(&format!("START {}\n", CDTime::from_blocks(e.pregap)));
             }
             out.push_str("\n");
         }
@@ -466,11 +463,7 @@ impl CdrdaoParser {
                 track_type,
                 copy: true,
                 preemphasis: false,
-                channels: if track_type == TrackType::Audio {
-                    2
-                } else {
-                    0
-                },
+                channels: if track_type == TrackType::Audio { 2 } else { 0 },
                 isrc: None,
                 declared: 0,
                 pregap: 0,
@@ -509,7 +502,7 @@ impl CdrdaoParser {
                     return Err(TocError::Malformed {
                         line: line.to_string(),
                         reason: "missing length".to_string(),
-                    })
+                    });
                 }
                 1 => toks[0],
                 _ => toks[1],
@@ -926,7 +919,10 @@ TOTAL  103945 [23:05.70]    (audio only)
             let t = &toc.entries[0];
             assert_eq!(t.number, 1);
             assert_eq!(t.track_type, TrackType::Audio);
-            assert_eq!(t.length, sectors, "track length = file size in CDDA sectors");
+            assert_eq!(
+                t.length, sectors,
+                "track length = file size in CDDA sectors"
+            );
             assert_eq!(t.media, Media::Cd);
             assert_eq!(t.image_name, None, "device mode has no image file");
             assert_eq!(t.pregap, 0);
@@ -970,7 +966,11 @@ FILE "disc.bin" 02:30:00 02:30:00
             .unwrap();
 
             let toc = read_device_toc(device.to_str().unwrap()).unwrap();
-            assert_eq!(toc.entries.len(), 2, "the sidecar's track layout is preferred");
+            assert_eq!(
+                toc.entries.len(),
+                2,
+                "the sidecar's track layout is preferred"
+            );
             assert_eq!(toc.entries[0].number, 1);
             assert_eq!(toc.entries[1].number, 2);
             // 02:30:00 = 2*4500 + 30*75 blocks per track

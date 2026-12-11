@@ -22,10 +22,10 @@ pub mod pipeline;
 pub mod progress;
 pub mod session;
 pub mod tagging;
-pub mod todo;
 pub mod toc;
+pub mod todo;
 pub mod ui;
 pub mod web;
 pub mod workdir;
 
-pub use cdtime::{CDTime, CDDA_BLOCKS_PER_SECOND};
+pub use cdtime::{CDDA_BLOCKS_PER_SECOND, CDTime};

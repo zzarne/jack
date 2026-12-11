@@ -132,13 +132,13 @@ fn create(toc: &Toc, opts: &Options) -> Result<Workdir, WorkdirError> {
     if let Some(src) = &opts.from_tocfile {
         let orig = path.join(TOC_ORIG_FILE);
         if !orig.exists() && src.is_file() {
-            std::fs::copy(src, &orig).map_err(|source| WorkdirError::Io {
-                path: orig,
-                source,
-            })?;
+            std::fs::copy(src, &orig).map_err(|source| WorkdirError::Io { path: orig, source })?;
         }
     }
-    Ok(Workdir { path, created: true })
+    Ok(Workdir {
+        path,
+        created: true,
+    })
 }
 
 /// Rename a freshly created scratch workdir (`jack-<discid>`) to its final
@@ -201,7 +201,7 @@ pub fn rename_to_template(
 mod tests {
     use super::*;
     use crate::config::Options;
-    use crate::toc::{Media, TrackType, Toc, TocEntry};
+    use crate::toc::{Media, Toc, TocEntry, TrackType};
 
     fn sample_toc() -> Toc {
         let entries = vec![
