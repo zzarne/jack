@@ -406,15 +406,73 @@ impl SessionManager {
         .map_err(|e| SessionError::Toc(e.to_string()))?;
         match found {
             Some(dir) => {
+                let toc_dir = dir.clone();
                 let toc = tokio::task::spawn_blocking(move || {
-                    toc::parse_cdrdao_toc(&dir.join(workdir::TOC_FILE))
+                    toc::parse_cdrdao_toc(&toc_dir.join(workdir::TOC_FILE))
                 })
                 .await
                 .map_err(|e| SessionError::Toc(e.to_string()))?
                 .map_err(|e| SessionError::Toc(e.to_string()))?;
-                self.add_tab(toc)
+                let tab = self.add_tab(toc)?;
+                // seed artifacts from the album dir's existing audio files so
+                // the play/delete controls work for an album that wasn't ripped
+                // in this session (e.g. one imported from the library)
+                self.seed_existing_artifacts(&tab, &dir);
+                Ok(tab)
             }
             None => self.add_new_tab(None).await,
+        }
+    }
+
+    /// Discover an album dir's existing audio files and record them as
+    /// artifacts (idempotent upserts), so the play/delete controls work for an
+    /// album that wasn't ripped in this session (e.g. one imported from the
+    /// library). Each audio file maps to a TOC track in sorted order (the
+    /// pipeline names files `NN.Title`, so sorted == track order): a `wav` is
+    /// the DAE artifact, anything else the encoded (ENC) artifact. Paths are
+    /// workdir-relative, matching the rest of the provenance DB.
+    fn seed_existing_artifacts(&self, tab: &Arc<RipTab>, dir: &std::path::Path) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut audio: Vec<std::path::PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && crate::library::is_audio(&p.to_string_lossy()))
+            .collect();
+        audio.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+        let tracks: Vec<u32> = tab
+            .toc
+            .entries
+            .iter()
+            .filter(|e| e.is_ripped())
+            .map(|e| e.number)
+            .collect();
+        let workdir = self.global.lock().unwrap().workdir.clone();
+        for (file, track) in audio.into_iter().zip(tracks) {
+            let ext = file
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_string();
+            let is_wav = ext.eq_ignore_ascii_case("wav");
+            let rel = file
+                .strip_prefix(&workdir)
+                .unwrap_or(&file)
+                .to_string_lossy()
+                .into_owned();
+            let _ = self.db.record_artifact(&crate::db::ArtifactRecord {
+                disc_id: tab.disc_id.clone(),
+                track_number: track,
+                // wav → the DAE artifact; anything else → the encoded artifact
+                artifact: if is_wav { "wav".into() } else { ext.clone() },
+                path: rel,
+                checksum: None,
+                encoder: if is_wav { None } else { Some(ext) },
+                settings: None,
+                selected: Some(true),
+                parent_path: None,
+            });
         }
     }
 
@@ -1173,6 +1231,52 @@ mod tests {
             Some("2,3"),
             "explicit tracks overrides the DB state"
         );
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
+    async fn open_disc_seeds_artifacts_from_existing_files() {
+        let (session, wd) = session("seed_artifacts");
+        // an album dir with a TOC + existing audio files (not ripped this session)
+        let album = wd.join("Test Album");
+        std::fs::create_dir_all(&album).unwrap();
+        std::fs::write(
+            album.join("jack.toc"),
+            "CD_DA\n\n\
+             TRACK AUDIO\nFILE \"data.bin\" 0 05:00:00\n\n\
+             TRACK AUDIO\nFILE \"data.bin\" 05:00:00 04:00:00\n\n\
+             TRACK AUDIO\nFILE \"data.bin\" 09:00:00 03:00:00\n",
+        )
+        .unwrap();
+        for name in ["01.One.flac", "02.Two.flac", "03.Three.flac"] {
+            std::fs::write(album.join(name), b"x").unwrap();
+        }
+        // the disc id the Library will look up (from the TOC just written)
+        let toc = toc::parse_cdrdao_toc(&album.join("jack.toc")).unwrap();
+        let disc_id = discid::from_toc(&toc).musicbrainz;
+
+        // opening the disc from the Library seeds artifacts from the files on disk
+        let tab = session.open_disc(&disc_id).await.unwrap();
+        assert_eq!(tab.disc_id, disc_id);
+
+        let arts = session.db.artifacts_for_disc(&disc_id).unwrap();
+        assert_eq!(arts.len(), 3, "one artifact per track");
+        let mut paths: Vec<String> = arts.iter().map(|a| a.path.clone()).collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            vec![
+                "Test Album/01.One.flac",
+                "Test Album/02.Two.flac",
+                "Test Album/03.Three.flac"
+            ],
+            "workdir-relative artifact paths"
+        );
+        for a in &arts {
+            assert_eq!(a.artifact, "flac", "flac → encoded artifact");
+            assert_eq!(a.encoder.as_deref(), Some("flac"));
+            assert!(!a.deleted);
+        }
         let _ = std::fs::remove_dir_all(&wd);
     }
 

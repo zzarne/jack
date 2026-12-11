@@ -776,7 +776,7 @@ const PAGE: &str = r#"<!doctype html>
 <style>
 :root { color-scheme: dark; }
 body { font: 14px/1.5 ui-monospace, monospace; background: #111; color: #ddd;
-       margin: 2rem auto; max-width: 46rem; padding: 0 1rem; }
+       margin: 0; padding: 0; }
 h1 { font-size: 1.1rem; font-weight: 600; color: #9cf; }
 h2 { font-size: 1rem; font-weight: 600; color: #9cf; margin-top: 2rem; }
 table { border-collapse: collapse; width: 100%; margin: 1rem 0; }
@@ -795,7 +795,7 @@ td, th { padding: .3rem .5rem; border-bottom: 1px solid #333; text-align: left; 
 .controls button { margin-right: .4rem; }
 .banner { display: flex; justify-content: space-between; align-items: center;
           gap: .6rem; background: #6e1f1f; color: #ff7b72; border: 1px solid #a33;
-          border-radius: .3rem; padding: .4rem .7rem; margin: .6rem 0; }
+          border-radius: .3rem; padding: .4rem .7rem; margin: .6rem 1.5rem; }
 .banner button { background: transparent; color: #ff7b72; border: 0; font: inherit;
           cursor: pointer; padding: 0 .3rem; font-size: 1.1rem; }
 .toast { position: fixed; bottom: 1.2rem; left: 50%; transform: translateX(-50%);
@@ -828,10 +828,12 @@ button:disabled { background: #333; color: #888; cursor: default; }
 .tui-pad { background: #111; color: #ddd; padding: .4rem .6rem; white-space: pre;
           min-height: 9rem; overflow-x: auto; }
 .tui-pad .active { color: #ffd75e; }
-/* top header: tabs anchored top-left, the player top-right; sticky on scroll */
+/* top header: a full-width bar — tabs anchored top-left, the player top-right;
+   sticky on scroll. The page is full-width (no centered column), so the header
+   spans to the left/right borders. */
 #header { display: flex; align-items: center; justify-content: space-between; gap: .8rem;
-          margin-bottom: .8rem; position: sticky; top: 0; z-index: 20;
-          background: #111; padding: .4rem 0; }
+          position: sticky; top: 0; z-index: 20; background: #111;
+          padding: .6rem 1.5rem; border-bottom: 1px solid #2a2a2a; }
 /* tab bar */
 #tabbar { display: flex; gap: .3rem; flex-wrap: wrap; align-items: center; }
 .tab { background: #222; color: #bbb; border: 1px solid #444; padding: .3rem .7rem;
@@ -859,6 +861,9 @@ tr.playing { background: #16202e; }
 /* now-playing player (top-right of the header; persistent across tabs while audio plays) */
 #now-playing { display: flex; align-items: center; gap: .8rem; background: #1a1a1a;
           border: 1px solid #444; border-radius: .3rem; padding: .5rem .8rem; flex: 0 0 auto; }
+/* full-width page: the content sections carry their own horizontal padding so
+   they line up with the header (which spans to the borders) */
+#rip-section, #library-section, #settings-section { padding: 1rem 1.5rem; }
 #np-title { color: #9cf; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
           max-width: 16rem; }
 #now-playing audio { flex: 1; min-width: 0; height: 2rem; }

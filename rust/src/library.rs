@@ -401,7 +401,7 @@ fn fallback_name(workdir: &Path, dir: &str) -> String {
 
 /// A file is an audio track (tag-readable) when its extension is a common
 /// audio container.
-fn is_audio(path: &str) -> bool {
+pub fn is_audio(path: &str) -> bool {
     matches!(
         Path::new(path)
             .extension()
