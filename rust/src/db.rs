@@ -290,6 +290,32 @@ impl Db {
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| self.sqlite_err(e))
     }
+
+    /// The per-track selection state for a disc, derived from the artifact
+    /// rows: `(track_number, selected)`. Only tracks with artifact rows appear
+    /// (a track never ripped has no stored state). A track counts as selected
+    /// if any of its rows is selected (`NULL` counts as selected — the
+    /// default); `set_selected` keeps a track's rows consistent, so this is
+    /// the disc's stored selection.
+    pub fn track_selection(&self, disc_id: &str) -> Result<Vec<(u32, bool)>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT track_number, MAX(COALESCE(selected, 1)) AS sel
+                 FROM artifacts WHERE disc_id = ?1
+                 GROUP BY track_number ORDER BY track_number",
+            )
+            .map_err(|e| self.sqlite_err(e))?;
+        let rows = stmt
+            .query_map(params![disc_id], |r| {
+                let n: i64 = r.get(0)?;
+                let sel: i64 = r.get(1)?;
+                Ok((n as u32, sel != 0))
+            })
+            .map_err(|e| self.sqlite_err(e))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| self.sqlite_err(e))
+    }
 }
 
 /// sha256 hex digest of a file's bytes (integrity checksum).
@@ -452,6 +478,21 @@ mod tests {
                 "track 2 untouched (rec defaults selected)"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn track_selection_derives_per_track_state() {
+        let (db, dir) = temp_db("track_selection");
+        // rec defaults selected=Some(true); toggle track 2 off
+        db.record_artifact(&rec("p1.D", 1, "flac", "/w/01.flac"))
+            .unwrap();
+        db.record_artifact(&rec("p1.D", 2, "flac", "/w/02.flac"))
+            .unwrap();
+        db.set_selected("p1.D", 2, false).unwrap();
+        // track 3 has no rows (never ripped) → absent from the selection
+        let sel = db.track_selection("p1.D").unwrap();
+        assert_eq!(sel, vec![(1, true), (2, false)]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

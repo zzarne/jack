@@ -265,6 +265,36 @@ impl SessionManager {
         }
         let global = self.global.lock().unwrap().clone();
         let tab = Arc::new(RipTab::new(toc, global));
+        // seed the selection from the DB when the tracks setting didn't
+        // override it (default None = all selected): mirror the disc's stored
+        // `selected` state so reopening a tab restores the user's last choice.
+        // An explicit tracks setting (--tracks / rc) wins and is left alone.
+        if tab.opts.lock().unwrap().tracks.is_none() {
+            if let Ok(selection) = self.db.track_selection(&disc_id) {
+                let deselected: Vec<u32> = selection
+                    .into_iter()
+                    .filter(|(_, selected)| !selected)
+                    .map(|(n, _)| n)
+                    .collect();
+                if !deselected.is_empty() {
+                    let audio: Vec<u32> = tab
+                        .toc
+                        .entries
+                        .iter()
+                        .filter(|e| e.is_ripped())
+                        .map(|e| e.number)
+                        .collect();
+                    let selected_tracks: Vec<u32> = audio
+                        .into_iter()
+                        .filter(|n| !deselected.contains(n))
+                        .collect();
+                    if !selected_tracks.is_empty() {
+                        tab.opts.lock().unwrap().tracks =
+                            Some(todo::tracks_to_spec(&selected_tracks));
+                    }
+                }
+            }
+        }
         tabs.push(tab.clone());
         drop(tabs);
         // keep the latest snapshot fresh for /api/status (independent of any
@@ -904,6 +934,79 @@ mod tests {
             todo::parse_track_spec(&spec, 99).unwrap(),
             vec![1, 2, 3],
             "track 1 re-selected: {spec}"
+        );
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
+    async fn add_tab_seeds_selection_from_db() {
+        let (session, wd) = session("seed_db");
+        let toc = sample_toc(); // 3 audio tracks
+        let disc_id = discid::from_toc(&toc).musicbrainz;
+        // seed the DB: track 2 deselected, tracks 1 + 3 selected
+        for (n, sel) in [(1, true), (2, false), (3, true)] {
+            session
+                .db
+                .record_artifact(&crate::db::ArtifactRecord {
+                    disc_id: disc_id.clone(),
+                    track_number: n,
+                    artifact: "flac".into(),
+                    path: format!("/w/{n:02}.flac"),
+                    checksum: None,
+                    encoder: Some("flac".into()),
+                    settings: None,
+                    selected: Some(sel),
+                    parent_path: None,
+                })
+                .unwrap();
+        }
+        // default tracks setting (None) → the tab mirrors the DB selection
+        let tab = session.add_tab(toc).unwrap();
+        let spec = tab
+            .opts
+            .lock()
+            .unwrap()
+            .tracks
+            .clone()
+            .expect("tracks spec seeded from the DB");
+        assert_eq!(
+            todo::parse_track_spec(&spec, 99).unwrap(),
+            vec![1, 3],
+            "track 2 deselected (DB state mirrored)"
+        );
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
+    async fn add_tab_tracks_setting_overrides_db() {
+        let (session, wd) = session("seed_override");
+        let toc = sample_toc();
+        let disc_id = discid::from_toc(&toc).musicbrainz;
+        // seed the DB with a selection that differs from the override
+        session
+            .db
+            .record_artifact(&crate::db::ArtifactRecord {
+                disc_id: disc_id.clone(),
+                track_number: 1,
+                artifact: "flac".into(),
+                path: "/w/01.flac".into(),
+                checksum: None,
+                encoder: Some("flac".into()),
+                settings: None,
+                selected: Some(false), // track 1 deselected in the DB
+                parent_path: None,
+            })
+            .unwrap();
+        // an explicit tracks setting wins over the stored DB selection
+        {
+            let mut g = session.global.lock().unwrap();
+            g.tracks = Some("2,3".into());
+        }
+        let tab = session.add_tab(toc).unwrap();
+        assert_eq!(
+            tab.opts.lock().unwrap().tracks.as_deref(),
+            Some("2,3"),
+            "explicit tracks overrides the DB state"
         );
         let _ = std::fs::remove_dir_all(&wd);
     }
