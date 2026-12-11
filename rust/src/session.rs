@@ -47,6 +47,7 @@ use crate::workdir;
 /// The editable ripping/encoding settings exposed by the web UI (rc keys).
 /// The global tab edits the full set; the CD tab edits [`CD_EDITABLE`].
 pub const EDITABLE: &[&str] = &[
+    "device",
     "encoder_name",
     "vbr",
     "quality",

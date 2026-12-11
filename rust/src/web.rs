@@ -320,6 +320,9 @@ td, th { padding: .3rem .5rem; border-bottom: 1px solid #333; text-align: left; 
           border-radius: .3rem; padding: .4rem .7rem; margin: .6rem 0; }
 .banner button { background: transparent; color: #ff7b72; border: 0; font: inherit;
           cursor: pointer; padding: 0 .3rem; font-size: 1.1rem; }
+.toast { position: fixed; bottom: 1.2rem; left: 50%; transform: translateX(-50%);
+          background: #1d4d8f; color: #fff; border-radius: .3rem; padding: .5rem .9rem;
+          max-width: 40rem; box-shadow: 0 2px 8px rgba(0,0,0,.5); z-index: 10; }
 #cover { display: none; max-width: 300px; max-height: 300px; border-radius: .3rem;
          margin: 1rem 0; }
 form { display: grid; grid-template-columns: max-content 1fr; gap: .4rem .8rem;
@@ -372,6 +375,8 @@ button:disabled { background: #333; color: #888; cursor: default; }
   <button id="banner-close" type="button" aria-label="dismiss">&times;</button>
 </div>
 
+<div id="toast" class="toast" style="display:none" role="status"></div>
+
 <div id="rip-section" style="display:none">
   <div class="topbar">
     <div class="view-toggle" role="group" aria-label="view mode">
@@ -407,6 +412,8 @@ button:disabled { background: #333; color: #888; cursor: default; }
 
 <h2>Settings</h2>
 <form id="settings-form">
+  <label for="f-device" class="wide">device (cdrom drive or disc image; the + button reads this)</label>
+  <input id="f-device" name="device" type="text" class="wide">
   <label for="f-encoder_name">encoder</label>
   <input id="f-encoder_name" name="encoder_name" type="text">
   <label for="f-quality">quality (VBR, -1..10)</label>
@@ -532,11 +539,18 @@ async function refreshTabs() {
 }
 
 function addTab() {
+  // capture the discs already open, so we can tell a fresh tab from a dedup
+  const before = new Set(tabs.map(t => t.disc_id));
   fetch('/api/tabs', { method: 'POST' }).then(async r => {
     const data = await r.json();
     if (r.ok) {
+      const isNew = !before.has(data.disc_id);
       await refreshTabs();
       selectTab(data.disc_id);
+      if (!isNew) {
+        showToast('"' + (data.label || data.disc_id) +
+          '" is already open — change its device in Settings (Global), or swap the disc in the drive, then press + to add another.');
+      }
     } else {
       showBanner((data.errors || ['error']).join('; '));
     }
@@ -659,6 +673,16 @@ function renderBanner(s) {
 function showBanner(msg) {
   document.getElementById('banner-msg').textContent = msg;
   document.getElementById('banner').style.display = 'flex';
+}
+// transient toast (informational; auto-hides) — separate from the error banner,
+// which SSE clears on the next snapshot
+let toastTimer = null;
+function showToast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.style.display = 'block';
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.style.display = 'none'; }, 6000);
 }
 document.getElementById('banner-close').addEventListener('click', () => {
   dismissedError = lastSnapshot ? lastSnapshot.last_error : null;
@@ -1054,10 +1078,10 @@ mod tests {
             session: session.clone(),
         });
         let tab = session.add_tab(sample_toc()).unwrap();
-        // global get → the full editable set
+        // global get → the full editable set (incl. device, the + source)
         let Json(v) = get_settings(State(state.clone()), Query(HashMap::new())).await.unwrap();
         assert!(v.get("encoder_name").is_some());
-        assert!(v.get("device").is_none(), "device is not web-editable");
+        assert!(v.get("device").is_some(), "device is web-editable (global)");
         // disc get → the rip-relevant subset (no device/workdir/terminal keys)
         let Json(v) = get_settings(
             State(state.clone()),
@@ -1066,6 +1090,10 @@ mod tests {
         .await
         .unwrap();
         assert!(v.get("encoder_name").is_some());
+        assert!(
+            v.get("device").is_none(),
+            "device stays global (not a per-disc option)"
+        );
         // global post → persists; an invalid value → 400
         let mut edits = HashMap::new();
         edits.insert("encoder_name".to_string(), "flac".to_string());
