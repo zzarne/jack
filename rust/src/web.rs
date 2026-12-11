@@ -1015,6 +1015,13 @@ tr.track-details > td { background: #1a1a1a; border-bottom: 1px solid #333;
               border-radius: .3rem; padding: .3rem .7rem; cursor: pointer; font: inherit;
               white-space: nowrap; }
 .lib-import-btn:hover, #btn-import-all:hover { border-color: #1d4d8f; background: #16202e; }
+/* untracked row preview (expanded by clicking the row) */
+.lib-preview-row > td { background: #161616; }
+.lib-preview { display: flex; gap: .8rem; align-items: flex-start; padding: .2rem 0 .5rem; }
+.lib-preview-art { width: 5rem; height: 5rem; object-fit: cover; border-radius: .3rem; }
+.lib-preview-info { display: flex; flex-direction: column; gap: .4rem; align-items: flex-start; }
+.lib-preview-dir { color: #9cf; font-size: .85rem; }
+.lib-preview-tags { color: #8b949e; font-size: .85rem; }
 #btn-import-all { background: #1d4d8f; color: #fff; border-color: #1d4d8f; }
 #btn-import-all:hover { background: #2a6bc4; border-color: #2a6bc4; }
 .lib-history-row { display: flex; justify-content: space-between; gap: .8rem; width: 100%;
@@ -1976,8 +1983,15 @@ function renderUntracked() {
   }
   for (const a of rows) {
     const tr = document.createElement('tr');
-    // clicking a row imports it (the row's primary action)
-    tr.addEventListener('click', () => importAlbums([a]));
+    // clicking a row toggles its preview (dir, cover, tags); importing only
+    // happens through an explicit Import button
+    const pv = document.createElement('tr');
+    pv.className = 'lib-preview-row';
+    pv.style.display = 'none';
+    const toggle = () => {
+      pv.style.display = pv.style.display === 'none' ? '' : 'none';
+    };
+    tr.addEventListener('click', toggle);
     for (const key of ['artist', 'album', 'year', 'genre']) {
       const td = document.createElement('td');
       td.textContent = a[key] || (key === 'year' || key === 'genre' ? '' : '\u2014');
@@ -1993,6 +2007,43 @@ function renderUntracked() {
     td.appendChild(btn);
     tr.appendChild(td);
     body.appendChild(tr);
+    // preview row: what the import will create — cover, dir, detected tags
+    const pd = document.createElement('td');
+    pd.colSpan = 5;
+    const wrap = document.createElement('div');
+    wrap.className = 'lib-preview';
+    if (a.cover) {
+      const img = document.createElement('img');
+      img.className = 'lib-preview-art';
+      img.src = '/api/library/art?dir=' + encodeURIComponent(a.dir);
+      img.alt = '';
+      wrap.appendChild(img);
+    }
+    const info = document.createElement('div');
+    info.className = 'lib-preview-info';
+    const dirEl = document.createElement('div');
+    dirEl.className = 'lib-preview-dir';
+    dirEl.textContent = a.dir;
+    info.appendChild(dirEl);
+    const tagsEl = document.createElement('div');
+    tagsEl.className = 'lib-preview-tags';
+    const tags = [a.artist, a.album, a.year, a.genre].filter(s => s);
+    tagsEl.textContent = tags.length
+      ? tags.join(' \u00b7 ')
+      : 'no tags \u2014 the dir name will be used';
+    info.appendChild(tagsEl);
+    const pbtn = document.createElement('button');
+    pbtn.className = 'lib-import-btn';
+    pbtn.type = 'button';
+    pbtn.textContent = 'Import';
+    pbtn.title = 'Import \u201c' + (a.album || a.dir) + '\u201d into the library';
+    pbtn.addEventListener('click', e => { e.stopPropagation(); importAlbums([a]); });
+    info.appendChild(pbtn);
+    wrap.appendChild(info);
+    pd.appendChild(wrap);
+    pv.appendChild(pd);
+    pv.addEventListener('click', toggle);
+    body.appendChild(pv);
   }
 }
 
@@ -2877,6 +2928,10 @@ mod tests {
         assert!(PAGE.contains("/api/library/import"));
         assert!(PAGE.contains("lib-import-btn"));
         assert!(PAGE.contains("btn-import-all"));
+        // clicking an untracked row expands a preview (dir/cover/tags) rather
+        // than importing; the import stays an explicit button action
+        assert!(PAGE.contains("lib-preview-row"));
+        assert!(PAGE.contains("lib-preview-dir"));
     }
 
     #[tokio::test]
