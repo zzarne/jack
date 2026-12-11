@@ -919,11 +919,14 @@ function render(s) {
   renderTui(s);
   renderBanner(s);
   // keep the artifact map fresh as tracks complete (drives the play/delete
-  // buttons): refetch once if a finished track has no artifact listed yet —
-  // guarded against re-entry, since loadArtifacts re-renders
+  // buttons): refetch once if a *finished stage's* artifact isn't listed yet.
+  // Checked per stage (not "the whole track is empty") so a track that moves
+  // from "has wav" to "has flac" — the ENC stage deletes the wav and creates
+  // the encoded file — also refreshes; otherwise the map would stick at the
+  // DAE-stage snapshot. Guarded against re-entry, since loadArtifacts re-renders.
   if (s.tracks && !artifactRefreshPending && s.tracks.some(t =>
-      (t.dae === 'done' || t.enc === 'done') &&
-      !artifactExists(t.number, 'enc') && !artifactExists(t.number, 'dae'))) {
+      (t.dae === 'done' && !artifactExists(t.number, 'dae')) ||
+      (t.enc === 'done' && !artifactExists(t.number, 'enc')))) {
     artifactRefreshPending = true;
     loadArtifacts(s.disc_id).finally(() => { artifactRefreshPending = false; });
   }
@@ -1510,6 +1513,13 @@ mod tests {
             )
         );
         assert!(PAGE.contains("artifactRefreshPending"));
+        // the refresh guard checks each *stage* independently, so a track that
+        // moves wav→flac (ENC deletes the wav, creates the encoded file) also
+        // refreshes — not just tracks with a wholly empty artifact map
+        assert!(
+            PAGE.contains("(t.dae === 'done' && !artifactExists(t.number, 'dae')) ||")
+                && PAGE.contains("(t.enc === 'done' && !artifactExists(t.number, 'enc'))")
+        );
         // per-artifact delete: buttons shown only when the artifact exists
         assert!(PAGE.contains("artifact-delete"));
         assert!(PAGE.contains("function deleteArtifact"));
