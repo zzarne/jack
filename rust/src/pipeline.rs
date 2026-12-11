@@ -996,12 +996,31 @@ impl<'a> Pipeline<'a> {
             let wait_rx = pending_start_rx.take();
             let (start_tx, next_start_rx) = oneshot::channel();
             set.spawn(async move {
+                // the snapshot emitter: updates the track's row in the shared
+                // live state and broadcasts it. Defined up front so even a
+                // gate-abort can report the aborted states.
+                let emit = {
+                    let status_tx = status_tx.clone();
+                    let shared = shared.clone();
+                    move |dae: DaeStatus, enc: EncStatus| {
+                        let snap = {
+                            let mut s = shared.lock().unwrap();
+                            if let Some(t) = s.tracks.iter_mut().find(|t| t.number == item.number) {
+                                t.dae = dae;
+                                t.enc = enc;
+                            }
+                            s.clone()
+                        };
+                        let _ = status_tx.send(snap);
+                    }
+                };
                 // TOC-ordered start gate: hold this track until the previous
                 // one has started (or abort — it is cancelled before it begins)
                 if let Some(mut rx) = wait_rx {
                     tokio::select! {
                         _ = &mut rx => {}
                         _ = wait_abort(abort_rx.clone()) => {
+                            emit(DaeStatus::Aborted, EncStatus::Aborted);
                             return Ok(TrackReport {
                                 number: item.number,
                                 name: item.name.clone(),
@@ -1034,25 +1053,15 @@ impl<'a> Pipeline<'a> {
                 let ev = |what: What, data: &str| {
                     ProgressEvent::new(TrackKey::Track(item.number), what, data)
                 };
-                let emit = {
-                    let status_tx = status_tx.clone();
-                    let shared = shared.clone();
-                    move |dae: DaeStatus, enc: EncStatus| {
-                        let snap = {
-                            let mut s = shared.lock().unwrap();
-                            if let Some(t) = s.tracks.iter_mut().find(|t| t.number == item.number) {
-                                t.dae = dae;
-                                t.enc = enc;
-                            }
-                            s.clone()
-                        };
-                        let _ = status_tx.send(snap);
-                    }
-                };
                 // DAE stage (skipped when already complete); raced against
                 // abort so a hard stop cancels the read promptly (the ripper
                 // child is kill_on_drop, so it is killed when the race is lost)
                 if report.dae != DaeStatus::Done {
+                    // in-progress: the track is being ripped (or is queued
+                    // for a ripper slot) — emit before the work so the UI
+                    // leaves `pending` while the rip runs
+                    report.dae = DaeStatus::Reading;
+                    emit(report.dae, report.enc);
                     let dae_result = tokio::select! {
                         r = async {
                             let _dae = dae_sem.acquire().await.expect("dae semaphore");
@@ -1130,12 +1139,16 @@ impl<'a> Pipeline<'a> {
                     && !opts.only_dae
                     && !otf
                 {
-                    report.enc = EncStatus::Encoding;
+                    // queued: the WAV is ready and waiting for an encoder slot
+                    report.enc = EncStatus::Queued;
                     emit(report.dae, report.enc);
-                    let _ = progress::append(&progress_path, &ev(What::Enc, "encoding"));
                     let enc_result = tokio::select! {
                         r = async {
                             let _enc = enc_sem.acquire().await.expect("enc semaphore");
+                            // encoding: the encoder slot is held (the ENC
+                            // stage only runs once the DAE is done)
+                            emit(DaeStatus::Done, EncStatus::Encoding);
+                            let _ = progress::append(&progress_path, &ev(What::Enc, "encoding"));
                             while loadavg().map_or(false, |l| l >= opts.max_load) {
                                 tokio::time::sleep(Duration::from_secs(1)).await;
                             }
@@ -2140,6 +2153,96 @@ mod tests {
                 row.parent_path.as_deref(),
                 Some("data.bin"),
                 "lineage source is the image (workdir-relative)"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn live_status_shows_in_progress_states() {
+        // minimal 2-track TOC; the encoder may or may not be installed, so
+        // the encode end state is done *or* failed — the test asserts the
+        // in-progress states are emitted in order per track:
+        // dae: pending → reading → done; enc: pending → queued → encoding
+        let toc_entry = |number: u32, start: u64| TocEntry {
+            number,
+            track_type: TrackType::Audio,
+            copy: true,
+            preemphasis: false,
+            channels: 2,
+            media: Media::Image,
+            image_name: Some("data.bin".into()),
+            image_offset: start,
+            start,
+            length: 150,
+            pregap: 0,
+            mcn: None,
+            isrc: None,
+        };
+        let toc = Toc {
+            entries: vec![toc_entry(1, 0), toc_entry(2, 150)],
+            end_pos: 300,
+        };
+        let dir = std::env::temp_dir().join("jackrs-live-status");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // deterministic raw CDDA image: 300 blocks × 2352 bytes
+        let raw: Vec<u8> = (0..300u64 * 2352).map(|i| ((i * 37) % 256) as u8).collect();
+        std::fs::write(dir.join("data.bin"), &raw).unwrap();
+
+        let mut opts = Options::default();
+        opts.encoder_name = "flac".into();
+        opts.from_image = Some(Some(dir.join("data.bin")));
+        opts.workdir = dir.clone();
+
+        let pipe = Pipeline::new(&toc, &opts, &dir);
+        let mut rx = pipe.subscribe();
+        let report = pipe.run().await.unwrap();
+        assert_eq!(report.tracks.len(), 2);
+        assert!(
+            report.tracks.iter().all(|t| t.dae == DaeStatus::Done),
+            "both tracks are ripped"
+        );
+
+        // drain the snapshots emitted during the run (FIFO, in send order)
+        let mut snaps = Vec::new();
+        while let Ok(s) = rx.try_recv() {
+            snaps.push(s);
+        }
+        assert!(!snaps.is_empty(), "the run emits snapshots");
+        for number in [1, 2] {
+            let first = |pred: fn(&TrackStatus) -> bool| {
+                snaps
+                    .iter()
+                    .position(|s| s.tracks.iter().any(|t| t.number == number && pred(t)))
+            };
+            let reading =
+                first(|t| t.dae == DaeStatus::Reading).expect("reading emitted while ripping");
+            let dae_done = first(|t| t.dae == DaeStatus::Done).expect("dae done emitted");
+            let queued = first(|t| t.enc == EncStatus::Queued).expect("queued emitted");
+            let encoding = first(|t| t.enc == EncStatus::Encoding).expect("encoding emitted");
+            assert!(
+                reading < dae_done,
+                "track {number}: reading precedes dae done"
+            );
+            assert!(
+                dae_done < queued,
+                "track {number}: dae done precedes queued"
+            );
+            assert!(
+                queued < encoding,
+                "track {number}: queued precedes encoding"
+            );
+        }
+        // the last snapshot is the final emit of the last-finishing track:
+        // by then every track has reached its end state
+        let last = snaps.last().unwrap();
+        for t in &last.tracks {
+            assert_eq!(
+                t.dae,
+                DaeStatus::Done,
+                "final state: track {} dae done",
+                t.number
             );
         }
         let _ = std::fs::remove_dir_all(&dir);

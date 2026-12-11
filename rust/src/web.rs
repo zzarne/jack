@@ -883,6 +883,7 @@ td, th { padding: .3rem .5rem; border-bottom: 1px solid #333; text-align: left; 
 .badge { padding: .1rem .5rem; border-radius: .6rem; font-size: .8rem; }
 .track-length { color: #8b949e; font-size: .85rem; white-space: nowrap; }
 .pending { background: #333; color: #999; }
+.queued { background: #24303c; color: #9cf; }
 .reading, .encoding { background: #7a5b00; color: #ffd75e; }
 .done { background: #1d4d1d; color: #7ee787; }
 .failed { background: #6e1f1f; color: #ff7b72; }
