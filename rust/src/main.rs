@@ -249,6 +249,30 @@ async fn terminal_mode(opts: Options) -> Result<()> {
         "db:      {} — artifact provenance (per disc/track)",
         db_path.display()
     );
+    // provenance: record the release (a library entry) — mirrors the serve
+    // mode's run_rip; `dir` is the album dir relative to the workdir root (so
+    // the library is movable), the metadata fields NULL until resolved.
+    {
+        let release = query_result.as_ref().map(|(r, _)| r);
+        let dir_rel = out_dir.strip_prefix(&opts.workdir).unwrap_or(&out_dir);
+        let dir = if dir_rel.as_os_str().is_empty() {
+            ".".to_string()
+        } else {
+            dir_rel.to_string_lossy().into_owned()
+        };
+        let rec = db::ReleaseRecord {
+            disc_id: ids.musicbrainz.clone(),
+            artist: release.map(|r| r.artist.clone()),
+            album: release.map(|r| r.album.clone()),
+            year: release.and_then(|r| r.year.clone()),
+            genre: release.and_then(|r| r.genre.clone()),
+            dir,
+            art_path: None,
+        };
+        if let Err(e) = database.upsert_release(&rec) {
+            eprintln!(" *warning* provenance db: {e}");
+        }
+    }
     let mut pipe = pipeline::Pipeline::new(&toc, &opts, &out_dir)
         .with_shared_art(art_shared.clone())
         .with_db(database);

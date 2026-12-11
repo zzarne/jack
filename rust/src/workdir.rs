@@ -108,6 +108,16 @@ fn collect_matches(dir: &Path, depth: u32, want: &str, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Find the album directory whose `jack.toc` parses to `disc_id` (a BFS up to
+/// `depth` levels below `workdir`). `None` when no match — the disc has no
+/// stored TOC under the workdir. Used by the Library to reopen a disc's rip
+/// tab from its stored TOC.
+pub fn find_dir_for_disc(workdir: &Path, disc_id: &str, depth: u32) -> Option<PathBuf> {
+    let mut matches = Vec::new();
+    collect_matches(workdir, depth, disc_id, &mut matches);
+    matches.into_iter().next()
+}
+
 /// Create the workdir (and its `jack.toc`) when nothing matching was found.
 fn create(toc: &Toc, opts: &Options) -> Result<Workdir, WorkdirError> {
     let base = &opts.workdir;

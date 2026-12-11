@@ -24,6 +24,7 @@
 
 use std::collections::HashMap;
 use std::net::{SocketAddr, ToSocketAddrs};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Router;
@@ -89,6 +90,8 @@ pub fn spawn(
         .route("/api/delete-artifact", post(post_delete_artifact))
         .route("/api/artifacts", get(get_artifacts))
         .route("/api/settings", get(get_settings).post(post_settings))
+        .route("/api/library", get(get_library))
+        .route("/api/library/art", get(get_library_art))
         .with_state(state);
     Ok(tokio::spawn(async move {
         eprintln!("web UI: http://{addr}");
@@ -117,13 +120,25 @@ async fn add_tab(
     State(state): State<Arc<WebState>>,
     body: Option<Json<Value>>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    // a {"device": …} body overrides the configured cdrom for this read
-    let device = body.and_then(|b| {
-        b.0.get("device")
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-    });
-    match state.session.add_new_tab(device).await {
+    // a {"device": …} body overrides the configured cdrom for this read; a
+    // {"disc_id": …} body (from the Library) opens that disc's tab instead of
+    // reading the drive
+    let (device, disc_id) = match &body {
+        Some(b) => (
+            b.0.get("device")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            b.0.get("disc_id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+        ),
+        None => (None, None),
+    };
+    let result = match disc_id {
+        Some(disc) => state.session.open_disc(&disc).await,
+        None => state.session.add_new_tab(device).await,
+    };
+    match result {
         Ok(tab) => Ok(Json(json!({
             "disc_id": tab.disc_id,
             "label": tab.label(),
@@ -216,6 +231,139 @@ async fn cover(
             b"no cover art".to_vec(),
         ),
     }
+}
+
+/// Library data: the recorded releases (metadata) joined with a workdir scan
+/// (which files still exist → live vs. gone; the images → a cover). Partitioned
+/// into `recent` (live, newest first, bounded to 20), `all` (live), and
+/// `history` (gone). `?refresh=1` forces a rescan of the workdir.
+async fn get_library(
+    State(state): State<Arc<WebState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let force = params
+        .get("refresh")
+        .map(|v| v == "1" || v == "true")
+        .unwrap_or(false);
+    let workdir = state.session.workdir();
+    let db = state.session.db().clone();
+    // the DB read + filesystem scan are blocking; keep them off the async runtime
+    let (releases, snap) = tokio::task::spawn_blocking(move || {
+        let releases = db.all_releases().map_err(|e| e.to_string())?;
+        let snap = crate::library::ScanCache::xdg().ensure(&workdir, force);
+        Ok::<(Vec<crate::db::ReleaseRow>, crate::library::ScanSnapshot), String>((releases, snap))
+    })
+    .await
+    .map_err(|e| internal_err(&e.to_string()))?
+    .map_err(|e| internal_err(&e))?;
+
+    let mut all: Vec<Value> = Vec::new();
+    let mut history: Vec<Value> = Vec::new();
+    for row in &releases {
+        let r = &row.record;
+        let live = crate::library::album_has_files(&snap, &r.dir);
+        let images = crate::library::album_images(&snap, &r.dir);
+        let cover = crate::library::pick_cover(&images)
+            .map(|_| format!("/api/library/art?disc={}", r.disc_id));
+        let entry = json!({
+            "disc_id": r.disc_id,
+            "artist": r.artist,
+            "album": r.album,
+            "year": r.year,
+            "genre": r.genre,
+            "dir": r.dir,
+            "last_changed": row.last_changed,
+            "cover": cover,
+        });
+        if live {
+            all.push(entry);
+        } else {
+            history.push(entry);
+        }
+    }
+    // recent = the live albums, newest rip first, bounded to ~20
+    all.sort_by(|a, b| {
+        b["last_changed"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(a["last_changed"].as_str().unwrap_or(""))
+    });
+    let recent: Vec<Value> = all.iter().take(20).cloned().collect();
+    Ok(Json(json!({
+        "scanned_at": snap.scanned_at,
+        "recent": recent,
+        "all": all,
+        "history": history,
+    })))
+}
+
+/// Serve a library album's cover image (resolved from the workdir scan via the
+/// [`crate::library::pick_cover`] rules), with its MIME type; 404 when the
+/// album has no cover image (the page shows a placeholder instead).
+async fn get_library_art(
+    State(state): State<Arc<WebState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let disc = match params.get("disc") {
+        Some(d) if !d.is_empty() => d.clone(),
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                [(axum::http::header::CONTENT_TYPE, "text/plain")],
+                b"a 'disc' query parameter is required".to_vec(),
+            );
+        }
+    };
+    let workdir = state.session.workdir();
+    let db = state.session.db().clone();
+    // resolve the disc's cover image (DB lookup + scan) off the async runtime
+    let resolved = tokio::task::spawn_blocking(move || -> Option<PathBuf> {
+        let row = db.release_for(&disc).ok().flatten()?;
+        let snap = crate::library::ScanCache::xdg().ensure(&workdir, false);
+        let images = crate::library::album_images(&snap, &row.record.dir);
+        let img = crate::library::pick_cover(&images)?;
+        Some(workdir.join(img))
+    })
+    .await
+    .ok()
+    .flatten();
+    match resolved.and_then(|p| std::fs::read(&p).ok().map(|data| (p, data))) {
+        Some((p, data)) => (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, image_mime(&p))],
+            data,
+        ),
+        None => (
+            StatusCode::NOT_FOUND,
+            [(axum::http::header::CONTENT_TYPE, "text/plain")],
+            b"no cover art".to_vec(),
+        ),
+    }
+}
+
+/// The MIME type for an image path (cover serving).
+fn image_mime(path: &std::path::Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("bmp") => "image/bmp",
+        Some("tif") | Some("tiff") => "image/tiff",
+        _ => "image/jpeg",
+    }
+}
+
+/// A 500 JSON error.
+fn internal_err(msg: &str) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "errors": [msg] })),
+    )
 }
 
 /// Rip control from the page: `{"action": "start"|"abort"|
@@ -585,11 +733,44 @@ tr.track-details > td { background: #1a1a1a; border-bottom: 1px solid #333;
 .details-meta { color: #ccc; word-break: break-all; }
 .details-sub { flex-basis: 100%; color: #777; font-size: .8rem; padding-left: .2rem; }
 .details-empty { color: #777; font-style: italic; }
+/* library tab */
+.lib-meta { color: #777; font-size: .8rem; margin: .3rem 0 .6rem; }
+.lib-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(9rem, 1fr));
+            gap: .8rem; }
+.lib-card { background: #1a1a1a; border: 1px solid #333; border-radius: .4rem;
+            padding: .5rem; cursor: pointer; text-align: center; font: inherit;
+            color: inherit; display: flex; flex-direction: column; gap: .4rem; }
+.lib-card:hover { border-color: #1d4d8f; background: #16202e; }
+.lib-art-wrap { aspect-ratio: 1; display: flex; align-items: center; justify-content: center;
+                background: #111; border-radius: .3rem; overflow: hidden; }
+.lib-art { width: 100%; height: 100%; object-fit: cover; display: block; }
+.lib-art-placeholder { font-size: 2.5rem; color: #444; }
+.lib-card-meta { display: flex; flex-direction: column; gap: .1rem; }
+.lib-artist { color: #9cf; font-size: .85rem; overflow: hidden; text-overflow: ellipsis;
+              white-space: nowrap; }
+.lib-album { color: #ccc; font-size: .8rem; overflow: hidden; text-overflow: ellipsis;
+             white-space: nowrap; }
+#lib-search { width: 100%; max-width: 24rem; padding: .35rem .5rem; margin-bottom: .6rem;
+              background: #111; color: #ddd; border: 1px solid #444; border-radius: .3rem;
+              font: inherit; }
+#lib-table th[data-sort] { cursor: pointer; user-select: none; }
+#lib-table th[data-sort]:hover { color: #9cf; }
+#lib-table tbody tr { cursor: pointer; }
+#lib-table tbody tr:hover { background: #16202e; }
+.lib-history-row { display: flex; justify-content: space-between; gap: .8rem; width: 100%;
+                   background: #1a1a1a; border: 1px solid #333; border-radius: .3rem;
+                   padding: .4rem .6rem; margin-bottom: .35rem; cursor: pointer;
+                   font: inherit; color: inherit; text-align: left; }
+.lib-history-row:hover { border-color: #1d4d8f; background: #16202e; }
+.lib-h-title { color: #ccc; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lib-h-disc { color: #777; font-size: .8rem; white-space: nowrap; }
+.lib-empty { color: #777; font-style: italic; padding: .6rem 0; }
 </style>
 </head>
 <body>
 <div id="tabbar">
-  <button class="tab active" id="tab-global" type="button">Global</button>
+  <button class="tab" id="tab-global" type="button">Global</button>
+  <button class="tab active" id="tab-library" type="button">Library</button>
   <button id="btn-add" type="button" title="Add a rip — reads the drive's TOC">+</button>
 </div>
 
@@ -638,6 +819,35 @@ tr.track-details > td { background: #1a1a1a; border-bottom: 1px solid #333;
   </div>
 </div>
 
+<div id="library-section">
+  <div class="topbar">
+    <div class="view-toggle" role="radiogroup" aria-label="library view" id="lib-view-toggle">
+      <button class="view-btn active" data-view="recent" type="button" role="radio" aria-checked="true">Recent</button>
+      <button class="view-btn" data-view="all" type="button" role="radio" aria-checked="false">All</button>
+      <button class="view-btn" data-view="history" type="button" role="radio" aria-checked="false">History</button>
+    </div>
+    <div class="controls">
+      <button id="btn-lib-refresh" type="button" title="Rescan the workdir">Refresh</button>
+    </div>
+  </div>
+  <div id="lib-scanned" class="lib-meta"></div>
+  <div id="lib-recent" class="lib-grid"></div>
+  <div id="lib-all" style="display:none">
+    <input id="lib-search" type="search" placeholder="Search artist or album…" aria-label="search the library">
+    <table id="lib-table">
+      <thead><tr>
+        <th data-sort="artist" title="sort by artist">Artist</th>
+        <th data-sort="album" title="sort by album">Album</th>
+        <th data-sort="year" title="sort by year">Year</th>
+        <th data-sort="genre" title="sort by genre">Genre</th>
+      </tr></thead>
+      <tbody id="lib-all-body"></tbody>
+    </table>
+  </div>
+  <div id="lib-history" style="display:none"></div>
+</div>
+
+<div id="settings-section" style="display:none">
 <h2>Settings</h2>
 <form id="settings-form">
   <label for="f-device" class="wide">device (cdrom drive or disc image; the + button reads this)</label>
@@ -691,10 +901,11 @@ tr.track-details > td { background: #1a1a1a; border-bottom: 1px solid #333;
     <span id="settings-status"></span>
   </div>
 </form>
+</div>
 
 <script>
 // --- state ---
-let selected = 'global';       // 'global' or a disc id
+let selected = 'library';      // 'library', 'global', or a disc id
 let tabs = [];                 // [{disc_id, state, label, track_count}]
 let eventSource = null;        // SSE for the selected disc tab
 let lastSnapshot = null;
@@ -704,6 +915,11 @@ const SPINNERS = ['|', '/', '-', '\\'];
 let artifactsByTrack = {}; // { track: { dae: <path|null>, enc: <path|null> } } — drives the delete buttons
 let currentTrack = null;   // { disc, track, name } loaded in the player
 let playQueue = [];        // [{number, name}] of the playing disc (for auto-advance)
+// --- library ---
+let libraryData = { recent: [], all: [], history: [], scanned_at: null };
+let libView = localStorage.getItem('jack-library-view') || 'recent';
+let libSort = { key: 'artist', dir: 1 };  // All-table sort (dir 1 = asc)
+let libQuery = '';                        // All-table search filter
 
 // inline SVG icons for the play button — font-independent (the ⏸/▶ unicode
 // glyphs fall back to an emoji font for some codepoints) and inherit currentColor
@@ -745,6 +961,7 @@ function renderTabBar() {
     btn.dataset.state = t.state;
   }
   document.getElementById('tab-global').classList.toggle('active', selected === 'global');
+  document.getElementById('tab-library').classList.toggle('active', selected === 'library');
   updateRipButton();
 }
 
@@ -752,12 +969,23 @@ function selectTab(tabId) {
   selected = tabId;
   renderTabBar();
   const ripSection = document.getElementById('rip-section');
-  if (tabId === 'global') {
+  const settingsSection = document.getElementById('settings-section');
+  const librarySection = document.getElementById('library-section');
+  librarySection.style.display = 'none';
+  settingsSection.style.display = 'none';
+  if (tabId === 'library') {
     ripSection.style.display = 'none';
+    librarySection.style.display = '';
+    if (eventSource) { eventSource.close(); eventSource = null; }
+    loadLibrary(false);
+  } else if (tabId === 'global') {
+    ripSection.style.display = 'none';
+    settingsSection.style.display = '';
     if (eventSource) { eventSource.close(); eventSource = null; }
     loadSettings(null);
   } else {
     ripSection.style.display = '';
+    settingsSection.style.display = '';
     loadSettings(tabId);
     loadRip(tabId);
   }
@@ -801,16 +1029,18 @@ function closeTab(disc) {
   fetch('/api/tabs/' + encodeURIComponent(disc), { method: 'DELETE' }).then(r => {
     if (r.ok) {
       tabs = tabs.filter(t => t.disc_id !== disc);
-      if (selected === disc) selected = tabs.length ? tabs[0].disc_id : 'global';
+      if (selected === disc) selected = tabs.length ? tabs[0].disc_id : 'library';
       renderTabBar();
       selectTab(selected);
     }
   }).catch(() => {});
 }
 
-// the tab bar's static buttons (Global, +) are not created by renderTabBar, so
-// wire their clicks here; the script runs after the tabbar markup, so they exist
+// the tab bar's static buttons (Global, Library, +) are not created by
+// renderTabBar, so wire their clicks here; the script runs after the tabbar
+// markup, so they exist
 document.getElementById('tab-global').addEventListener('click', () => selectTab('global'));
+document.getElementById('tab-library').addEventListener('click', () => selectTab('library'));
 document.getElementById('btn-add').addEventListener('click', () => addTab());
 
 // --- settings ---
@@ -1368,9 +1598,183 @@ function updateRipButton() {
   }
 }
 
+// --- library ---
+function loadLibrary(force) {
+  const url = '/api/library' + (force ? '?refresh=1' : '');
+  fetch(url).then(r => r.json()).then(data => {
+    libraryData = data;
+    renderLibrary();
+  }).catch(err => showBanner('library: ' + String(err)));
+}
+
+function selectLibView(view) {
+  libView = view;
+  localStorage.setItem('jack-library-view', view);
+  renderLibrary();
+}
+
+function renderLibrary() {
+  // radio-group state
+  document.querySelectorAll('#lib-view-toggle .view-btn').forEach(btn => {
+    const on = btn.dataset.view === libView;
+    btn.classList.toggle('active', on);
+    btn.setAttribute('aria-checked', on ? 'true' : 'false');
+  });
+  // show the selected view
+  document.getElementById('lib-recent').style.display = libView === 'recent' ? '' : 'none';
+  document.getElementById('lib-all').style.display = libView === 'all' ? '' : 'none';
+  document.getElementById('lib-history').style.display = libView === 'history' ? '' : 'none';
+  document.getElementById('lib-scanned').textContent =
+    libraryData.scanned_at ? 'scanned ' + libraryData.scanned_at : '';
+  if (libView === 'recent') renderRecent();
+  else if (libView === 'all') renderAll();
+  else renderHistory();
+}
+
+function renderRecent() {
+  const grid = document.getElementById('lib-recent');
+  grid.innerHTML = '';
+  const items = libraryData.recent || [];
+  if (!items.length) {
+    grid.innerHTML = '<div class="lib-empty">No albums yet — press + to rip a disc.</div>';
+    return;
+  }
+  for (const a of items) grid.appendChild(albumCard(a));
+}
+
+function renderAll() {
+  const body = document.getElementById('lib-all-body');
+  body.innerHTML = '';
+  let rows = libraryData.all || [];
+  if (libQuery) {
+    const q = libQuery.toLowerCase();
+    rows = rows.filter(a =>
+      (a.artist || '').toLowerCase().includes(q) ||
+      (a.album || '').toLowerCase().includes(q));
+  }
+  const k = libSort.key;
+  rows = rows.slice().sort((x, y) =>
+    (x[k] || '').localeCompare(y[k] || '', undefined, { numeric: true }) * libSort.dir);
+  if (!rows.length) {
+    body.innerHTML = '<tr><td colspan="4" class="lib-empty">No matching albums.</td></tr>';
+    return;
+  }
+  for (const a of rows) {
+    const tr = document.createElement('tr');
+    tr.addEventListener('click', () => openDiscFromLibrary(a.disc_id));
+    for (const key of ['artist', 'album', 'year', 'genre']) {
+      const td = document.createElement('td');
+      td.textContent = a[key] || (key === 'year' || key === 'genre' ? '' : '\u2014');
+      tr.appendChild(td);
+    }
+    body.appendChild(tr);
+  }
+}
+
+function renderHistory() {
+  const el = document.getElementById('lib-history');
+  el.innerHTML = '';
+  const items = libraryData.history || [];
+  if (!items.length) {
+    el.innerHTML = '<div class="lib-empty">No history — no albums with gone files.</div>';
+    return;
+  }
+  for (const a of items) {
+    const row = document.createElement('button');
+    row.className = 'lib-history-row';
+    row.type = 'button';
+    row.addEventListener('click', () => openDiscFromLibrary(a.disc_id));
+    const title = document.createElement('span');
+    title.className = 'lib-h-title';
+    title.textContent = (a.artist || 'Unknown artist') + ' \u2014 ' + (a.album || a.disc_id);
+    const disc = document.createElement('span');
+    disc.className = 'lib-h-disc';
+    disc.textContent = a.disc_id;
+    row.appendChild(title);
+    row.appendChild(disc);
+    el.appendChild(row);
+  }
+}
+
+function albumCard(a) {
+  const card = document.createElement('button');
+  card.className = 'lib-card';
+  card.type = 'button';
+  card.title = (a.artist || 'Unknown artist') + ' \u2014 ' + (a.album || a.disc_id);
+  card.addEventListener('click', () => openDiscFromLibrary(a.disc_id));
+  const wrap = document.createElement('div');
+  wrap.className = 'lib-art-wrap';
+  if (a.cover) {
+    const img = document.createElement('img');
+    img.className = 'lib-art';
+    img.loading = 'lazy';
+    img.alt = '';
+    img.src = a.cover;
+    // a missing/unreadable cover falls back to the placeholder
+    img.addEventListener('error', () => img.replaceWith(libPlaceholder()));
+    wrap.appendChild(img);
+  } else {
+    wrap.appendChild(libPlaceholder());
+  }
+  const meta = document.createElement('div');
+  meta.className = 'lib-card-meta';
+  const artist = document.createElement('div');
+  artist.className = 'lib-artist';
+  artist.textContent = a.artist || 'Unknown artist';
+  const album = document.createElement('div');
+  album.className = 'lib-album';
+  album.textContent = a.album || a.disc_id;
+  meta.appendChild(artist);
+  meta.appendChild(album);
+  card.appendChild(wrap);
+  card.appendChild(meta);
+  return card;
+}
+
+function libPlaceholder() {
+  const ph = document.createElement('div');
+  ph.className = 'lib-art-placeholder';
+  ph.textContent = '\u266a'; // musical note
+  return ph;
+}
+
+function openDiscFromLibrary(disc) {
+  fetch('/api/tabs', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ disc_id: disc }),
+  }).then(async r => {
+    const data = await r.json();
+    if (r.ok) {
+      await refreshTabs();
+      selectTab(data.disc_id);
+    } else {
+      showBanner((data.errors || ['error']).join('; '));
+    }
+  }).catch(err => showBanner(String(err)));
+}
+
+// library wiring: view radio group, refresh, search, sortable headers
+document.querySelectorAll('#lib-view-toggle .view-btn').forEach(btn => {
+  btn.addEventListener('click', () => selectLibView(btn.dataset.view));
+});
+document.getElementById('btn-lib-refresh').addEventListener('click', () => loadLibrary(true));
+document.getElementById('lib-search').addEventListener('input', e => {
+  libQuery = e.target.value;
+  renderAll();
+});
+document.querySelectorAll('#lib-table th[data-sort]').forEach(th => {
+  th.addEventListener('click', () => {
+    const k = th.dataset.sort;
+    if (libSort.key === k) libSort.dir *= -1;
+    else { libSort.key = k; libSort.dir = 1; }
+    renderAll();
+  });
+});
+
 // --- boot ---
 setView(viewMode); // restore the persisted view mode on load
-refreshTabs().then(() => selectTab('global'));
+refreshTabs().then(() => selectTab('library'));
 // keep the tab bar fresh while backgrounds run (fill / rip transitions)
 setInterval(refreshTabs, 2000);
 </script>
@@ -1425,14 +1829,16 @@ mod tests {
 
     #[test]
     fn page_has_tab_bar_and_add() {
-        // the tab bar (global + disc tabs) and the + (add) button are present
+        // the tab bar (global + library + disc tabs) and the + (add) button
         assert!(PAGE.contains("id=\"tabbar\""));
         assert!(PAGE.contains("id=\"tab-global\""));
+        assert!(PAGE.contains("id=\"tab-library\""));
         assert!(PAGE.contains("id=\"btn-add\""));
         // the static tab-bar buttons must be WIRED (a present-but-unwired button
         // is the exact bug this guards against): Global selects the global tab,
-        // + adds a disc tab
+        // Library selects the library tab, + adds a disc tab
         assert!(PAGE.contains("getElementById('tab-global').addEventListener('click'"));
+        assert!(PAGE.contains("getElementById('tab-library').addEventListener('click'"));
         assert!(PAGE.contains("getElementById('btn-add').addEventListener('click'"));
         // disc tabs carry a close (x) affordance
         assert!(PAGE.contains("tab-x"));
@@ -2039,6 +2445,93 @@ mod tests {
             Err((status, _)) => assert_eq!(status, StatusCode::BAD_REQUEST),
             Ok(_) => panic!("missing disc should be rejected"),
         }
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[test]
+    fn page_has_library_tab() {
+        // the Library tab sits right of Global and is the default selection
+        assert!(PAGE.contains("id=\"tab-library\""));
+        assert!(PAGE.contains("id=\"library-section\""));
+        // the view switcher is a 3-option radio group (Recent/All/History)
+        assert!(PAGE.contains("role=\"radiogroup\""));
+        assert!(PAGE.contains("data-view=\"recent\""));
+        assert!(PAGE.contains("data-view=\"all\""));
+        assert!(PAGE.contains("data-view=\"history\""));
+        // the view choice persists in the browser
+        assert!(PAGE.contains("jack-library-view"));
+        // library is the default tab on load
+        assert!(PAGE.contains("selectTab('library')"));
+        // the library data endpoint + the three view renderers + a card
+        assert!(PAGE.contains("/api/library"));
+        assert!(PAGE.contains("function renderRecent"));
+        assert!(PAGE.contains("function renderAll"));
+        assert!(PAGE.contains("function renderHistory"));
+        assert!(PAGE.contains("function albumCard"));
+    }
+
+    #[tokio::test]
+    async fn library_endpoint_partitions_recent_all_history() {
+        let (session, wd) = web_session("library_ep");
+        let state = Arc::new(WebState {
+            session: session.clone(),
+        });
+        // a live release (files on disk) and a gone release (no dir on disk)
+        session
+            .db()
+            .upsert_release(&crate::db::ReleaseRecord {
+                disc_id: "p1.LIVE".into(),
+                artist: Some("Live Artist".into()),
+                album: Some("Live Album".into()),
+                year: Some("2001".into()),
+                genre: Some("Electronic".into()),
+                dir: "Live Album".into(),
+                art_path: None,
+            })
+            .unwrap();
+        session
+            .db()
+            .upsert_release(&crate::db::ReleaseRecord {
+                disc_id: "p1.GONE".into(),
+                artist: Some("Gone Artist".into()),
+                album: Some("Gone Album".into()),
+                year: None,
+                genre: None,
+                dir: "Gone Album".into(),
+                art_path: None,
+            })
+            .unwrap();
+        // materialize the live album's dir + a cover image; the gone album
+        // has no dir on disk
+        std::fs::create_dir_all(wd.join("Live Album")).unwrap();
+        std::fs::write(wd.join("Live Album/01.Track.flac"), b"x").unwrap();
+        std::fs::write(wd.join("Live Album/cover.jpg"), b"x").unwrap();
+
+        // refresh=1 forces a rescan (deterministic regardless of cache state)
+        let Json(v) = get_library(
+            State(state),
+            Query([("refresh".to_string(), "1".to_string())].into()),
+        )
+        .await
+        .unwrap();
+        // live → recent + all; gone → history
+        let all = v["all"].as_array().unwrap();
+        let recent = v["recent"].as_array().unwrap();
+        let history = v["history"].as_array().unwrap();
+        assert_eq!(all.len(), 1, "only the live album is in `all`");
+        assert_eq!(all[0]["disc_id"], "p1.LIVE");
+        assert_eq!(all[0]["artist"], "Live Artist");
+        assert_eq!(all[0]["album"], "Live Album");
+        assert_eq!(recent.len(), 1);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0]["disc_id"], "p1.GONE");
+        // the live album resolves a cover (exactly one image → used)
+        assert!(
+            v["recent"][0]["cover"]
+                .as_str()
+                .unwrap()
+                .starts_with("/api/library/art?disc=")
+        );
         let _ = std::fs::remove_dir_all(&wd);
     }
 

@@ -56,6 +56,34 @@ pub struct ArtifactRow {
     pub parent_path: Option<String>,
 }
 
+/// A release (disc-level) to record for the library. `dir` is the album
+/// directory *relative to the workdir root* (so the library is movable); the
+/// metadata fields are `None` until MusicBrainz resolves them (a rip without a
+/// resolved release still gets a row, displayed by disc id).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReleaseRecord {
+    pub disc_id: String,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub year: Option<String>,
+    pub genre: Option<String>,
+    /// Album directory, workdir-relative (e.g. `Front 242 - Headhunter 2000`;
+    /// `.` for a flat layout where the workdir root is the album dir).
+    pub dir: String,
+    /// Workdir-relative cover-image path. Nullable groundwork — the library
+    /// resolves art from the workdir scan for now, so this stays `None`.
+    pub art_path: Option<String>,
+}
+
+/// A stored release row: the record plus the last-changed timestamp (bumped on
+/// every upsert, so "recent" orders by the latest rip of each disc).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReleaseRow {
+    #[serde(flatten)]
+    pub record: ReleaseRecord,
+    pub last_changed: String,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
     #[error("database error at {path}: {source}")]
@@ -130,7 +158,8 @@ impl Db {
         }
     }
 
-    /// Idempotent schema setup: WAL mode + the artifacts table + disc index.
+    /// Idempotent schema setup: WAL mode + the artifacts table + disc index +
+    /// the releases table (disc-level library metadata).
     fn migrate(&self) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
         conn.execute_batch(
@@ -150,7 +179,17 @@ impl Db {
                  parent_path  TEXT,
                  UNIQUE(disc_id, track_number, path)
              );
-             CREATE INDEX IF NOT EXISTS idx_artifacts_disc ON artifacts(disc_id);",
+             CREATE INDEX IF NOT EXISTS idx_artifacts_disc ON artifacts(disc_id);
+             CREATE TABLE IF NOT EXISTS releases (
+                 disc_id      TEXT PRIMARY KEY,
+                 artist       TEXT,
+                 album        TEXT,
+                 year         TEXT,
+                 genre        TEXT,
+                 dir          TEXT NOT NULL,
+                 art_path     TEXT,
+                 last_changed TEXT NOT NULL
+             );",
         )
         .map_err(|e| self.sqlite_err(e))?;
         Ok(())
@@ -322,6 +361,91 @@ impl Db {
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| self.sqlite_err(e))
     }
+
+    /// Insert or update a release (upsert keyed by disc id). The metadata
+    /// fields use `COALESCE`, so a re-rip whose metadata did not resolve
+    /// (`None`) keeps the last known values; `dir` and `last_changed` always
+    /// refresh (the layout and recency of this rip run). `art_path` is
+    /// `COALESCE` too (a `None` keeps an existing value).
+    pub fn upsert_release(&self, rec: &ReleaseRecord) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO releases
+                 (disc_id, artist, album, year, genre, dir, art_path, last_changed)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(disc_id) DO UPDATE SET
+                 artist       = COALESCE(excluded.artist, releases.artist),
+                 album        = COALESCE(excluded.album, releases.album),
+                 year         = COALESCE(excluded.year, releases.year),
+                 genre        = COALESCE(excluded.genre, releases.genre),
+                 dir          = excluded.dir,
+                 art_path     = COALESCE(excluded.art_path, releases.art_path),
+                 last_changed = excluded.last_changed",
+            params![
+                rec.disc_id,
+                rec.artist,
+                rec.album,
+                rec.year,
+                rec.genre,
+                rec.dir,
+                rec.art_path,
+                Db::now_rfc3339(),
+            ],
+        )
+        .map_err(|e| self.sqlite_err(e))?;
+        Ok(())
+    }
+
+    /// All releases, ordered by disc id (the library endpoint re-orders).
+    pub fn all_releases(&self) -> Result<Vec<ReleaseRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT disc_id, artist, album, year, genre, dir, art_path, last_changed
+                 FROM releases ORDER BY disc_id",
+            )
+            .map_err(|e| self.sqlite_err(e))?;
+        let rows = stmt
+            .query_map([], map_release_row)
+            .map_err(|e| self.sqlite_err(e))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| self.sqlite_err(e))
+    }
+
+    /// The release for one disc, if present.
+    pub fn release_for(&self, disc_id: &str) -> Result<Option<ReleaseRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT disc_id, artist, album, year, genre, dir, art_path, last_changed
+                 FROM releases WHERE disc_id = ?1",
+            )
+            .map_err(|e| self.sqlite_err(e))?;
+        let mut rows = stmt
+            .query_map(params![disc_id], map_release_row)
+            .map_err(|e| self.sqlite_err(e))?;
+        match rows.next() {
+            Some(r) => Ok(Some(r.map_err(|e| self.sqlite_err(e))?)),
+            None => Ok(None),
+        }
+    }
+}
+
+/// Map one `releases` row to a [`ReleaseRow`]. Shared by the list and
+/// single-disc queries (both select the same columns in the same order).
+fn map_release_row(r: &Row) -> rusqlite::Result<ReleaseRow> {
+    Ok(ReleaseRow {
+        record: ReleaseRecord {
+            disc_id: r.get(0)?,
+            artist: r.get(1)?,
+            album: r.get(2)?,
+            year: r.get(3)?,
+            genre: r.get(4)?,
+            dir: r.get(5)?,
+            art_path: r.get(6)?,
+        },
+        last_changed: r.get(7)?,
+    })
 }
 
 /// Map one `artifacts` row to an [`ArtifactRow`]. Shared by the per-disc and
@@ -584,5 +708,80 @@ mod tests {
         // both unset → ./jack/jack.db
         let p = Db::data_path_from(None, None);
         assert_eq!(p, PathBuf::from("./jack/jack.db"));
+    }
+
+    fn rel(disc: &str, artist: Option<&str>, album: Option<&str>, dir: &str) -> ReleaseRecord {
+        ReleaseRecord {
+            disc_id: disc.into(),
+            artist: artist.map(Into::into),
+            album: album.map(Into::into),
+            year: None,
+            genre: None,
+            dir: dir.into(),
+            art_path: None,
+        }
+    }
+
+    #[test]
+    fn upsert_release_round_trip() {
+        let (db, dir) = temp_db("release_round_trip");
+        db.upsert_release(&rel(
+            "p1.D",
+            Some("Front 242"),
+            Some("Headhunter"),
+            "Front 242 - Headhunter",
+        ))
+        .unwrap();
+        let all = db.all_releases().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].record.disc_id, "p1.D");
+        assert_eq!(all[0].record.artist.as_deref(), Some("Front 242"));
+        assert_eq!(all[0].record.album.as_deref(), Some("Headhunter"));
+        assert_eq!(all[0].record.dir, "Front 242 - Headhunter");
+        assert!(all[0].last_changed.contains('T'));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upsert_release_is_keyed_by_disc_and_preserves_metadata() {
+        let (db, dir) = temp_db("release_upsert");
+        db.upsert_release(&rel(
+            "p1.D",
+            Some("Artist"),
+            Some("Album"),
+            "Artist - Album",
+        ))
+        .unwrap();
+        // re-rip with metadata unresolved (None): the row is updated, the
+        // known metadata is kept (COALESCE), the dir + timestamp refresh
+        db.upsert_release(&rel("p1.D", None, None, "Artist - Album (re-rip)"))
+            .unwrap();
+        let all = db.all_releases().unwrap();
+        assert_eq!(all.len(), 1, "upsert by disc id, no duplicate");
+        assert_eq!(
+            all[0].record.artist.as_deref(),
+            Some("Artist"),
+            "metadata preserved"
+        );
+        assert_eq!(all[0].record.album.as_deref(), Some("Album"));
+        assert_eq!(
+            all[0].record.dir, "Artist - Album (re-rip)",
+            "dir refreshes"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn release_for_finds_one_disc() {
+        let (db, dir) = temp_db("release_for");
+        db.upsert_release(&rel("p1.A", Some("A"), Some("Album A"), "A - Album A"))
+            .unwrap();
+        db.upsert_release(&rel("p1.B", Some("B"), Some("Album B"), "B - Album B"))
+            .unwrap();
+        let a = db.release_for("p1.A").unwrap().unwrap();
+        assert_eq!(a.record.disc_id, "p1.A");
+        assert_eq!(a.record.album.as_deref(), Some("Album A"));
+        assert!(db.release_for("p1.MISSING").unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -262,6 +262,24 @@ impl SessionManager {
         &self.db
     }
 
+    /// The configured workdir (the library root the Library scans).
+    pub fn workdir(&self) -> PathBuf {
+        self.global.lock().unwrap().workdir.clone()
+    }
+
+    /// Resolve a stored artifact path against the workdir root. Artifact paths
+    /// are recorded workdir-relative (so the library is movable); filesystem
+    /// operations resolve them here. An already-absolute path (a legacy row) is
+    /// returned as-is.
+    fn resolve_artifact_path(&self, path: &str) -> PathBuf {
+        let p = PathBuf::from(path);
+        if p.is_absolute() {
+            p
+        } else {
+            self.workdir().join(p)
+        }
+    }
+
     /// Add a tab for the disc in `toc`. Dedups by disc id: if a tab for this
     /// disc already exists, returns it (the UI selects it); otherwise creates
     /// one (seeded from the global config) and kicks off the fill stage.
@@ -365,6 +383,39 @@ impl SessionManager {
             opts.from_tocfile = None;
         }
         Ok(tab)
+    }
+
+    /// Open a rip tab for `disc_id` (from the Library). Selects the existing
+    /// tab when it is already open; otherwise reopens the disc from its stored
+    /// `jack.toc` (found under the workdir). With no stored TOC, falls back to
+    /// reading the drive (the `+` button's source), so a click always yields a
+    /// tab.
+    pub async fn open_disc(&self, disc_id: &str) -> Result<Arc<RipTab>, SessionError> {
+        if let Ok(tab) = self.find(disc_id) {
+            return Ok(tab);
+        }
+        let (root, scan_dirs) = {
+            let opts = self.global.lock().unwrap();
+            (opts.workdir.clone(), opts.scan_dirs)
+        };
+        let disc = disc_id.to_string();
+        let found = tokio::task::spawn_blocking(move || {
+            workdir::find_dir_for_disc(&root, &disc, scan_dirs.max(2))
+        })
+        .await
+        .map_err(|e| SessionError::Toc(e.to_string()))?;
+        match found {
+            Some(dir) => {
+                let toc = tokio::task::spawn_blocking(move || {
+                    toc::parse_cdrdao_toc(&dir.join(workdir::TOC_FILE))
+                })
+                .await
+                .map_err(|e| SessionError::Toc(e.to_string()))?
+                .map_err(|e| SessionError::Toc(e.to_string()))?;
+                self.add_tab(toc)
+            }
+            None => self.add_new_tab(None).await,
+        }
     }
 
     /// Wait until the tab's fill stage is done (its state leaves `Filling`), so
@@ -575,7 +626,8 @@ impl SessionManager {
             .rev()
             .find(|r| r.artifact != "wav")
             .or_else(|| live.iter().rev().find(|r| r.artifact == "wav"));
-        Ok(pick.map(|r| PathBuf::from(&r.path)))
+        // the path is workdir-relative; resolve it so the caller can serve it
+        Ok(pick.map(|r| self.resolve_artifact_path(&r.path)))
     }
 
     /// Delete one of a track's artifacts: remove the file from disk and mark it
@@ -602,12 +654,15 @@ impl SessionManager {
             }
         });
         if let Some(r) = pick {
-            // remove the file (a missing file is fine — the DB mark is the point)
-            match std::fs::remove_file(&r.path) {
+            // remove the file (a missing file is fine — the DB mark is the point);
+            // the stored path is workdir-relative, so resolve it against the root
+            let file = self.resolve_artifact_path(&r.path);
+            match std::fs::remove_file(&file) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(SessionError::Db(format!("remove {}: {e}", r.path))),
             }
+            // the DB mark uses the stored (relative) path, matching the row
             self.db
                 .mark_deleted(disc_id, track, &r.path)
                 .map_err(|e| SessionError::Db(e.to_string()))?;
@@ -843,6 +898,32 @@ async fn run_rip(
     } else {
         wd.path.clone()
     };
+    // provenance: record the release (a library entry) — one cheap write per
+    // disc. `dir` is the album dir relative to the workdir root (so the library
+    // is movable); the metadata fields are NULL until MusicBrainz resolves
+    // them. Also invalidate the library scan cache so the next Library load
+    // rescans (this rip is changing the workdir's files).
+    {
+        let dir_rel = out_dir.strip_prefix(&opts.workdir).unwrap_or(&out_dir);
+        let dir = if dir_rel.as_os_str().is_empty() {
+            ".".to_string()
+        } else {
+            dir_rel.to_string_lossy().into_owned()
+        };
+        let rec = crate::db::ReleaseRecord {
+            disc_id: ids.musicbrainz.clone(),
+            artist: release.as_ref().map(|r| r.artist.clone()),
+            album: release.as_ref().map(|r| r.album.clone()),
+            year: release.as_ref().and_then(|r| r.year.clone()),
+            genre: release.as_ref().and_then(|r| r.genre.clone()),
+            dir,
+            art_path: None,
+        };
+        if let Err(e) = db.upsert_release(&rec) {
+            eprintln!(" *warning* provenance db: {e}");
+        }
+        crate::library::ScanCache::xdg().invalidate(&opts.workdir);
+    }
     // alongside-the-tracks artifacts (the original's layout)
     if opts.artifacts_with_tracks
         && let Some(result) = &query_result

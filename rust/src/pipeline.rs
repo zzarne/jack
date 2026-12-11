@@ -1084,6 +1084,7 @@ impl<'a> Pipeline<'a> {
                                 .to_string();
                                 db_record_artifact(
                                     &db,
+                                    &opts.workdir,
                                     &disc_id,
                                     item.number,
                                     spec.ext.trim_start_matches('.'),
@@ -1096,6 +1097,7 @@ impl<'a> Pipeline<'a> {
                             } else {
                                 db_record_artifact(
                                     &db,
+                                    &opts.workdir,
                                     &disc_id,
                                     item.number,
                                     "wav",
@@ -1157,6 +1159,7 @@ impl<'a> Pipeline<'a> {
                             .to_string();
                             db_record_artifact(
                                 &db,
+                                &opts.workdir,
                                 &disc_id,
                                 item.number,
                                 spec.ext.trim_start_matches('.'),
@@ -1167,7 +1170,8 @@ impl<'a> Pipeline<'a> {
                             )
                             .await;
                             if !opts.keep_wavs {
-                                db_mark_deleted(&db, &disc_id, item.number, &wav).await;
+                                db_mark_deleted(&db, &opts.workdir, &disc_id, item.number, &wav)
+                                    .await;
                                 let _ = tokio::fs::remove_file(&wav).await;
                             }
                         }
@@ -1226,6 +1230,7 @@ impl<'a> Pipeline<'a> {
                             let encoded_working = item.encoded_path(&workdir, spec.ext);
                             db_rename_artifact(
                                 &db,
+                                &opts.workdir,
                                 &disc_id,
                                 item.number,
                                 &encoded_working,
@@ -1240,6 +1245,7 @@ impl<'a> Pipeline<'a> {
                             let wav_working = item.wav_path(&workdir);
                             db_rename_artifact(
                                 &db,
+                                &opts.workdir,
                                 &disc_id,
                                 item.number,
                                 &wav_working,
@@ -1300,6 +1306,7 @@ impl<'a> Pipeline<'a> {
 /// encoder's extension); `parent` is the derivation source (lineage).
 async fn db_record_artifact(
     db: &Option<Arc<Db>>,
+    root: &Path,
     disc_id: &str,
     track: u32,
     artifact: &str,
@@ -1311,10 +1318,13 @@ async fn db_record_artifact(
     let Some(db) = db.clone() else { return };
     let disc_id = disc_id.to_string();
     let artifact = artifact.to_string();
-    let path = path.to_string_lossy().into_owned();
-    let parent = parent.to_string();
+    // store workdir-relative paths (so the library is movable); the checksum
+    // is still computed from the absolute path.
+    let abs = path.to_path_buf();
+    let path = rel_path(root, path);
+    let parent = rel_path(root, Path::new(parent));
     let _ = tokio::task::spawn_blocking(move || {
-        let checksum = crate::db::sha256_file(std::path::Path::new(&path)).ok();
+        let checksum = crate::db::sha256_file(&abs).ok();
         let rec = ArtifactRecord {
             disc_id,
             track_number: track,
@@ -1333,11 +1343,25 @@ async fn db_record_artifact(
     .await;
 }
 
+/// A path relative to `root` when under it (else the path as-is), as a String.
+fn rel_path(root: &Path, p: &Path) -> String {
+    p.strip_prefix(root)
+        .unwrap_or(p)
+        .to_string_lossy()
+        .into_owned()
+}
+
 /// Mark an artifact deleted in the provenance DB (best-effort).
-async fn db_mark_deleted(db: &Option<Arc<Db>>, disc_id: &str, track: u32, path: &Path) {
+async fn db_mark_deleted(
+    db: &Option<Arc<Db>>,
+    root: &Path,
+    disc_id: &str,
+    track: u32,
+    path: &Path,
+) {
     let Some(db) = db.clone() else { return };
     let disc_id = disc_id.to_string();
-    let path = path.to_string_lossy().into_owned();
+    let path = rel_path(root, path);
     let _ = tokio::task::spawn_blocking(move || {
         if let Err(e) = db.mark_deleted(&disc_id, track, &path) {
             eprintln!(" *warning* provenance db: {e}");
@@ -1350,6 +1374,7 @@ async fn db_mark_deleted(db: &Option<Arc<Db>>, disc_id: &str, track: u32, path: 
 /// at finalize when the working name is renamed to its templated home.
 async fn db_rename_artifact(
     db: &Option<Arc<Db>>,
+    root: &Path,
     disc_id: &str,
     track: u32,
     old: &Path,
@@ -1357,8 +1382,8 @@ async fn db_rename_artifact(
 ) {
     let Some(db) = db.clone() else { return };
     let disc_id = disc_id.to_string();
-    let old = old.to_string_lossy().into_owned();
-    let new = new.to_string_lossy().into_owned();
+    let old = rel_path(root, old);
+    let new = rel_path(root, new);
     let _ = tokio::task::spawn_blocking(move || {
         if let Err(e) = db.rename_artifact(&disc_id, track, &old, &new) {
             eprintln!(" *warning* provenance db: {e}");
@@ -2108,11 +2133,13 @@ mod tests {
             assert_eq!(row.encoder, None, "the raw WAV has no encoder");
             assert!(row.checksum.is_some(), "the checksum is recorded");
             assert!(row.path.ends_with(".wav"), "path is a wav: {}", row.path);
-            // lineage: derived from the image source
+            // lineage: derived from the image source, stored workdir-relative
+            // (the image sits at the workdir root here, so the source is the
+            // bare filename; an external source would stay absolute)
             assert_eq!(
                 row.parent_path.as_deref(),
-                Some(dir.join("data.bin").to_str().unwrap()),
-                "lineage source is the image"
+                Some("data.bin"),
+                "lineage source is the image (workdir-relative)"
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
