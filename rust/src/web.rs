@@ -634,6 +634,11 @@ document.getElementById('settings-form').addEventListener('submit', async e => {
 function loadRip(disc) {
   if (eventSource) { eventSource.close(); eventSource = null; }
   lastSnapshot = null;
+  // reset the view first: a fresh tab is 'filling' with no snapshot yet, and
+  // without this the previous tab's tracks/header would linger on screen
+  document.getElementById('tracks').innerHTML = '';
+  document.getElementById('hdr').textContent = 'jack';
+  document.getElementById('sum').textContent = '';
   // render current state immediately (the rip may have started/finished before)
   fetch('/api/status?disc=' + encodeURIComponent(disc)).then(r => r.json()).then(s => {
     if (s && s.tracks) render(s);

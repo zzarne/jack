@@ -40,8 +40,9 @@ use crate::albumart::{self, AlbumArt, FetchedArt};
 use crate::config::{Options, RcEntry};
 use crate::discid;
 use crate::metadata::{self, MetadataResult};
-use crate::pipeline::{Control, Pipeline, StatusSnapshot};
+use crate::pipeline::{Control, Pipeline, StatusSnapshot, TrackStatus, track_meta};
 use crate::toc::{self, Toc};
+use crate::todo;
 use crate::workdir;
 
 /// The editable ripping/encoding settings exposed by the web UI (rc keys).
@@ -566,8 +567,61 @@ impl SessionManager {
             *tab.query_result.lock().unwrap() = Some(result);
             *tab.art_files.lock().unwrap() = art_files;
         }
+        // emit an initial snapshot so the UI can render this tab (tracks, disc
+        // id, release) before its rip starts — otherwise /api/status stays null
+        // until the pipeline runs and the page keeps showing the previous tab
+        Self::emit_initial_snapshot(&tab);
         // fill done: ready to start (even if the query found nothing)
         *tab.state.lock().unwrap() = RipState::Ready;
+    }
+
+    /// Build and emit the tab's first status snapshot (before its rip runs) so
+    /// the web UI can render tracks, disc id and release right away. The
+    /// workdir here is a placeholder (the root) — the rip finalizes the album
+    /// dir and emits an updated snapshot.
+    fn emit_initial_snapshot(tab: &RipTab) {
+        let (track_spec, workdir) = {
+            let opts = tab.opts.lock().unwrap();
+            (opts.tracks.clone(), opts.workdir.clone())
+        };
+        // best-effort: a bad --tracks spec just skips the initial snapshot
+        let Ok(items) = todo::build_todo(&tab.toc, track_spec.as_deref()) else {
+            return;
+        };
+        let release = tab
+            .query_result
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|r| r.releases.first().cloned());
+        let disc_id = tab.disc_id.clone();
+        let tracks = items
+            .iter()
+            .map(|i| {
+                // resolved track title when a release is known, else the
+                // pre-metadata working stem
+                let title = track_meta(release.as_ref(), i.number, &disc_id).title;
+                TrackStatus {
+                    number: i.number,
+                    name: if title.is_empty() {
+                        i.name.clone()
+                    } else {
+                        title
+                    },
+                    dae: i.dae,
+                    enc: i.enc,
+                    path: None,
+                }
+            })
+            .collect();
+        let snap = StatusSnapshot {
+            workdir,
+            disc_id,
+            release,
+            tracks,
+            last_error: None,
+        };
+        let _ = tab.status_tx.send(snap);
     }
 }
 
@@ -737,6 +791,33 @@ mod tests {
         let tab = session.add_tab(sample_toc()).unwrap();
         let opts = tab.opts.lock().unwrap();
         assert_eq!(opts.encoder_name, "flac", "tab opts seed from the global");
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
+    async fn emit_initial_snapshot_renders_tab_before_rip() {
+        let wd = temp_workdir("emit-snap");
+        let mut opts = Options::default();
+        opts.workdir = wd.clone();
+        // a tab before its metadata query runs: the initial snapshot must still
+        // carry the track list + disc id, so the web UI can render it (instead
+        // of the previously-selected tab) before the rip starts
+        let tab = RipTab::new(sample_toc(), opts);
+        let disc_id = tab.disc_id.clone();
+        let mut rx = tab.status_tx.subscribe();
+        SessionManager::emit_initial_snapshot(&tab);
+        let snap = rx.recv().await.expect("emit_initial_snapshot sends a snapshot");
+        assert_eq!(snap.tracks.len(), 3, "one TrackStatus per audio track");
+        assert_eq!(snap.disc_id, disc_id);
+        assert_eq!(
+            snap.workdir, wd,
+            "workdir placeholder is the root until the rip finalizes the album dir"
+        );
+        assert!(snap.release.is_none(), "no release before the metadata query");
+        assert_eq!(
+            snap.tracks[0].name, "track_01",
+            "generic working-stem names without a release"
+        );
         let _ = std::fs::remove_dir_all(&wd);
     }
 
