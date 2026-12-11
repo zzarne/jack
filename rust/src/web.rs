@@ -591,6 +591,7 @@ async fn get_track_details(
 async fn get_track_audio(
     State(state): State<Arc<WebState>>,
     Query(params): Query<HashMap<String, String>>,
+    headers: axum::http::HeaderMap,
 ) -> axum::response::Response {
     let json_err =
         |code: StatusCode, msg: String| (code, Json(json!({ "errors": [msg] }))).into_response();
@@ -613,23 +614,121 @@ async fn get_track_audio(
         }
     };
     match state.session.track_audio_path(disc, track) {
-        Ok(Some(path)) => match tokio::fs::read(&path).await {
-            Ok(bytes) => (
-                StatusCode::OK,
-                [(axum::http::header::CONTENT_TYPE, audio_mime(&path))],
-                bytes,
+        Ok(Some(path)) => {
+            use axum::http::header::{self, HeaderValue};
+            use tokio::io::{AsyncReadExt, AsyncSeekExt};
+            let mut file = match tokio::fs::File::open(&path).await {
+                Ok(f) => f,
+                Err(_) => {
+                    return json_err(
+                        StatusCode::NOT_FOUND,
+                        format!("cannot read the audio file for track {track}"),
+                    );
+                }
+            };
+            let size = match file.metadata().await {
+                Ok(m) => m.len(),
+                Err(_) => {
+                    return json_err(
+                        StatusCode::NOT_FOUND,
+                        format!("cannot read the audio file for track {track}"),
+                    );
+                }
+            };
+            // Honor an optional single `Range: bytes=…` header so the player
+            // can seek; resolve suffix/open forms against the known size.
+            let range = headers
+                .get(header::RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|h| resolve_range(h, size));
+            let (start, end, partial) = match range {
+                Some((s, e)) if s < size => (s, e.max(s).min(size - 1), true),
+                // the requested range starts past the end of the file
+                Some(_) => {
+                    return (
+                        StatusCode::RANGE_NOT_SATISFIABLE,
+                        [
+                            (header::CONTENT_RANGE, format!("bytes */{size}")),
+                            (header::ACCEPT_RANGES, "bytes".to_string()),
+                        ],
+                        (),
+                    )
+                        .into_response();
+                }
+                None => (0, size.saturating_sub(1), false),
+            };
+            let mut buf = vec![0u8; (end - start + 1).min(size) as usize];
+            let seeked = if start > 0 {
+                file.seek(std::io::SeekFrom::Start(start)).await.is_ok()
+            } else {
+                true
+            };
+            if !seeked || file.read_exact(&mut buf).await.is_err() {
+                return json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("cannot read the audio file for track {track}"),
+                );
+            }
+            let mut resp = (
+                if partial {
+                    StatusCode::PARTIAL_CONTENT
+                } else {
+                    StatusCode::OK
+                },
+                [
+                    (header::CONTENT_TYPE, audio_mime(&path)),
+                    (header::ACCEPT_RANGES, "bytes"),
+                ],
+                buf,
             )
-                .into_response(),
-            Err(_) => json_err(
-                StatusCode::NOT_FOUND,
-                format!("cannot read the audio file for track {track}"),
-            ),
-        },
+                .into_response();
+            if partial {
+                if let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{end}/{size}")) {
+                    resp.headers_mut().insert(header::CONTENT_RANGE, v);
+                }
+            }
+            resp
+        }
         Ok(None) => json_err(
             StatusCode::NOT_FOUND,
             "this track has no playable artifact yet".to_string(),
         ),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// Resolve a single `Range: bytes=…` spec against a known file size into an
+/// inclusive `(start, end)` byte pair. Supports `bytes=S-E`, `bytes=S-`, and
+/// `bytes=-E`; only the first range of a multi-range header is honored. `None`
+/// when the spec is missing or unparseable (the caller then serves the whole
+/// file).
+fn resolve_range(header: &str, size: u64) -> Option<(u64, u64)> {
+    let spec = header.strip_prefix("bytes=")?.trim();
+    let spec = spec.split(',').next()?.trim();
+    let (s, e) = spec.split_once('-')?;
+    let s = s.trim();
+    let e = e.trim();
+    match (s, e) {
+        ("", "") => None,
+        ("", ee) => {
+            // bytes=-E → the last E bytes
+            let n: u64 = ee.parse().ok()?;
+            if n == 0 {
+                return Some((0, size.saturating_sub(1)));
+            }
+            Some((size.saturating_sub(n), size.saturating_sub(1)))
+        }
+        (ss, "") => {
+            // bytes=S- → from S to the end
+            let start: u64 = ss.parse().ok()?;
+            Some((start, size.saturating_sub(1)))
+        }
+        (ss, ee) => {
+            // bytes=S-E
+            let start: u64 = ss.parse().ok()?;
+            let end: u64 = ee.parse().ok()?;
+            Some((start, end))
+        }
     }
 }
 
@@ -2552,7 +2651,8 @@ mod tests {
                 parent_path: Some(wd.join("t1.wav").to_string_lossy().into_owned()),
             })
             .unwrap();
-        // GET /api/track-audio?disc=…&track=1 → 200 + audio/flac
+        // GET /api/track-audio?disc=…&track=1 (no Range) → 200 + audio/flac,
+        // advertising byte-range support so the player can seek
         let resp = get_track_audio(
             State(state.clone()),
             Query(
@@ -2562,6 +2662,7 @@ mod tests {
                 ]
                 .into(),
             ),
+            axum::http::HeaderMap::new(),
         )
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -2572,10 +2673,46 @@ mod tests {
                 .unwrap_or(""),
             "audio/flac"
         );
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::ACCEPT_RANGES)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or(""),
+            "bytes"
+        );
+        // a Range request → 206 with the requested slice + Content-Range
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::RANGE,
+            axum::http::HeaderValue::from_str("bytes=0-3").unwrap(),
+        );
+        let resp = get_track_audio(
+            State(state.clone()),
+            Query(
+                [
+                    ("disc".to_string(), disc.clone()),
+                    ("track".to_string(), "1".to_string()),
+                ]
+                .into(),
+            ),
+            headers,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or(""),
+            "bytes 0-3/15"
+        );
+        let body = axum::body::to_bytes(resp.into_body(), 64).await.unwrap();
+        assert_eq!(&body[..], &b"fake"[..]);
         // missing disc → 400
         let resp = get_track_audio(
             State(state.clone()),
             Query([("track".to_string(), "1".to_string())].into()),
+            axum::http::HeaderMap::new(),
         )
         .await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -2589,6 +2726,7 @@ mod tests {
                 ]
                 .into(),
             ),
+            axum::http::HeaderMap::new(),
         )
         .await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
