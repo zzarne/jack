@@ -19,6 +19,7 @@ use jack_rs::{
     albumart,
     cdtime::CDTime,
     config::{self, Options},
+    db,
     discid,
     metadata,
     pipeline,
@@ -91,7 +92,18 @@ async fn serve_mode(opts: Options, rc_path: PathBuf) -> Result<()> {
         cache.dir().display()
     );
 
-    let session = Arc::new(SessionManager::new(opts.clone(), rc_path));
+    // provenance database: where each disc/track's artifacts are recorded
+    let db_path = db::Db::default_path();
+    let database = Arc::new(
+        db::Db::open(&db_path)
+            .map_err(|e| anyhow::anyhow!("provenance db {}: {e}", db_path.display()))?,
+    );
+    println!(
+        "db:      {} — artifact provenance (per disc/track)",
+        db_path.display()
+    );
+
+    let session = Arc::new(SessionManager::new(opts.clone(), rc_path, database));
     let addr = web::parse_serve_addr(opts.serve.as_deref().unwrap())?;
     web::spawn(addr, session.clone())?;
 
@@ -226,8 +238,19 @@ async fn terminal_mode(opts: Options) -> Result<()> {
     // shared cover-art state: the pipeline embeds it into tracks and the web
     // UI serves it at GET /cover; a runtime art refresh updates it in place
     let art_shared = Arc::new(std::sync::Mutex::new(None));
+    // provenance database: where each disc/track's artifacts are recorded
+    let db_path = db::Db::default_path();
+    let database = Arc::new(
+        db::Db::open(&db_path)
+            .map_err(|e| anyhow::anyhow!("provenance db {}: {e}", db_path.display()))?,
+    );
+    println!(
+        "db:      {} — artifact provenance (per disc/track)",
+        db_path.display()
+    );
     let mut pipe = pipeline::Pipeline::new(&toc, &opts, &out_dir)
-        .with_shared_art(art_shared.clone());
+        .with_shared_art(art_shared.clone())
+        .with_db(database);
     if let Some((release, result)) = &query_result {
         pipe = pipe.with_release(release.clone());
         // embed the first fetched file (CAA preferred, as the original does)

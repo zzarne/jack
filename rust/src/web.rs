@@ -940,6 +940,7 @@ mod tests {
     // from `super::*`; only these need importing:
     use std::path::PathBuf;
     use crate::config::Options;
+    use crate::db::Db;
     use crate::session::RipState;
     use crate::toc::Toc;
 
@@ -951,8 +952,9 @@ mod tests {
         let mut opts = Options::default();
         opts.workdir = wd.clone();
         opts.search = vec![wd.display().to_string()];
+        let db = Arc::new(Db::open(&wd.join("jack.db")).unwrap());
         (
-            Arc::new(SessionManager::new(opts, wd.join("jack4rc"))),
+            Arc::new(SessionManager::new(opts, wd.join("jack4rc"), db)),
             wd,
         )
     }

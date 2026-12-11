@@ -37,6 +37,7 @@ use tokio::sync::{broadcast, mpsc};
 
 use crate::albumart::{self, AlbumArt, FetchedArt};
 use crate::config::{Options, RcEntry};
+use crate::db::Db;
 use crate::discid;
 use crate::metadata::{self, MetadataResult};
 use crate::pipeline::{Control, Pipeline, StatusSnapshot, TrackStatus, track_meta};
@@ -236,16 +237,20 @@ pub struct SessionManager {
     global: Mutex<Options>,
     rc_path: PathBuf,
     tabs: Mutex<Vec<Arc<RipTab>>>,
+    /// Provenance database (shared by every tab's rip).
+    db: Arc<Db>,
 }
 
 impl SessionManager {
     /// A new session: `global` is the default config (seeded into every tab at
-    /// creation), `rc_path` is the user rc that global edits persist to.
-    pub fn new(global: Options, rc_path: PathBuf) -> Self {
+    /// creation), `rc_path` is the user rc that global edits persist to, and
+    /// `db` is the provenance database each tab's rip records artifacts to.
+    pub fn new(global: Options, rc_path: PathBuf, db: Arc<Db>) -> Self {
         Self {
             global: Mutex::new(global),
             rc_path,
             tabs: Mutex::new(Vec::new()),
+            db,
         }
     }
 
@@ -382,9 +387,20 @@ impl SessionManager {
         // mark Running synchronously so the UI sees it immediately
         *tab.state.lock().unwrap() = RipState::Running;
         let tab_for_task = tab.clone();
+        let db = self.db.clone();
         let handle = tokio::spawn(async move {
-            run_rip(tab_for_task, toc, opts, query_result, art_files, art, status_tx, control_rx)
-                .await;
+            run_rip(
+                tab_for_task,
+                toc,
+                opts,
+                query_result,
+                art_files,
+                art,
+                status_tx,
+                control_rx,
+                db,
+            )
+            .await;
         });
         *tab.handle.lock().unwrap() = Some(handle);
         Ok(tab)
@@ -633,6 +649,7 @@ async fn run_rip(
     art: Arc<Mutex<Option<AlbumArt>>>,
     status_tx: broadcast::Sender<StatusSnapshot>,
     control_rx: mpsc::UnboundedReceiver<Control>,
+    db: Arc<Db>,
 ) {
     let ids = discid::from_toc(&toc);
     // finalize the workdir: a fresh scratch dir is renamed to the album dir
@@ -668,7 +685,8 @@ async fn run_rip(
     // build + run the pipeline
     let mut pipe = Pipeline::new(&toc, &opts, &out_dir)
         .with_status_sender(status_tx)
-        .with_shared_art(art);
+        .with_shared_art(art)
+        .with_db(db);
     if let Some(rel) = &release {
         pipe = pipe.with_release(rel.clone());
         // embed the first fetched file (CAA preferred, as the original does)
@@ -749,7 +767,8 @@ mod tests {
         opts.workdir = wd.clone();
         opts.search = vec![wd.display().to_string()];
         let rc = wd.join("jack4rc");
-        (SessionManager::new(opts, rc.clone()), wd)
+        let db = Arc::new(Db::open(&wd.join("jack.db")).unwrap());
+        (SessionManager::new(opts, rc.clone(), db), wd)
     }
 
     #[tokio::test]
@@ -791,7 +810,8 @@ mod tests {
         let mut global = Options::default();
         global.encoder_name = "flac".into();
         // rebuild the session with a known global
-        let session = SessionManager::new(global, wd.join("jack4rc"));
+        let db = Arc::new(Db::open(&wd.join("jack.db")).unwrap());
+        let session = SessionManager::new(global, wd.join("jack4rc"), db);
         let tab = session.add_tab(sample_toc()).unwrap();
         let opts = tab.opts.lock().unwrap();
         assert_eq!(opts.encoder_name, "flac", "tab opts seed from the global");
@@ -841,7 +861,8 @@ mod tests {
         opts.search = vec![wd.display().to_string()];
         opts.from_tocfile = Some(toc_path);
         opts.device = "/nonexistent/cdrom".to_string();
-        let session = SessionManager::new(opts, wd.join("jack4rc"));
+        let db = Arc::new(Db::open(&wd.join("jack.db")).unwrap());
+        let session = SessionManager::new(opts, wd.join("jack4rc"), db);
 
         let tab = session.add_new_tab(None).await.unwrap();
         // the drive read failed -> the toc file was used; the tab is device-
@@ -867,7 +888,8 @@ mod tests {
         opts.workdir = wd.clone();
         opts.search = vec![wd.display().to_string()];
         opts.device = dev1.to_str().unwrap().to_string();
-        let session = SessionManager::new(opts, wd.join("jack4rc"));
+        let db = Arc::new(Db::open(&wd.join("jack.db")).unwrap());
+        let session = SessionManager::new(opts, wd.join("jack4rc"), db);
 
         let tab = session
             .add_new_tab(Some(dev2.to_str().unwrap().to_string()))

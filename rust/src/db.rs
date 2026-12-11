@@ -1,0 +1,454 @@
+//! Provenance database (SQLite): records the artifacts produced per disc/track.
+//!
+//! Keyed by MusicBrainz disc id; one row per artifact (wav, encoded file, …),
+//! carrying the full path, an integrity checksum, the encoder + effective
+//! settings, the deletion state, and the derivation source (lineage). The DB is
+//! a *provenance log* — it records what happened; resume stays file-based.
+//!
+//! Stored at `$XDG_DATA_HOME/jack/jack.db` (default `~/.local/share/jack/jack.db`),
+//! created on first write. WAL mode so parallel encoder writes don't contend.
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// An artifact to record (insert or update by disc id + track number + path).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArtifactRecord {
+    pub disc_id: String,
+    pub track_number: u32,
+    /// Artifact kind: `wav`, the encoder's extension (`flac`, `ogg`, …).
+    pub artifact: String,
+    /// Full path to the artifact file.
+    pub path: String,
+    /// sha256 hex digest of the file bytes (integrity).
+    pub checksum: Option<String>,
+    /// Encoder that produced it (`None` for the raw WAV / DAE artifact).
+    pub encoder: Option<String>,
+    /// JSON blob of the effective settings that produced it.
+    pub settings: Option<String>,
+    /// Derivation source (lineage): the device/image the WAV was read from, or
+    /// the parent artifact this one was encoded from.
+    pub parent_path: Option<String>,
+}
+
+/// An artifact row as read back from the DB.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArtifactRow {
+    pub disc_id: String,
+    pub track_number: u32,
+    pub artifact: String,
+    pub path: String,
+    pub checksum: Option<String>,
+    pub encoder: Option<String>,
+    pub settings: Option<String>,
+    /// Upcoming selection feature (`None` = unset / not selected).
+    pub selected: Option<bool>,
+    pub deleted: bool,
+    /// RFC3339 timestamp of the last change (created or deleted).
+    pub last_changed: String,
+    pub parent_path: Option<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum DbError {
+    #[error("database error at {path}: {source}")]
+    Sqlite {
+        path: PathBuf,
+        #[source]
+        source: rusqlite::Error,
+    },
+    #[error("io error at {path}: {source}")]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+}
+
+/// The provenance database. Methods are synchronous and take `&self` (the
+/// connection is behind a mutex); callers on an async runtime should wrap them
+/// in `spawn_blocking`. Every write is an upsert keyed by
+/// (disc_id, track_number, path), so re-recording an artifact refreshes it.
+pub struct Db {
+    conn: Mutex<Connection>,
+    path: PathBuf,
+}
+
+impl Db {
+    /// Default DB path: `$XDG_DATA_HOME/jack/jack.db`, falling back to
+    /// `~/.local/share/jack/jack.db`.
+    pub fn default_path() -> PathBuf {
+        Self::data_path_from(
+            std::env::var_os("XDG_DATA_HOME").filter(|s| !s.is_empty()),
+            std::env::var_os("HOME").filter(|s| !s.is_empty()),
+        )
+    }
+
+    /// Pure path computation (testable without touching the environment):
+    /// `xdg` when set, else `<home>/.local/share`, else `.`.
+    fn data_path_from(
+        xdg: Option<std::ffi::OsString>,
+        home: Option<std::ffi::OsString>,
+    ) -> PathBuf {
+        let data = xdg.map(PathBuf::from).unwrap_or_else(|| {
+            home.map(|h| PathBuf::from(h).join(".local").join("share"))
+                .unwrap_or_else(|| PathBuf::from("."))
+        });
+        data.join("jack").join("jack.db")
+    }
+
+    /// Open (creating if needed) the DB at `path`, running the schema migration.
+    pub fn open(path: &Path) -> Result<Db, DbError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|source| DbError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        let conn = Connection::open(path).map_err(|source| DbError::Sqlite {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let db = Db {
+            conn: Mutex::new(conn),
+            path: path.to_path_buf(),
+        };
+        db.migrate()?;
+        Ok(db)
+    }
+
+    fn sqlite_err(&self, source: rusqlite::Error) -> DbError {
+        DbError::Sqlite {
+            path: self.path.clone(),
+            source,
+        }
+    }
+
+    /// Idempotent schema setup: WAL mode + the artifacts table + disc index.
+    fn migrate(&self) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE IF NOT EXISTS artifacts (
+                 id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                 disc_id      TEXT NOT NULL,
+                 track_number INTEGER NOT NULL,
+                 artifact     TEXT NOT NULL,
+                 path         TEXT NOT NULL,
+                 checksum     TEXT,
+                 encoder      TEXT,
+                 settings     TEXT,
+                 selected     INTEGER,
+                 deleted      INTEGER NOT NULL DEFAULT 0,
+                 last_changed TEXT NOT NULL,
+                 parent_path  TEXT,
+                 UNIQUE(disc_id, track_number, path)
+             );
+             CREATE INDEX IF NOT EXISTS idx_artifacts_disc ON artifacts(disc_id);",
+        )
+        .map_err(|e| self.sqlite_err(e))?;
+        Ok(())
+    }
+
+    /// Current UTC time as an RFC3339 string.
+    fn now_rfc3339() -> String {
+        use time::format_description::well_known::Rfc3339;
+        time::OffsetDateTime::now_utc()
+            .format(&Rfc3339)
+            .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
+    }
+
+    /// Insert or update an artifact (upsert keyed by disc id + track + path).
+    /// Re-recording an existing artifact refreshes its fields and clears a
+    /// previous `deleted` flag (the artifact is present again).
+    pub fn record_artifact(&self, rec: &ArtifactRecord) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO artifacts
+                 (disc_id, track_number, artifact, path, checksum, encoder,
+                  settings, deleted, last_changed, parent_path)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9)
+             ON CONFLICT(disc_id, track_number, path) DO UPDATE SET
+                 artifact     = excluded.artifact,
+                 checksum     = excluded.checksum,
+                 encoder      = excluded.encoder,
+                 settings     = excluded.settings,
+                 deleted      = 0,
+                 last_changed = excluded.last_changed,
+                 parent_path  = excluded.parent_path",
+            params![
+                rec.disc_id,
+                rec.track_number as i64,
+                rec.artifact,
+                rec.path,
+                rec.checksum,
+                rec.encoder,
+                rec.settings,
+                Db::now_rfc3339(),
+                rec.parent_path,
+            ],
+        )
+        .map_err(|e| self.sqlite_err(e))?;
+        Ok(())
+    }
+
+    /// Mark an artifact deleted (`deleted = 1`, `last_changed = now`). A no-op
+    /// if no artifact matches (disc id + track number + path).
+    pub fn mark_deleted(&self, disc_id: &str, track: u32, path: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE artifacts SET deleted = 1, last_changed = ?4
+             WHERE disc_id = ?1 AND track_number = ?2 AND path = ?3",
+            params![disc_id, track as i64, path, Db::now_rfc3339()],
+        )
+        .map_err(|e| self.sqlite_err(e))?;
+        Ok(())
+    }
+
+    /// Move an artifact to a new path (used at finalize, when the working name
+    /// is renamed to its templated home). A no-op if no artifact matches the
+    /// old path. If another row already occupies the target path (same disc +
+    /// track — e.g. a previous rip's file at the templated name), that row is
+    /// replaced: the newest artifact at a path wins.
+    pub fn rename_artifact(
+        &self,
+        disc_id: &str,
+        track: u32,
+        old_path: &str,
+        new_path: &str,
+    ) -> Result<(), DbError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(|e| self.sqlite_err(e))?;
+        // replace any existing row at the target path (same disc + track),
+        // so the rename can't violate UNIQUE(disc, track, path)
+        tx.execute(
+            "DELETE FROM artifacts WHERE disc_id = ?1 AND track_number = ?2 AND path = ?3",
+            params![disc_id, track as i64, new_path],
+        )
+        .map_err(|e| self.sqlite_err(e))?;
+        tx.execute(
+            "UPDATE artifacts SET path = ?4, last_changed = ?5
+             WHERE disc_id = ?1 AND track_number = ?2 AND path = ?3",
+            params![disc_id, track as i64, old_path, new_path, Db::now_rfc3339()],
+        )
+        .map_err(|e| self.sqlite_err(e))?;
+        tx.commit().map_err(|e| self.sqlite_err(e))?;
+        Ok(())
+    }
+
+    /// All artifacts for a disc, ordered by track number then insertion.
+    pub fn artifacts_for_disc(&self, disc_id: &str) -> Result<Vec<ArtifactRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT disc_id, track_number, artifact, path, checksum, encoder,
+                        settings, selected, deleted, last_changed, parent_path
+                 FROM artifacts WHERE disc_id = ?1
+                 ORDER BY track_number, id",
+            )
+            .map_err(|e| self.sqlite_err(e))?;
+        let rows = stmt
+            .query_map(params![disc_id], |r| {
+                Ok(ArtifactRow {
+                    disc_id: r.get(0)?,
+                    track_number: r.get::<_, i64>(1)? as u32,
+                    artifact: r.get(2)?,
+                    path: r.get(3)?,
+                    checksum: r.get(4)?,
+                    encoder: r.get(5)?,
+                    settings: r.get(6)?,
+                    selected: r.get::<_, Option<i64>>(7)?.map(|v| v != 0),
+                    deleted: r.get::<_, i64>(8)? != 0,
+                    last_changed: r.get(9)?,
+                    parent_path: r.get(10)?,
+                })
+            })
+            .map_err(|e| self.sqlite_err(e))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| self.sqlite_err(e))
+    }
+}
+
+/// sha256 hex digest of a file's bytes (integrity checksum).
+pub fn sha256_file(path: &Path) -> Result<String, DbError> {
+    let data = std::fs::read(path).map_err(|source| DbError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut hasher = Sha256::new();
+    hasher.update(&data);
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_db(name: &str) -> (Db, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("jackrs-db-{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("jack").join("jack.db");
+        let db = Db::open(&path).unwrap();
+        (db, dir)
+    }
+
+    fn rec(disc: &str, track: u32, artifact: &str, path: &str) -> ArtifactRecord {
+        ArtifactRecord {
+            disc_id: disc.into(),
+            track_number: track,
+            artifact: artifact.into(),
+            path: path.into(),
+            checksum: Some("abc123".into()),
+            encoder: if artifact == "wav" {
+                None
+            } else {
+                Some("flac".into())
+            },
+            settings: None,
+            parent_path: None,
+        }
+    }
+
+    #[test]
+    fn open_creates_schema_and_defaults() {
+        let (db, dir) = temp_db("open");
+        assert!(db.path.exists());
+        // the disc index + table exist: a query on an empty DB returns []
+        let rows = db.artifacts_for_disc("p1.XXX").unwrap();
+        assert!(rows.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_and_query_round_trip() {
+        let (db, dir) = temp_db("round_trip");
+        db.record_artifact(&rec("p1.DISC", 1, "wav", "/w/t1.wav"))
+            .unwrap();
+        db.record_artifact(&rec("p1.DISC", 1, "flac", "/w/t1.flac"))
+            .unwrap();
+        let rows = db.artifacts_for_disc("p1.DISC").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].artifact, "wav");
+        assert_eq!(rows[0].track_number, 1);
+        assert_eq!(rows[0].encoder, None);
+        assert!(!rows[0].deleted);
+        assert_eq!(rows[0].checksum.as_deref(), Some("abc123"));
+        assert_eq!(rows[1].artifact, "flac");
+        assert_eq!(rows[1].encoder.as_deref(), Some("flac"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_is_upsert_on_disc_track_path() {
+        let (db, dir) = temp_db("upsert");
+        db.record_artifact(&rec("p1.D", 1, "flac", "/w/t1.flac"))
+            .unwrap();
+        // re-record the same key with a new checksum: refreshes, no duplicate
+        let mut r = rec("p1.D", 1, "flac", "/w/t1.flac");
+        r.checksum = Some("def456".into());
+        db.record_artifact(&r).unwrap();
+        let rows = db.artifacts_for_disc("p1.D").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].checksum.as_deref(), Some("def456"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mark_deleted_sets_flag_and_timestamp() {
+        let (db, dir) = temp_db("delete");
+        db.record_artifact(&rec("p1.D", 2, "wav", "/w/t2.wav"))
+            .unwrap();
+        db.mark_deleted("p1.D", 2, "/w/t2.wav").unwrap();
+        let rows = db.artifacts_for_disc("p1.D").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].deleted);
+        assert!(rows[0].last_changed.contains('T'));
+        // marking a non-existent artifact is a no-op (no error, no row change)
+        db.mark_deleted("p1.D", 2, "/w/nope.wav").unwrap();
+        let rows = db.artifacts_for_disc("p1.D").unwrap();
+        assert_eq!(rows.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_artifact_moves_path() {
+        let (db, dir) = temp_db("rename");
+        db.record_artifact(&rec("p1.D", 1, "flac", "/w/track_01.flac"))
+            .unwrap();
+        db.rename_artifact("p1.D", 1, "/w/track_01.flac", "/w/Album/01.Title.flac")
+            .unwrap();
+        let rows = db.artifacts_for_disc("p1.D").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].path, "/w/Album/01.Title.flac");
+        // renaming a non-existent artifact is a no-op
+        db.rename_artifact("p1.D", 1, "/w/nope", "/w/x").unwrap();
+        let rows = db.artifacts_for_disc("p1.D").unwrap();
+        assert_eq!(rows.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_artifact_replaces_existing_target() {
+        // re-rip: a previous run's row already sits at the templated path;
+        // renaming the working row there replaces it (newest wins) instead of
+        // failing on the UNIQUE(disc, track, path) constraint
+        let (db, dir) = temp_db("rename-collision");
+        db.record_artifact(&rec("p1.D", 1, "flac", "/w/01.Title.flac"))
+            .unwrap(); // previous run's row at the templated path
+        db.record_artifact(&rec("p1.D", 1, "flac", "/w/track_01.flac"))
+            .unwrap(); // this run's working row
+        db.rename_artifact("p1.D", 1, "/w/track_01.flac", "/w/01.Title.flac")
+            .unwrap();
+        let rows = db.artifacts_for_disc("p1.D").unwrap();
+        assert_eq!(rows.len(), 1, "the old row at the target is replaced");
+        assert_eq!(rows[0].path, "/w/01.Title.flac");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn re_record_clears_deleted() {
+        let (db, dir) = temp_db("re_record");
+        db.record_artifact(&rec("p1.D", 1, "flac", "/w/t1.flac"))
+            .unwrap();
+        db.mark_deleted("p1.D", 1, "/w/t1.flac").unwrap();
+        assert!(db.artifacts_for_disc("p1.D").unwrap()[0].deleted);
+        // re-recording the same key clears the deleted flag (present again)
+        db.record_artifact(&rec("p1.D", 1, "flac", "/w/t1.flac"))
+            .unwrap();
+        assert!(!db.artifacts_for_disc("p1.D").unwrap()[0].deleted);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sha256_file_matches_known_vector() {
+        let dir = std::env::temp_dir().join("jackrs-db-sha");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // "abc" is the canonical sha256 test vector
+        let f = dir.join("abc.txt");
+        std::fs::write(&f, b"abc").unwrap();
+        let digest = sha256_file(&f).unwrap();
+        assert_eq!(
+            digest,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_path_respects_xdg() {
+        // XDG_DATA_HOME set → <xdg>/jack/jack.db
+        let p = Db::data_path_from(Some("/xdg/data".into()), Some("/home/tester".into()));
+        assert_eq!(p, PathBuf::from("/xdg/data/jack/jack.db"));
+        // XDG unset → ~/.local/share/jack/jack.db
+        let p = Db::data_path_from(None, Some("/home/tester".into()));
+        assert_eq!(p, PathBuf::from("/home/tester/.local/share/jack/jack.db"));
+        // both unset → ./jack/jack.db
+        let p = Db::data_path_from(None, None);
+        assert_eq!(p, PathBuf::from("./jack/jack.db"));
+    }
+}

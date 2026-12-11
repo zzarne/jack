@@ -29,6 +29,7 @@ use tokio::task::JoinSet;
 
 use crate::albumart::AlbumArt;
 use crate::config::{MetadataServer, Options, RipperMode};
+use crate::db::{ArtifactRecord, Db};
 use crate::discid;
 use crate::metadata::Release;
 use crate::naming;
@@ -702,6 +703,9 @@ pub struct Pipeline<'a> {
     status_tx: broadcast::Sender<StatusSnapshot>,
     /// UI control channel (curses abort/refresh), taken by `run`.
     control_rx: Mutex<Option<mpsc::UnboundedReceiver<Control>>>,
+    /// Provenance database (record artifacts per disc/track). `None` → the
+    /// pipeline runs without recording (e.g. in tests).
+    db: Option<Arc<Db>>,
 }
 
 impl<'a> Pipeline<'a> {
@@ -715,6 +719,7 @@ impl<'a> Pipeline<'a> {
             art_shared: Arc::new(Mutex::new(None)),
             status_tx,
             control_rx: Mutex::new(None),
+            db: None,
         }
     }
 
@@ -752,6 +757,14 @@ impl<'a> Pipeline<'a> {
     /// unattended (no control keys).
     pub fn with_control(self, rx: mpsc::UnboundedReceiver<Control>) -> Self {
         *self.control_rx.lock().unwrap() = Some(rx);
+        self
+    }
+
+    /// Attach the provenance database: the pipeline records each artifact it
+    /// produces (and its removal) keyed by disc id + track number. Without it
+    /// the pipeline runs without recording (provenance is best-effort).
+    pub fn with_db(mut self, db: Arc<Db>) -> Self {
+        self.db = Some(db);
         self
     }
 
@@ -825,6 +838,13 @@ impl<'a> Pipeline<'a> {
         let progress_path = self.workdir.join("jack.progress");
         // on-the-fly piping only makes sense when there is no image to read
         let otf = self.opts.otf && image.is_none();
+        // lineage source for the provenance DB: the image (image mode) or the
+        // device (device mode) the audio is read from
+        let source_path = match image.as_deref() {
+            Some(p) => p.to_string_lossy().into_owned(),
+            None => self.opts.device.clone(),
+        };
+        let db = self.db.clone();
 
         let track_sem = Arc::new(Semaphore::new(
             (self.opts.read_ahead + self.opts.encoders).max(1) as usize,
@@ -925,6 +945,8 @@ impl<'a> Pipeline<'a> {
             let status_tx = self.status_tx.clone();
             let shared = shared.clone();
             let art_shared = self.art_shared.clone();
+            let source_path = source_path.clone();
+            let db = db.clone();
             let abort_rx = abort.subscribe();
             let (track_sem, dae_sem, enc_sem) =
                 (track_sem.clone(), dae_sem.clone(), enc_sem.clone());
@@ -1010,6 +1032,42 @@ impl<'a> Pipeline<'a> {
                         Ok(()) => {
                             report.dae = DaeStatus::Done;
                             let _ = progress::append(&progress_path, &ev(What::DaE, "done"));
+                            // provenance: record the artifact the DAE stage
+                            // produced. OTF encodes straight from the ripper
+                            // (no WAV); the two-step path writes the WAV here
+                            // (the encoded file is recorded at the ENC stage).
+                            if otf {
+                                let enc_path = item.encoded_path(&workdir, spec.ext);
+                                let settings = serde_json::json!({
+                                    "quality": opts.quality,
+                                    "bitrate": opts.bitrate,
+                                    "vbr": opts.vbr,
+                                })
+                                .to_string();
+                                db_record_artifact(
+                                    &db,
+                                    &disc_id,
+                                    item.number,
+                                    spec.ext.trim_start_matches('.'),
+                                    &enc_path,
+                                    Some(opts.encoder_name.clone()),
+                                    Some(settings),
+                                    &source_path,
+                                )
+                                .await;
+                            } else {
+                                db_record_artifact(
+                                    &db,
+                                    &disc_id,
+                                    item.number,
+                                    "wav",
+                                    &wav,
+                                    None,
+                                    None,
+                                    &source_path,
+                                )
+                                .await;
+                            }
                         }
                         Err(PipelineError::Aborted) => {
                             // hard abort: keep the partial WAV, mark aborted
@@ -1049,7 +1107,29 @@ impl<'a> Pipeline<'a> {
                         Ok(()) => {
                             report.enc = EncStatus::Done;
                             let _ = progress::append(&progress_path, &ev(What::Enc, "done"));
+                            // provenance: record the encoded artifact (derived
+                            // from the WAV) and mark the WAV deleted when it is
+                            // not kept
+                            let enc_path = item.encoded_path(&workdir, spec.ext);
+                            let settings = serde_json::json!({
+                                "quality": opts.quality,
+                                "bitrate": opts.bitrate,
+                                "vbr": opts.vbr,
+                            })
+                            .to_string();
+                            db_record_artifact(
+                                &db,
+                                &disc_id,
+                                item.number,
+                                spec.ext.trim_start_matches('.'),
+                                &enc_path,
+                                Some(opts.encoder_name.clone()),
+                                Some(settings),
+                                wav.to_string_lossy().as_ref(),
+                            )
+                            .await;
                             if !opts.keep_wavs {
+                                db_mark_deleted(&db, &disc_id, item.number, &wav).await;
                                 let _ = tokio::fs::remove_file(&wav).await;
                             }
                         }
@@ -1093,12 +1173,41 @@ impl<'a> Pipeline<'a> {
                         Ok(rel) => {
                             // record the final path so a runtime refresh can find
                             // this finished file to re-tag/re-embed
-                            let mut s = shared.lock().unwrap();
-                            if let Some(t) =
-                                s.tracks.iter_mut().find(|t| t.number == item.number)
                             {
-                                t.path = Some(rel);
+                                let mut s = shared.lock().unwrap();
+                                if let Some(t) =
+                                    s.tracks.iter_mut().find(|t| t.number == item.number)
+                                {
+                                    t.path = Some(rel.clone());
+                                }
                             }
+                            // provenance: move the artifacts to their final
+                            // templated paths (finalize_track renamed the working
+                            // names). Each rename is a no-op if no artifact row
+                            // matches (e.g. only_dae has no encoded file).
+                            let encoded_working = item.encoded_path(&workdir, spec.ext);
+                            db_rename_artifact(
+                                &db,
+                                &disc_id,
+                                item.number,
+                                &encoded_working,
+                                &workdir.join(&rel),
+                            )
+                            .await;
+                            let mut rules = opts.naming_rules();
+                            if opts.artifacts_with_tracks {
+                                rules.dir_template = String::new();
+                            }
+                            let wav_rel = naming::track_rel_path(&rules, &meta, item.number, "wav");
+                            let wav_working = item.wav_path(&workdir);
+                            db_rename_artifact(
+                                &db,
+                                &disc_id,
+                                item.number,
+                                &wav_working,
+                                &workdir.join(&wav_rel),
+                            )
+                            .await;
                         }
                         Err(e) => {
                             let _ =
@@ -1145,6 +1254,78 @@ impl<'a> Pipeline<'a> {
             aborted: abort.is_aborted(),
         })
     }
+}
+
+/// Record an artifact in the provenance DB (best-effort; never fails the rip).
+/// Runs off the async runtime (the file read for the checksum + the SQLite
+/// write happen in `spawn_blocking`). `artifact` is the kind (`"wav"` or the
+/// encoder's extension); `parent` is the derivation source (lineage).
+async fn db_record_artifact(
+    db: &Option<Arc<Db>>,
+    disc_id: &str,
+    track: u32,
+    artifact: &str,
+    path: &Path,
+    encoder: Option<String>,
+    settings: Option<String>,
+    parent: &str,
+) {
+    let Some(db) = db.clone() else { return };
+    let disc_id = disc_id.to_string();
+    let artifact = artifact.to_string();
+    let path = path.to_string_lossy().into_owned();
+    let parent = parent.to_string();
+    let _ = tokio::task::spawn_blocking(move || {
+        let checksum = crate::db::sha256_file(std::path::Path::new(&path)).ok();
+        let rec = ArtifactRecord {
+            disc_id,
+            track_number: track,
+            artifact,
+            path,
+            checksum,
+            encoder,
+            settings,
+            parent_path: Some(parent),
+        };
+        if let Err(e) = db.record_artifact(&rec) {
+            eprintln!(" *warning* provenance db: {e}");
+        }
+    })
+    .await;
+}
+
+/// Mark an artifact deleted in the provenance DB (best-effort).
+async fn db_mark_deleted(db: &Option<Arc<Db>>, disc_id: &str, track: u32, path: &Path) {
+    let Some(db) = db.clone() else { return };
+    let disc_id = disc_id.to_string();
+    let path = path.to_string_lossy().into_owned();
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Err(e) = db.mark_deleted(&disc_id, track, &path) {
+            eprintln!(" *warning* provenance db: {e}");
+        }
+    })
+    .await;
+}
+
+/// Move an artifact to its final path in the provenance DB (best-effort), used
+/// at finalize when the working name is renamed to its templated home.
+async fn db_rename_artifact(
+    db: &Option<Arc<Db>>,
+    disc_id: &str,
+    track: u32,
+    old: &Path,
+    new: &Path,
+) {
+    let Some(db) = db.clone() else { return };
+    let disc_id = disc_id.to_string();
+    let old = old.to_string_lossy().into_owned();
+    let new = new.to_string_lossy().into_owned();
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Err(e) = db.rename_artifact(&disc_id, track, &old, &new) {
+            eprintln!(" *warning* provenance db: {e}");
+        }
+    })
+    .await;
 }
 
 /// DAE stage: read the image into a WAV, or run the ripper (device mode).
@@ -1253,10 +1434,11 @@ async fn do_enc(
 /// Post-encode finalize: move the track's artifacts from the working name
 /// (`track_%02d`, flat in the workdir) to their templated relative path
 /// (`<dir parts>/<stem>.<ext>`), creating subdirectories as needed, and write
-/// metadata tags. Renaming is collision-checked (an existing destination is
-/// left alone, so we never clobber); a `ren` progress event
-/// (`old-->new-relative-path`) is emitted per rename. WAVs are renamed too
-/// when present (keep_wavs or only_dae) but are not tagged.
+/// metadata tags. Renaming overwrites an existing destination (a re-rip
+/// replaces the previous run's file at the templated path — newest wins); a
+/// `ren` progress event (`old-->new-relative-path`) is emitted per rename.
+/// WAVs are renamed too when present (keep_wavs or only_dae) but are not
+/// tagged.
 async fn finalize_track(
     item: &TodoItem,
     spec: &EncoderSpec,
@@ -1295,26 +1477,27 @@ async fn finalize_track(
     let mut renamed = false;
 
     // Rename the encoded file (if it exists) to the templated relative path.
+    // The rename overwrites any existing destination (a re-rip replaces the
+    // previous run's file at the templated path), so no orphan working-named
+    // file is left behind.
     let encoded_src = item.encoded_path(workdir, spec.ext);
     let mut target = encoded_src.clone();
     if encoded_src.exists() && rel != working_rel {
         let dst = workdir.join(&rel);
-        if !dst.exists() {
-            tokio::fs::rename(&encoded_src, &dst)
-                .await
-                .map_err(|e| PipelineError::Io {
-                    path: dst.clone(),
-                    source: e,
-                })?;
-            target = dst;
-            renamed = true;
-        }
+        tokio::fs::rename(&encoded_src, &dst)
+            .await
+            .map_err(|e| PipelineError::Io {
+                path: dst.clone(),
+                source: e,
+            })?;
+        target = dst;
+        renamed = true;
     }
 
     // Rename the WAV too when it exists as an artifact (keep_wavs / only_dae).
     let wav_src = item.wav_path(workdir);
     let wav_dst = workdir.join(&wav_rel);
-    if wav_src.exists() && wav_rel != format!("{}.wav", item.name) && !wav_dst.exists() {
+    if wav_src.exists() && wav_rel != format!("{}.wav", item.name) {
         let _ = tokio::fs::rename(&wav_src, &wav_dst).await;
         renamed = true;
     }
@@ -1833,5 +2016,68 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[tokio::test]
+    async fn db_records_artifacts_during_rip() {
+        // minimal 2-track TOC, only_dae (WAV artifacts; no encoder binary
+        // needed) — verifies the pipeline records each artifact to the
+        // provenance DB keyed by disc id, with lineage + checksum
+        let toc_entry = |number: u32, start: u64| TocEntry {
+            number,
+            track_type: TrackType::Audio,
+            copy: true,
+            preemphasis: false,
+            channels: 2,
+            media: Media::Image,
+            image_name: Some("data.bin".into()),
+            image_offset: start,
+            start,
+            length: 150,
+            pregap: 0,
+            mcn: None,
+            isrc: None,
+        };
+        let toc = Toc {
+            entries: vec![toc_entry(1, 0), toc_entry(2, 150)],
+            end_pos: 300,
+        };
+        let dir = std::env::temp_dir().join("jackrs-db-rip");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // deterministic raw CDDA image: 300 blocks × 2352 bytes
+        let raw: Vec<u8> = (0..300u64 * 2352)
+            .map(|i| ((i * 37) % 256) as u8)
+            .collect();
+        std::fs::write(dir.join("data.bin"), &raw).unwrap();
+
+        let mut opts = Options::default();
+        opts.encoder_name = "flac".into();
+        opts.only_dae = true; // WAV output; no encoder binary required
+        opts.from_image = Some(Some(dir.join("data.bin")));
+        opts.workdir = dir.clone();
+
+        let db = Arc::new(Db::open(&dir.join("jack.db")).unwrap());
+        let pipe = Pipeline::new(&toc, &opts, &dir).with_db(db.clone());
+        pipe.run().await.unwrap();
+
+        let disc_id = discid::from_toc(&toc).musicbrainz;
+        let rows = db.artifacts_for_disc(&disc_id).unwrap();
+        // one WAV artifact per track (only_dae: no encoded file)
+        assert_eq!(rows.len(), 2, "one wav artifact per track");
+        for row in &rows {
+            assert_eq!(row.artifact, "wav");
+            assert!(!row.deleted, "the wav is kept (only_dae)");
+            assert_eq!(row.encoder, None, "the raw WAV has no encoder");
+            assert!(row.checksum.is_some(), "the checksum is recorded");
+            assert!(row.path.ends_with(".wav"), "path is a wav: {}", row.path);
+            // lineage: derived from the image source
+            assert_eq!(
+                row.parent_path.as_deref(),
+                Some(dir.join("data.bin").to_str().unwrap()),
+                "lineage source is the image"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

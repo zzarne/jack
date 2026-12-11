@@ -16,6 +16,9 @@ anyhow = "1"
 thiserror = "2"
 clap = { version = "4", features = ["derive"] }
 sha1 = "0.10"
+sha2 = "0.10"
+rusqlite = { version = "0.44", features = ["bundled"] }
+time = { version = "0.3", features = ["formatting"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "fs", "io-util", "signal"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
