@@ -131,6 +131,8 @@ pub enum SessionError {
     Preparing,
     #[error("no tab for disc '{0}'")]
     UnknownDisc(String),
+    #[error("provenance database error: {0}")]
+    Db(String),
 }
 
 /// Errors from settings edits.
@@ -252,6 +254,12 @@ impl SessionManager {
             tabs: Mutex::new(Vec::new()),
             db,
         }
+    }
+
+    /// The provenance database shared by every tab's rip (read access for
+    /// callers outside the crate, e.g. the web layer seeding artifacts).
+    pub fn db(&self) -> &Arc<Db> {
+        &self.db
     }
 
     /// Add a tab for the disc in `toc`. Dedups by disc id: if a tab for this
@@ -529,6 +537,21 @@ impl SessionManager {
             let _ = tab.status_tx.send(snap);
         }
         Ok(())
+    }
+
+    /// The provenance timeline for one track of a disc: its artifact rows
+    /// (DAE wav → encoded artifact, …) in chronological order. Validates the
+    /// disc exists, then reads the provenance DB; a track with no artifact
+    /// rows yet (not ripped) yields an empty list rather than an error.
+    pub fn track_details(
+        &self,
+        disc_id: &str,
+        track: u32,
+    ) -> Result<Vec<crate::db::ArtifactRow>, SessionError> {
+        let _tab = self.find(disc_id)?;
+        self.db
+            .track_artifacts(disc_id, track)
+            .map_err(|e| SessionError::Db(e.to_string()))
     }
 
     /// Find a tab by disc id.
@@ -1008,6 +1031,61 @@ mod tests {
             Some("2,3"),
             "explicit tracks overrides the DB state"
         );
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
+    async fn track_details_returns_timeline_for_a_track() {
+        let (session, wd) = session("details");
+        let toc = sample_toc(); // 3 audio tracks
+        let disc_id = discid::from_toc(&toc).musicbrainz;
+        // record a wav + flac for track 1 (its provenance timeline)
+        session
+            .db
+            .record_artifact(&crate::db::ArtifactRecord {
+                disc_id: disc_id.clone(),
+                track_number: 1,
+                artifact: "wav".into(),
+                path: "/w/t1.wav".into(),
+                checksum: None,
+                encoder: None,
+                settings: None,
+                selected: Some(true),
+                parent_path: None,
+            })
+            .unwrap();
+        session
+            .db
+            .record_artifact(&crate::db::ArtifactRecord {
+                disc_id: disc_id.clone(),
+                track_number: 1,
+                artifact: "flac".into(),
+                path: "/w/t1.flac".into(),
+                checksum: None,
+                encoder: Some("flac".into()),
+                settings: None,
+                selected: Some(true),
+                parent_path: Some("/w/t1.wav".into()),
+            })
+            .unwrap();
+        // the tab must exist for track_details to validate the disc
+        session.add_tab(toc).unwrap();
+        let rows = session.track_details(&disc_id, 1).unwrap();
+        assert_eq!(rows.len(), 2, "wav + flac timeline");
+        assert_eq!(rows[0].artifact, "wav");
+        assert_eq!(rows[1].artifact, "flac");
+        assert_eq!(
+            rows[1].parent_path.as_deref(),
+            Some("/w/t1.wav"),
+            "lineage recorded"
+        );
+        // a track with no rows yields an empty timeline (not an error)
+        assert!(session.track_details(&disc_id, 9).unwrap().is_empty());
+        // an unknown disc is rejected
+        match session.track_details("p1.NOPE", 1) {
+            Err(SessionError::UnknownDisc(_)) => {}
+            other => panic!("unknown disc should be rejected, got {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&wd);
     }
 

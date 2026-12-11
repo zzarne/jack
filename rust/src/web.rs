@@ -84,6 +84,7 @@ pub fn spawn(
         .route("/cover", get(cover))
         .route("/api/control", post(post_control))
         .route("/api/select", post(post_select))
+        .route("/api/track-details", get(get_track_details))
         .route("/api/settings", get(get_settings).post(post_settings))
         .with_state(state);
     Ok(tokio::spawn(async move {
@@ -273,6 +274,28 @@ async fn post_select(
     ))
 }
 
+/// The provenance timeline for one track: `?disc=…&track=N`. Returns the
+/// artifact rows (DAE wav → encoded, …) in chronological order, for the web
+/// UI's collapsible per-track details. An unknown disc is a 404; a track with
+/// no artifacts yet (not ripped) returns an empty list.
+async fn get_track_details(
+    State(state): State<Arc<WebState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let disc = params
+        .get("disc")
+        .ok_or_else(|| bad_request("a 'disc' query parameter is required"))?;
+    let track = params
+        .get("track")
+        .and_then(|s| s.parse::<u32>().ok())
+        .ok_or_else(|| bad_request("a numeric 'track' query parameter is required"))?;
+    let rows = state
+        .session
+        .track_details(disc, track)
+        .map_err(session_err)?;
+    Ok(Json(json!({ "artifacts": rows })))
+}
+
 /// Current settings as a JSON object (rc key → string value): the global set
 /// (no `disc`) or a disc tab's rip-relevant subset (`?disc=`).
 async fn get_settings(
@@ -333,6 +356,7 @@ fn session_err(e: SessionError) -> (StatusCode, Json<Value>) {
         SessionError::Busy | SessionError::Preparing => StatusCode::CONFLICT,
         SessionError::UnknownDisc(_) => StatusCode::NOT_FOUND,
         SessionError::Toc(_) => StatusCode::BAD_REQUEST,
+        SessionError::Db(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (code, Json(json!({ "errors": [e.to_string()] })))
 }
@@ -410,6 +434,21 @@ button:disabled { background: #333; color: #888; cursor: default; }
 #btn-add { background: #1d4d1d; color: #7ee787; border: 1px solid #444;
           padding: .3rem .8rem; cursor: pointer; border-radius: .3rem; font: inherit;
           font-weight: 700; }
+/* per-track collapsible details (timeline + provenance) */
+.track-toggle { background: #222; color: #9cf; border: 1px solid #444; padding: .05rem .45rem;
+          cursor: pointer; font-size: .85rem; line-height: 1.3; border-radius: .25rem; }
+.track-toggle:hover { background: #333; color: #fff; border-color: #666; }
+tr.track-details > td { background: #1a1a1a; border-bottom: 1px solid #333;
+          padding: .5rem .8rem .6rem 2rem; }
+.details-list { display: flex; flex-direction: column; gap: .35rem; }
+.details-entry { display: flex; flex-wrap: wrap; align-items: baseline; gap: .5rem;
+          font-size: .85rem; }
+.details-entry.deleted { opacity: .55; }
+.details-when { color: #888; min-width: 8.5rem; }
+.details-type { min-width: 3rem; text-align: center; }
+.details-meta { color: #ccc; word-break: break-all; }
+.details-sub { flex-basis: 100%; color: #777; font-size: .8rem; padding-left: .2rem; }
+.details-empty { color: #777; font-style: italic; }
 </style>
 </head>
 <body>
@@ -443,7 +482,7 @@ button:disabled { background: #333; color: #888; cursor: default; }
     <div id="sum"></div>
     <img id="cover" src="" alt="cover art">
     <table>
-    <thead><tr><th title="select"></th><th>#</th><th>track</th><th>DAE</th><th>ENC</th></tr></thead>
+    <thead><tr><th title="select"></th><th>#</th><th>track</th><th>DAE</th><th>ENC</th><th></th></tr></thead>
     <tbody id="tracks"></tbody>
     </table>
   </div>
@@ -680,6 +719,9 @@ document.getElementById('settings-form').addEventListener('submit', async e => {
 function loadRip(disc) {
   if (eventSource) { eventSource.close(); eventSource = null; }
   lastSnapshot = null;
+  // a fresh tab starts with all tracks collapsed and no cached details
+  expandedTracks.clear();
+  detailsCache.clear();
   // reset the view first: a fresh tab is 'filling' with no snapshot yet, and
   // without this the previous tab's tracks/header would linger on screen
   document.getElementById('tracks').innerHTML = '';
@@ -779,6 +821,8 @@ function renderProgress(s) {
     if (t.dae === 'failed' || t.enc === 'failed') err++;
     if (t.dae === 'aborted' || t.enc === 'aborted') aborted++;
     const tr = tb.insertRow();
+    tr.dataset.disc = s.disc_id;
+    tr.dataset.track = t.number;
     const cb = tr.insertCell().appendChild(document.createElement('input'));
     cb.type = 'checkbox';
     cb.checked = t.selected;
@@ -788,6 +832,26 @@ function renderProgress(s) {
     tr.insertCell().textContent = t.name;
     tr.insertCell().appendChild(badge(t.dae));
     tr.insertCell().appendChild(badge(t.enc));
+    // toggle at the right end of the row (its own column)
+    const toggleCell = tr.insertCell();
+    toggleCell.style.textAlign = 'right';
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'track-toggle';
+    toggle.title = 'show/hide details for track ' + t.number;
+    toggle.textContent = expandedTracks.has(trackKey(s.disc_id, t.number)) ? '\u25be' : '\u25b8';
+    toggle.addEventListener('click', () => toggleTrackDetails(s.disc_id, t.number));
+    toggleCell.appendChild(toggle);
+    // collapsible details row: shown when expanded, hidden entirely when collapsed
+    const detailRow = tb.insertRow();
+    detailRow.className = 'track-details';
+    detailRow.insertCell().colSpan = 6;
+    if (expandedTracks.has(trackKey(s.disc_id, t.number))) {
+      detailRow.style.display = '';
+      renderTrackDetails(s.disc_id, t.number);
+    } else {
+      detailRow.style.display = 'none';
+    }
   }
   document.getElementById('sum').textContent =
     'DAE ' + dae + '/' + s.tracks.length + ' · ENC ' + enc + '/' + s.tracks.length +
@@ -857,6 +921,123 @@ function selectTrack(track, on, cb) {
     }).then(r => {
         if (!r.ok) { cb.checked = !on; showBanner('select failed for track ' + track); }
     }).catch(() => { cb.checked = !on; showBanner('select failed for track ' + track); });
+}
+
+// --- per-track collapsible details (timeline + provenance) ---
+// `expandedTracks` holds the open 'disc:track' keys; `detailsCache` stores each
+// track's artifact rows so a snapshot re-render (which rebuilds the table) does
+// not refetch. Details are fetched lazily on first expand.
+const expandedTracks = new Set();
+const detailsCache = new Map(); // 'disc:track' -> array of artifact rows
+
+function trackKey(disc, track) { return disc + ':' + track; }
+
+function toggleTrackDetails(disc, track) {
+  const key = trackKey(disc, track);
+  if (expandedTracks.has(key)) expandedTracks.delete(key);
+  else expandedTracks.add(key);
+  updateTrackDetailRow(disc, track);
+}
+
+// show/hide a track's details row + update its toggle glyph (no refetch)
+function updateTrackDetailRow(disc, track) {
+  const row = document.querySelector('tr[data-disc="' + disc + '"][data-track="' + track + '"]');
+  if (!row) return;
+  const open = expandedTracks.has(trackKey(disc, track));
+  const toggle = row.querySelector('.track-toggle');
+  if (toggle) toggle.textContent = open ? '\u25be' : '\u25b8';
+  const detailRow = row.nextElementSibling;
+  if (detailRow && detailRow.classList.contains('track-details')) {
+    detailRow.style.display = open ? '' : 'none';
+    if (open) renderTrackDetails(disc, track);
+  }
+}
+
+// render a track's details from the cache, or fetch them once (lazily)
+function renderTrackDetails(disc, track) {
+  const key = trackKey(disc, track);
+  const row = document.querySelector('tr[data-disc="' + disc + '"][data-track="' + track + '"]');
+  if (!row) return;
+  const detailRow = row.nextElementSibling;
+  if (!detailRow || !detailRow.classList.contains('track-details')) return;
+  const cell = detailRow.querySelector('td');
+  if (!cell) return;
+  if (detailsCache.has(key)) {
+    const rows = detailsCache.get(key);
+    if (rows === null) { cell.textContent = 'loading\u2026'; return; } // fetch in flight
+    cell.textContent = '';
+    if (!rows.length) {
+      const empty = document.createElement('span');
+      empty.className = 'details-empty';
+      empty.textContent = 'no provenance yet \u2014 this track has not been ripped';
+      cell.appendChild(empty);
+      return;
+    }
+    const list = document.createElement('div');
+    list.className = 'details-list';
+    for (const a of rows) list.appendChild(detailsEntry(a));
+    cell.appendChild(list);
+  } else {
+    // not fetched yet: show a placeholder and fetch once
+    cell.textContent = 'loading\u2026';
+    detailsCache.set(key, null); // mark loading so we don't refetch
+    fetch('/api/track-details?disc=' + encodeURIComponent(disc) + '&track=' + track)
+      .then(r => r.json())
+      .then(data => {
+        detailsCache.set(key, data.artifacts || []);
+        renderTrackDetails(disc, track); // re-render now that data is here
+      })
+      .catch(() => {
+        detailsCache.set(key, []);
+        renderTrackDetails(disc, track);
+      });
+  }
+}
+
+// one timeline entry: timestamp, type, path/meta, lineage + settings
+function detailsEntry(a) {
+  const div = document.createElement('div');
+  div.className = 'details-entry' + (a.deleted ? ' deleted' : '');
+  const when = document.createElement('span');
+  when.className = 'details-when';
+  when.textContent = shortTime(a.last_changed);
+  when.title = a.last_changed || '';
+  div.appendChild(when);
+  const type = document.createElement('span');
+  type.className = 'badge details-type';
+  type.textContent = a.artifact;
+  div.appendChild(type);
+  const meta = document.createElement('span');
+  meta.className = 'details-meta';
+  let txt = a.path;
+  if (a.encoder) txt += ' \u00b7 ' + a.encoder;
+  if (a.checksum) txt += ' \u00b7 sha256:' + a.checksum.slice(0, 12);
+  meta.textContent = txt;
+  div.appendChild(meta);
+  if (a.deleted) {
+    const del = document.createElement('span');
+    del.className = 'badge deleted';
+    del.textContent = 'deleted';
+    div.appendChild(del);
+  }
+  // second line: lineage + settings (only when there's something to show)
+  let sub = '';
+  if (a.parent_path) sub += 'from ' + a.parent_path;
+  if (a.settings) sub += (sub ? ' \u00b7 ' : '') + 'settings ' + a.settings;
+  if (sub) {
+    const subEl = document.createElement('div');
+    subEl.className = 'details-sub';
+    subEl.textContent = sub;
+    div.appendChild(subEl);
+  }
+  return div;
+}
+
+// 'YYYY-MM-DDTHH:MM:SS…' -> 'MM-DD HH:MM' (compact timeline stamp)
+function shortTime(iso) {
+  if (!iso) return '';
+  const m = iso.match(/^\d{4}-(\d{2}-\d{2})T(\d{2}:\d{2})/);
+  return m ? m[1] + ' ' + m[2] : iso;
 }
 
 document.getElementById('btn-rip').addEventListener('click', () => {
@@ -985,6 +1166,18 @@ mod tests {
         assert!(PAGE.contains("cb.checked = t.selected"));
         assert!(PAGE.contains("function selectTrack"));
         assert!(PAGE.contains("/api/select"));
+    }
+
+    #[test]
+    fn page_has_track_details() {
+        // each track row carries a collapse toggle; expanding it lazily fetches
+        // the track's provenance timeline from /api/track-details
+        assert!(PAGE.contains("track-toggle"));
+        assert!(PAGE.contains("function toggleTrackDetails"));
+        assert!(PAGE.contains("function renderTrackDetails"));
+        assert!(PAGE.contains("/api/track-details?disc="));
+        assert!(PAGE.contains("details-list"));
+        assert!(PAGE.contains("no provenance yet"));
     }
 
     #[test]
@@ -1222,6 +1415,88 @@ mod tests {
         match post_select(
             State(state.clone()),
             Json(serde_json::json!({ "track": 1, "selected": true })),
+        )
+        .await
+        {
+            Err((status, _)) => assert_eq!(status, StatusCode::BAD_REQUEST),
+            Ok(_) => panic!("missing disc should be rejected"),
+        }
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
+    async fn track_details_endpoint_returns_timeline() {
+        let (session, wd) = web_session("details_ep");
+        let state = Arc::new(WebState {
+            session: session.clone(),
+        });
+        let tab = session.add_tab(sample_toc()).unwrap();
+        let disc = tab.disc_id.clone();
+        // record a wav + flac for track 1 (its provenance timeline)
+        session
+            .db()
+            .record_artifact(&crate::db::ArtifactRecord {
+                disc_id: disc.clone(),
+                track_number: 1,
+                artifact: "wav".into(),
+                path: "/w/t1.wav".into(),
+                checksum: None,
+                encoder: None,
+                settings: None,
+                selected: Some(true),
+                parent_path: None,
+            })
+            .unwrap();
+        session
+            .db()
+            .record_artifact(&crate::db::ArtifactRecord {
+                disc_id: disc.clone(),
+                track_number: 1,
+                artifact: "flac".into(),
+                path: "/w/t1.flac".into(),
+                checksum: Some("abc".into()),
+                encoder: Some("flac".into()),
+                settings: None,
+                selected: Some(true),
+                parent_path: Some("/w/t1.wav".into()),
+            })
+            .unwrap();
+        // GET /api/track-details?disc=…&track=1 → the two rows, in order
+        let Json(v) = get_track_details(
+            State(state.clone()),
+            Query(
+                [
+                    ("disc".to_string(), disc.clone()),
+                    ("track".to_string(), "1".to_string()),
+                ]
+                .into(),
+            ),
+        )
+        .await
+        .unwrap();
+        let arts = v["artifacts"].as_array().unwrap();
+        assert_eq!(arts.len(), 2, "wav + flac timeline");
+        assert_eq!(arts[0]["artifact"], "wav");
+        assert_eq!(arts[1]["artifact"], "flac");
+        assert_eq!(arts[1]["parent_path"], "/w/t1.wav", "lineage serialized");
+        // a track with no rows → an empty list (not an error)
+        let Json(v) = get_track_details(
+            State(state.clone()),
+            Query(
+                [
+                    ("disc".to_string(), disc.clone()),
+                    ("track".to_string(), "9".to_string()),
+                ]
+                .into(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(v["artifacts"].as_array().unwrap().len(), 0);
+        // missing disc → 400
+        match get_track_details(
+            State(state.clone()),
+            Query([("track".to_string(), "1".to_string())].into()),
         )
         .await
         {

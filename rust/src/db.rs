@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Row, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -271,21 +271,27 @@ impl Db {
             )
             .map_err(|e| self.sqlite_err(e))?;
         let rows = stmt
-            .query_map(params![disc_id], |r| {
-                Ok(ArtifactRow {
-                    disc_id: r.get(0)?,
-                    track_number: r.get::<_, i64>(1)? as u32,
-                    artifact: r.get(2)?,
-                    path: r.get(3)?,
-                    checksum: r.get(4)?,
-                    encoder: r.get(5)?,
-                    settings: r.get(6)?,
-                    selected: r.get::<_, Option<i64>>(7)?.map(|v| v != 0),
-                    deleted: r.get::<_, i64>(8)? != 0,
-                    last_changed: r.get(9)?,
-                    parent_path: r.get(10)?,
-                })
-            })
+            .query_map(params![disc_id], map_artifact_row)
+            .map_err(|e| self.sqlite_err(e))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| self.sqlite_err(e))
+    }
+
+    /// The artifacts for one track of a disc, in chronological order — its
+    /// provenance timeline (the DAE wav, then each encoded artifact, …). Empty
+    /// when the track has no artifact rows yet (it has not been ripped).
+    pub fn track_artifacts(&self, disc_id: &str, track: u32) -> Result<Vec<ArtifactRow>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT disc_id, track_number, artifact, path, checksum, encoder,
+                        settings, selected, deleted, last_changed, parent_path
+                 FROM artifacts WHERE disc_id = ?1 AND track_number = ?2
+                 ORDER BY id",
+            )
+            .map_err(|e| self.sqlite_err(e))?;
+        let rows = stmt
+            .query_map(params![disc_id, track as i64], map_artifact_row)
             .map_err(|e| self.sqlite_err(e))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| self.sqlite_err(e))
@@ -316,6 +322,25 @@ impl Db {
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| self.sqlite_err(e))
     }
+}
+
+/// Map one `artifacts` row to an [`ArtifactRow`]. Shared by the per-disc and
+/// per-track queries (both select the same columns in the same order), so the
+/// row layout is defined once.
+fn map_artifact_row(r: &Row) -> rusqlite::Result<ArtifactRow> {
+    Ok(ArtifactRow {
+        disc_id: r.get(0)?,
+        track_number: r.get::<_, i64>(1)? as u32,
+        artifact: r.get(2)?,
+        path: r.get(3)?,
+        checksum: r.get(4)?,
+        encoder: r.get(5)?,
+        settings: r.get(6)?,
+        selected: r.get::<_, Option<i64>>(7)?.map(|v| v != 0),
+        deleted: r.get::<_, i64>(8)? != 0,
+        last_changed: r.get(9)?,
+        parent_path: r.get(10)?,
+    })
 }
 
 /// sha256 hex digest of a file's bytes (integrity checksum).
@@ -493,6 +518,28 @@ mod tests {
         // track 3 has no rows (never ripped) → absent from the selection
         let sel = db.track_selection("p1.D").unwrap();
         assert_eq!(sel, vec![(1, true), (2, false)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn track_artifacts_returns_one_tracks_timeline() {
+        let (db, dir) = temp_db("track_artifacts");
+        // track 1: a wav then its encoded flac (two rows, chronological)
+        db.record_artifact(&rec("p1.D", 1, "wav", "/w/t1.wav"))
+            .unwrap();
+        db.record_artifact(&rec("p1.D", 1, "flac", "/w/t1.flac"))
+            .unwrap();
+        // track 2: one artifact
+        db.record_artifact(&rec("p1.D", 2, "flac", "/w/t2.flac"))
+            .unwrap();
+        // only track 1's rows come back, in insertion order
+        let rows = db.track_artifacts("p1.D", 1).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].artifact, "wav");
+        assert_eq!(rows[1].artifact, "flac");
+        assert!(rows.iter().all(|r| r.track_number == 1));
+        // a track with no rows yields an empty timeline (not an error)
+        assert!(db.track_artifacts("p1.D", 9).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
