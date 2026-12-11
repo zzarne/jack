@@ -184,6 +184,21 @@ pub fn build_todo(toc: &Toc, spec: Option<&str>) -> Result<Vec<TodoItem>, TodoEr
     Ok(selected.into_iter().map(TodoItem::new).collect())
 }
 
+/// Serialize a set of track numbers to a `--tracks` spec (comma-joined,
+/// sorted, deduped) — the inverse of [`parse_track_spec`]. Toggling a track's
+/// selection rewrites the spec from the current set; an empty selection yields
+/// `""` (which [`build_todo`] reads as "no tracks").
+pub fn tracks_to_spec(numbers: &[u32]) -> String {
+    let mut sorted: Vec<u32> = numbers.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    sorted
+        .iter()
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// Expected PCM size (bytes) of a track's WAV: region (pregap + audio) × block size.
 pub fn expected_wav_bytes(pregap: u64, length: u64) -> u64 {
     (pregap + length) * CDDA_BLOCKSIZE
@@ -207,7 +222,7 @@ pub fn is_encoded_complete(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::toc::{Media, TrackType, Toc, TocEntry};
+    use crate::toc::{Media, Toc, TocEntry, TrackType};
 
     fn sample_toc() -> Toc {
         let mut entries = Vec::new();
@@ -284,7 +299,10 @@ mod tests {
             "/w/track_01.wav"
         );
         assert_eq!(
-            todo[0].encoded_path(Path::new("/w"), "flac").to_str().unwrap(),
+            todo[0]
+                .encoded_path(Path::new("/w"), "flac")
+                .to_str()
+                .unwrap(),
             "/w/track_01.flac"
         );
 
@@ -292,6 +310,17 @@ mod tests {
         assert_eq!(todo.len(), 2);
         assert_eq!(todo[0].number, 1);
         assert_eq!(todo[1].number, 3);
+    }
+
+    #[test]
+    fn tracks_to_spec_serializes_sorted() {
+        // sorted, deduped, comma-joined
+        assert_eq!(tracks_to_spec(&[3, 1, 2]), "1,2,3");
+        assert_eq!(tracks_to_spec(&[5, 5, 2]), "2,5");
+        assert_eq!(tracks_to_spec(&[]), "");
+        // round-trip: a serialized spec parses back to the same set
+        let spec = tracks_to_spec(&[1, 3, 4]);
+        assert_eq!(parse_track_spec(&spec, 6).unwrap(), vec![1, 3, 4]);
     }
 
     #[test]

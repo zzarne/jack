@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use thiserror::Error;
 use tokio::process::Command;
-use tokio::sync::{broadcast, mpsc, oneshot, Semaphore, watch};
+use tokio::sync::{Semaphore, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::albumart::AlbumArt;
@@ -35,8 +35,8 @@ use crate::metadata::Release;
 use crate::naming;
 use crate::progress::{self, ProgressEvent, TrackKey, What};
 use crate::tagging;
-use crate::todo::{self, DaeStatus, EncStatus, TodoItem};
 use crate::toc::{Toc, TocEntry};
+use crate::todo::{self, DaeStatus, EncStatus, TodoItem};
 
 /// Errors from the pipeline.
 #[derive(Debug, Error)]
@@ -154,10 +154,7 @@ pub fn track_meta(release: Option<&Release>, number: u32, disc_id: &str) -> Trac
                     .to_string(),
                 artist_ids: track.map(|t| t.artist_ids.clone()).unwrap_or_default(),
                 album_artist_ids: r.album_artist_ids.clone(),
-                release_group_id: r
-                    .release_group_id
-                    .clone()
-                    .unwrap_or_default(),
+                release_group_id: r.release_group_id.clone().unwrap_or_default(),
                 isrcs: track.map(|t| t.isrcs.clone()).unwrap_or_default(),
             }
         })
@@ -421,10 +418,11 @@ pub fn read_device_track_to_wav(
     // 1/75 s); seek to the track's start block and read its whole region
     let pcm_bytes = entry.region_length() * todo::CDDA_BLOCKSIZE;
     let offset = entry.region_start() * todo::CDDA_BLOCKSIZE;
-    f.seek(SeekFrom::Start(offset)).map_err(|source| PipelineError::Io {
-        path: device.to_path_buf(),
-        source,
-    })?;
+    f.seek(SeekFrom::Start(offset))
+        .map_err(|source| PipelineError::Io {
+            path: device.to_path_buf(),
+            source,
+        })?;
     let mut pcm = vec![0u8; pcm_bytes as usize];
     f.read_exact(&mut pcm).map_err(|source| PipelineError::Io {
         path: device.to_path_buf(),
@@ -469,6 +467,8 @@ pub struct TrackStatus {
     pub name: String,
     pub dae: DaeStatus,
     pub enc: EncStatus,
+    /// Whether the track is selected for processing (the web UI checkbox).
+    pub selected: bool,
     /// Final (templated) workdir-relative path of the encoded file, set once
     /// the track is finalized; lets a runtime refresh find finished files to
     /// re-tag/re-embed. `None` until finalized.
@@ -488,6 +488,40 @@ pub struct StatusSnapshot {
     pub last_error: Option<String>,
 }
 
+/// Build the UI track list: one entry per **audio** track in the TOC (the
+/// checkbox rows), flagged `selected` iff it's in the todo (being processed).
+/// Unselected tracks show Pending (they're not processed this run). Names
+/// resolve to the release title when known, else the working stem. Shared by
+/// the pipeline's live snapshot and the session's initial snapshot.
+pub fn build_track_statuses(
+    toc: &Toc,
+    items: &[TodoItem],
+    release: Option<&Release>,
+    disc_id: &str,
+) -> Vec<TrackStatus> {
+    toc.entries
+        .iter()
+        .filter(|e| e.is_ripped())
+        .map(|e| {
+            let number = e.number;
+            let item = items.iter().find(|i| i.number == number);
+            let title = track_meta(release, number, disc_id).title;
+            TrackStatus {
+                number,
+                name: if title.is_empty() {
+                    format!("track_{number:02}")
+                } else {
+                    title
+                },
+                dae: item.map(|i| i.dae).unwrap_or_default(),
+                enc: item.map(|i| i.enc).unwrap_or_default(),
+                selected: item.is_some(),
+                path: None,
+            }
+        })
+        .collect()
+}
+
 /// Control commands from the UI (curses keys / web controls) to the pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Control {
@@ -504,6 +538,11 @@ pub enum Control {
     RefreshArt,
     /// Full refresh: metadata + cover art in one shot (the TUI `r` key).
     RefreshAll,
+    /// Toggle a track's selection (the web UI checkbox): records which tracks
+    /// are selected for processing. The pipeline's todo is already built, so
+    /// this updates the live snapshot's selection state (it shapes the next
+    /// run/resume, not the in-flight todo).
+    Select { track: u32, selected: bool },
 }
 
 /// Shared abort state for the pipeline, driven by the UI's Abort control. Uses
@@ -612,14 +651,16 @@ async fn apply_refresh(
             .clone()
             .or_else(|| shared.lock().unwrap().release.clone());
         match release {
-            Some(rel) => match crate::albumart::fetch_cover_art_files_fresh(&rel, &opts.discogs_token).await
-            {
-                Some(files) => files.into_iter().next().map(|f| f.art),
-                None => {
-                    errors.push("no cover art found from any provider".to_string());
-                    None
+            Some(rel) => {
+                match crate::albumart::fetch_cover_art_files_fresh(&rel, &opts.discogs_token).await
+                {
+                    Some(files) => files.into_iter().next().map(|f| f.art),
+                    None => {
+                        errors.push("no cover art found from any provider".to_string());
+                        None
+                    }
                 }
-            },
+            }
             None => None, // no release to query art for
         }
     } else {
@@ -816,15 +857,13 @@ impl<'a> Pipeline<'a> {
                 if todo::is_encoded_complete(&working) || todo::is_encoded_complete(&templated) {
                     item.dae = DaeStatus::Done;
                     item.enc = EncStatus::Done;
-                } else if let Some(e) = self
-                    .toc
-                    .entries
-                    .iter()
-                    .find(|e| e.number == item.number)
-                {
+                } else if let Some(e) = self.toc.entries.iter().find(|e| e.number == item.number) {
                     let wav = item.wav_path(self.workdir);
                     let wav_templated = self.workdir.join(naming::track_rel_path(
-                        &rules, &meta, item.number, "wav",
+                        &rules,
+                        &meta,
+                        item.number,
+                        "wav",
                     ));
                     if todo::is_wav_complete(&wav, e.pregap, e.length)
                         || todo::is_wav_complete(&wav_templated, e.pregap, e.length)
@@ -857,25 +896,7 @@ impl<'a> Pipeline<'a> {
             workdir: self.workdir.to_path_buf(),
             disc_id: disc_id.clone(),
             release: release.clone(),
-            tracks: items
-                .iter()
-                .map(|i| {
-                    // show the resolved track title when a release is known; fall
-                    // back to the pre-metadata working stem otherwise
-                    let title = track_meta(release.as_ref(), i.number, &disc_id).title;
-                    TrackStatus {
-                        number: i.number,
-                        name: if title.is_empty() {
-                            i.name.clone()
-                        } else {
-                            title
-                        },
-                        dae: i.dae,
-                        enc: i.enc,
-                        path: None,
-                    }
-                })
-                .collect(),
+            tracks: build_track_statuses(&self.toc, &items, release.as_ref(), &disc_id),
             last_error: None,
         }));
         let _ = self.status_tx.send(shared.lock().unwrap().clone());
@@ -900,6 +921,20 @@ impl<'a> Pipeline<'a> {
                     let (want_meta, want_art) = match cmd {
                         Control::Abort => {
                             handler_abort.abort();
+                            continue;
+                        }
+                        Control::Select { track, selected } => {
+                            // update the live snapshot's selection state (the
+                            // todo is already built; this shapes the next
+                            // run/resume and keeps the checkbox in sync)
+                            let snap = {
+                                let mut s = handler_shared.lock().unwrap();
+                                if let Some(t) = s.tracks.iter_mut().find(|t| t.number == track) {
+                                    t.selected = selected;
+                                }
+                                s.clone()
+                            };
+                            let _ = handler_tx.send(snap);
                             continue;
                         }
                         Control::RefreshMeta => (true, false),
@@ -1000,9 +1035,7 @@ impl<'a> Pipeline<'a> {
                     move |dae: DaeStatus, enc: EncStatus| {
                         let snap = {
                             let mut s = shared.lock().unwrap();
-                            if let Some(t) =
-                                s.tracks.iter_mut().find(|t| t.number == item.number)
-                            {
+                            if let Some(t) = s.tracks.iter_mut().find(|t| t.number == item.number) {
                                 t.dae = dae;
                                 t.enc = enc;
                             }
@@ -1136,8 +1169,8 @@ impl<'a> Pipeline<'a> {
                         Err(PipelineError::Aborted) => {
                             // hard abort: remove the partial output, mark aborted
                             report.enc = EncStatus::Aborted;
-                            let _ = tokio::fs::remove_file(item.encoded_path(&workdir, spec.ext))
-                                .await;
+                            let _ =
+                                tokio::fs::remove_file(item.encoded_path(&workdir, spec.ext)).await;
                         }
                         Err(e) => {
                             report.enc = EncStatus::Failed;
@@ -1285,6 +1318,7 @@ async fn db_record_artifact(
             checksum,
             encoder,
             settings,
+            selected: Some(true),
             parent_path: Some(parent),
         };
         if let Err(e) = db.record_artifact(&rec) {
@@ -1362,9 +1396,7 @@ async fn do_dae(
                     // some drives (virtual / audio-only) reject plain block
                     // reads and need SCSI/MMC-style reads — fall back to the
                     // external ripper, which handles those
-                    Err(PipelineError::Io { .. }) => {
-                        rip_with_binary(opts, item, workdir).await
-                    }
+                    Err(PipelineError::Io { .. }) => rip_with_binary(opts, item, workdir).await,
                     Err(e) => Err(e),
                 }
             }
@@ -1534,7 +1566,11 @@ async fn do_otf(
     meta: &TrackMeta,
 ) -> Result<(), PipelineError> {
     let rip_args = apply_nice(rip_command(opts, item, workdir, true), opts.nice);
-    let enc_template = if opts.vbr { spec.vbr_otf_cmd } else { spec.otf_cmd };
+    let enc_template = if opts.vbr {
+        spec.vbr_otf_cmd
+    } else {
+        spec.otf_cmd
+    };
     let enc_args = apply_nice(
         build_command(enc_template, item, spec, opts, meta, workdir, true),
         opts.nice,
@@ -1623,7 +1659,7 @@ async fn run_command(args: &[String]) -> Result<std::process::Output, PipelineEr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::toc::{Media, TrackType, TocEntry};
+    use crate::toc::{Media, TocEntry, TrackType};
 
     fn item(n: u32) -> TodoItem {
         TodoItem::new(n)
@@ -1818,7 +1854,10 @@ mod tests {
         assert_eq!(u32::from_le_bytes([wav[16], wav[17], wav[18], wav[19]]), 16);
         assert_eq!(u16::from_le_bytes([wav[20], wav[21]]), 1); // PCM
         assert_eq!(u16::from_le_bytes([wav[22], wav[23]]), 2); // channels
-        assert_eq!(u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]), 44100);
+        assert_eq!(
+            u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]),
+            44100
+        );
         assert_eq!(&wav[36..40], b"data");
         assert_eq!(u32::from_le_bytes([wav[40], wav[41], wav[42], wav[43]]), 4);
         assert_eq!(&wav[44..48], &pcm);
@@ -1939,9 +1978,7 @@ mod tests {
         };
         // deterministic raw CDDA image: 300 blocks × 2352 bytes
         let write_image = |dir: &Path| {
-            let raw: Vec<u8> = (0..300u64 * 2352)
-                .map(|i| ((i * 37) % 256) as u8)
-                .collect();
+            let raw: Vec<u8> = (0..300u64 * 2352).map(|i| ((i * 37) % 256) as u8).collect();
             std::fs::write(dir.join("data.bin"), raw).unwrap();
         };
         let test_opts = |dir: &Path| {
@@ -1996,13 +2033,10 @@ mod tests {
         let pipe_b = Pipeline::new(&toc, &opts_b, &dir_b).with_control(control_rx);
         // run the rip, sending abort partway through (concurrently via join!,
         // so the pipeline keeps borrowing the local toc/opts/workdir)
-        let (first, ()) = tokio::join!(
-            pipe_b.run(),
-            async {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-                control_tx.send(Control::Abort).unwrap();
-            },
-        );
+        let (first, ()) = tokio::join!(pipe_b.run(), async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            control_tx.send(Control::Abort).unwrap();
+        },);
         let _ = first.unwrap();
         // resume: run the same pipeline again to finish the incomplete tracks
         let second = pipe_b.run().await.unwrap();
@@ -2046,9 +2080,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         // deterministic raw CDDA image: 300 blocks × 2352 bytes
-        let raw: Vec<u8> = (0..300u64 * 2352)
-            .map(|i| ((i * 37) % 256) as u8)
-            .collect();
+        let raw: Vec<u8> = (0..300u64 * 2352).map(|i| ((i * 37) % 256) as u8).collect();
         std::fs::write(dir.join("data.bin"), &raw).unwrap();
 
         let mut opts = Options::default();

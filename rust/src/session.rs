@@ -40,7 +40,7 @@ use crate::config::{Options, RcEntry};
 use crate::db::Db;
 use crate::discid;
 use crate::metadata::{self, MetadataResult};
-use crate::pipeline::{Control, Pipeline, StatusSnapshot, TrackStatus, track_meta};
+use crate::pipeline::{Control, Pipeline, StatusSnapshot, build_track_statuses};
 use crate::toc::{self, Toc};
 use crate::todo;
 use crate::workdir;
@@ -308,16 +308,14 @@ impl SessionManager {
         let toc = match device_toc {
             Ok(t) => t,
             Err(_) => match from_tocfile {
-                Some(path) => {
-                    tokio::task::spawn_blocking(move || toc::parse_cdrdao_toc(&path))
-                        .await
-                        .map_err(|e| SessionError::Toc(e.to_string()))?
-                        .map_err(|e| SessionError::Toc(e.to_string()))?
-                }
+                Some(path) => tokio::task::spawn_blocking(move || toc::parse_cdrdao_toc(&path))
+                    .await
+                    .map_err(|e| SessionError::Toc(e.to_string()))?
+                    .map_err(|e| SessionError::Toc(e.to_string()))?,
                 None => {
                     return Err(SessionError::Toc(
                         "could not read the drive's TOC and no from_tocfile is set".to_string(),
-                    ))
+                    ));
                 }
             },
         };
@@ -436,6 +434,73 @@ impl SessionManager {
         }
     }
 
+    /// Toggle a track's selection (the web UI checkbox). Rewrites the tab's
+    /// `tracks` spec (the selection source of truth — the `tracks` rc/CLI
+    /// setting seeds it), records the choice to the provenance DB, and
+    /// refreshes the live snapshot so the checkbox state sticks. Selection is
+    /// per-tab (transient); only selected tracks are processed.
+    pub fn select_track(
+        &self,
+        disc_id: &str,
+        track: u32,
+        selected: bool,
+    ) -> Result<(), SessionError> {
+        let tab = self.find(disc_id)?;
+        // the audio tracks (the toggleable set)
+        let audio: Vec<u32> = tab
+            .toc
+            .entries
+            .iter()
+            .filter(|e| e.is_ripped())
+            .map(|e| e.number)
+            .collect();
+        let last = audio.last().copied().unwrap_or(0);
+        // 1. rewrite the `tracks` spec: parse the current selection, toggle,
+        //    re-serialize (an absent/bad spec means "all selected")
+        let new_spec = {
+            let opts = tab.opts.lock().unwrap();
+            let mut set: Vec<u32> = match opts.tracks.as_deref() {
+                Some(spec) => todo::parse_track_spec(spec, last)
+                    .map(|v| v.into_iter().filter(|n| audio.contains(n)).collect())
+                    .unwrap_or_else(|_| audio.clone()),
+                None => audio.clone(),
+            };
+            if selected {
+                if !set.contains(&track) {
+                    set.push(track);
+                }
+            } else {
+                set.retain(|&n| n != track);
+            }
+            set.retain(|n| audio.contains(n));
+            set.sort_unstable();
+            todo::tracks_to_spec(&set)
+        };
+        {
+            let mut opts = tab.opts.lock().unwrap();
+            opts.tracks = Some(new_spec);
+        }
+        // 2. record the choice to the provenance DB (existing artifact rows;
+        //    a no-op before the track has artifacts)
+        let _ = self.db.set_selected(disc_id, track, selected);
+        // 3. refresh the live snapshot so the checkbox state persists
+        let running = tab.control_tx.lock().unwrap().is_some();
+        if running {
+            // a rip is running: steer the pipeline's shared snapshot via control
+            if let Some(tx) = tab.control_tx.lock().unwrap().as_ref() {
+                let _ = tx.send(Control::Select { track, selected });
+            }
+        } else if let Some(mut snap) = tab.latest.lock().unwrap().clone() {
+            // idle: update the latest snapshot + emit (the tracker task keeps
+            // `latest` fresh for /api/status and the SSE stream)
+            if let Some(t) = snap.tracks.iter_mut().find(|t| t.number == track) {
+                t.selected = selected;
+            }
+            let _ = tab.status_tx.send(snap);
+        }
+        Ok(())
+    }
+
     /// Find a tab by disc id.
     pub fn find(&self, disc_id: &str) -> Result<Arc<RipTab>, SessionError> {
         let tabs = self.tabs.lock().unwrap();
@@ -465,8 +530,10 @@ impl SessionManager {
     }
 
     /// Subscribe to a tab's status stream (for the per-tab SSE endpoint).
-    pub fn subscribe(&self, disc_id: &str) -> Result<broadcast::Receiver<StatusSnapshot>, SessionError>
-    {
+    pub fn subscribe(
+        &self,
+        disc_id: &str,
+    ) -> Result<broadcast::Receiver<StatusSnapshot>, SessionError> {
         let tab = self.find(disc_id)?;
         Ok(tab.status_tx.subscribe())
     }
@@ -479,10 +546,7 @@ impl SessionManager {
     }
 
     /// Settings for a context (`None` = global, `Some` = a disc tab).
-    pub fn get_settings(
-        &self,
-        disc_id: Option<&str>,
-    ) -> Result<Map<String, Value>, SessionError> {
+    pub fn get_settings(&self, disc_id: Option<&str>) -> Result<Map<String, Value>, SessionError> {
         match disc_id {
             Some(id) => {
                 let tab = self.find(id)?;
@@ -504,10 +568,20 @@ impl SessionManager {
         disc_id: Option<&str>,
         edits: &HashMap<String, String>,
     ) -> Result<Map<String, Value>, SettingsError> {
-        let keys = if disc_id.is_some() { CD_EDITABLE } else { EDITABLE };
+        let keys = if disc_id.is_some() {
+            CD_EDITABLE
+        } else {
+            EDITABLE
+        };
         // validate + apply to a copy; commit only if every edit is valid
         let mut new_opts = match disc_id {
-            Some(id) => self.find(id).map_err(|_| SettingsError::UnknownDisc(id.to_string()))?.opts.lock().unwrap().clone(),
+            Some(id) => self
+                .find(id)
+                .map_err(|_| SettingsError::UnknownDisc(id.to_string()))?
+                .opts
+                .lock()
+                .unwrap()
+                .clone(),
             None => self.global.lock().unwrap().clone(),
         };
         let mut errors = Vec::new();
@@ -606,25 +680,7 @@ impl SessionManager {
             .as_ref()
             .and_then(|r| r.releases.first().cloned());
         let disc_id = tab.disc_id.clone();
-        let tracks = items
-            .iter()
-            .map(|i| {
-                // resolved track title when a release is known, else the
-                // pre-metadata working stem
-                let title = track_meta(release.as_ref(), i.number, &disc_id).title;
-                TrackStatus {
-                    number: i.number,
-                    name: if title.is_empty() {
-                        i.name.clone()
-                    } else {
-                        title
-                    },
-                    dae: i.dae,
-                    enc: i.enc,
-                    path: None,
-                }
-            })
-            .collect();
+        let tracks = build_track_statuses(&tab.toc, &items, release.as_ref(), &disc_id);
         let snap = StatusSnapshot {
             workdir,
             disc_id,
@@ -661,7 +717,9 @@ async fn run_rip(
             return;
         }
     };
-    let release = query_result.as_ref().and_then(|r| r.releases.first().cloned());
+    let release = query_result
+        .as_ref()
+        .and_then(|r| r.releases.first().cloned());
     let out_dir = if wd.created && opts.artifacts_with_tracks {
         match &release {
             Some(rel) => workdir::rename_to_template(&opts.workdir, &wd.path, &opts, rel)
@@ -672,7 +730,9 @@ async fn run_rip(
         wd.path.clone()
     };
     // alongside-the-tracks artifacts (the original's layout)
-    if opts.artifacts_with_tracks && let Some(result) = &query_result {
+    if opts.artifacts_with_tracks
+        && let Some(result) = &query_result
+    {
         let stem = match opts.server {
             crate::config::MetadataServer::Musicbrainz => "jack.musicbrainz",
             _ => "jack.freedb",
@@ -723,7 +783,10 @@ fn settings_map(opts: &Options, keys: &[&str]) -> Map<String, Value> {
 
 /// Merge edited entries into the existing rc file (creating it if absent),
 /// preserving any other entries already present.
-fn persist_settings(rc_path: &PathBuf, edits: &[RcEntry]) -> Result<(), crate::config::ConfigError> {
+fn persist_settings(
+    rc_path: &PathBuf,
+    edits: &[RcEntry],
+) -> Result<(), crate::config::ConfigError> {
     let mut entries = std::fs::read_to_string(rc_path)
         .map(|text| crate::config::parse_rc(&text).entries)
         .unwrap_or_default();
@@ -777,7 +840,10 @@ mod tests {
         let toc = sample_toc();
         let t1 = session.add_tab(toc.clone()).unwrap();
         let t2 = session.add_tab(toc.clone()).unwrap(); // same disc
-        assert!(Arc::ptr_eq(&t1, &t2), "same disc id must select the same tab");
+        assert!(
+            Arc::ptr_eq(&t1, &t2),
+            "same disc id must select the same tab"
+        );
         assert_eq!(session.list_tabs().len(), 1);
         // a different TOC adds a second tab
         let other = toc::Toc {
@@ -819,6 +885,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn select_track_toggles_the_tracks_spec() {
+        let (session, wd) = session("select");
+        let tab = session.add_tab(sample_toc()).unwrap();
+        let disc = tab.disc_id.clone();
+        // sample_toc has 3 audio tracks; deselect track 1
+        session.select_track(&disc, 1, false).unwrap();
+        let spec = tab.opts.lock().unwrap().tracks.clone().unwrap();
+        assert_eq!(
+            todo::parse_track_spec(&spec, 99).unwrap(),
+            vec![2, 3],
+            "track 1 deselected: {spec}"
+        );
+        // re-select track 1 → back to all three
+        session.select_track(&disc, 1, true).unwrap();
+        let spec = tab.opts.lock().unwrap().tracks.clone().unwrap();
+        assert_eq!(
+            todo::parse_track_spec(&spec, 99).unwrap(),
+            vec![1, 2, 3],
+            "track 1 re-selected: {spec}"
+        );
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
     async fn emit_initial_snapshot_renders_tab_before_rip() {
         let wd = temp_workdir("emit-snap");
         let mut opts = Options::default();
@@ -830,14 +920,20 @@ mod tests {
         let disc_id = tab.disc_id.clone();
         let mut rx = tab.status_tx.subscribe();
         SessionManager::emit_initial_snapshot(&tab);
-        let snap = rx.recv().await.expect("emit_initial_snapshot sends a snapshot");
+        let snap = rx
+            .recv()
+            .await
+            .expect("emit_initial_snapshot sends a snapshot");
         assert_eq!(snap.tracks.len(), 3, "one TrackStatus per audio track");
         assert_eq!(snap.disc_id, disc_id);
         assert_eq!(
             snap.workdir, wd,
             "workdir placeholder is the root until the rip finalizes the album dir"
         );
-        assert!(snap.release.is_none(), "no release before the metadata query");
+        assert!(
+            snap.release.is_none(),
+            "no release before the metadata query"
+        );
         assert_eq!(
             snap.tracks[0].name, "track_01",
             "generic working-stem names without a release"
@@ -870,7 +966,11 @@ mod tests {
         let tab_opts = tab.opts.lock().unwrap();
         assert_eq!(tab_opts.from_image, None, "+ tab rips from the drive");
         assert_eq!(tab_opts.from_tocfile, None, "+ tab is not toc-file based");
-        assert_eq!(tab.toc.entries.len(), 2, "toc parsed from the fallback file");
+        assert_eq!(
+            tab.toc.entries.len(),
+            2,
+            "toc parsed from the fallback file"
+        );
         let _ = std::fs::remove_dir_all(&wd);
     }
 
@@ -974,7 +1074,10 @@ mod tests {
         edits.insert("encoder_name".to_string(), "flac".to_string());
         session.set_settings(None, &edits).unwrap();
         let rc_text = std::fs::read_to_string(wd.join("jack4rc")).unwrap();
-        assert!(rc_text.contains("encoder_name: flac"), "global edit persisted");
+        assert!(
+            rc_text.contains("encoder_name: flac"),
+            "global edit persisted"
+        );
         // tab edit is transient (not written to the rc)
         let mut tab_edits = HashMap::new();
         tab_edits.insert("quality".to_string(), "8".to_string());
@@ -983,7 +1086,10 @@ mod tests {
             .unwrap();
         assert_eq!(map.get("quality").unwrap(), "8");
         let rc_text2 = std::fs::read_to_string(wd.join("jack4rc")).unwrap();
-        assert!(!rc_text2.contains("quality"), "tab edit must not touch the rc");
+        assert!(
+            !rc_text2.contains("quality"),
+            "tab edit must not touch the rc"
+        );
         // an invalid value rejects the batch
         let mut bad = HashMap::new();
         bad.insert("quality".to_string(), "99".to_string()); // out of range

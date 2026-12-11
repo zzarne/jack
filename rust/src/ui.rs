@@ -6,8 +6,8 @@
 //! via [`Ui::run`], consuming the pipeline's status stream and final report.
 //! [`UiBackend`] picks one at runtime (including the `auto` policy).
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -299,12 +299,7 @@ impl CursesUi {
             let height = (help.len() + 4) as u16;
             let y = area.height.saturating_sub(height) / 2;
             let x = area.width.saturating_sub(width) / 2;
-            let help_area = Rect::new(
-                x,
-                y,
-                width.min(area.width),
-                height.min(area.height),
-            );
+            let help_area = Rect::new(x, y, width.min(area.width), height.min(area.height));
             frame.render_widget(
                 Block::new().title(" help ").borders(Borders::ALL),
                 help_area,
@@ -418,9 +413,7 @@ pub fn pick_backend(
 ) -> UiBackend {
     match terminal {
         TerminalBackend::Dumb => UiBackend::Dumb(DumbUi::new()),
-        TerminalBackend::Curses => {
-            UiBackend::Curses(CursesUi::new().with_control(control_tx))
-        }
+        TerminalBackend::Curses => UiBackend::Curses(CursesUi::new().with_control(control_tx)),
         TerminalBackend::Auto => {
             if interactive_terminal() {
                 UiBackend::Curses(CursesUi::new().with_control(control_tx))
@@ -478,16 +471,8 @@ fn track_line_raw(t: &crate::pipeline::TrackStatus) -> String {
 /// `(dae_done, enc_done, errors, total)` counts for a snapshot.
 fn summary(s: &StatusSnapshot) -> (usize, usize, usize, usize) {
     let total = s.tracks.len();
-    let dae_done = s
-        .tracks
-        .iter()
-        .filter(|t| t.dae == DaeStatus::Done)
-        .count();
-    let enc_done = s
-        .tracks
-        .iter()
-        .filter(|t| t.enc == EncStatus::Done)
-        .count();
+    let dae_done = s.tracks.iter().filter(|t| t.dae == DaeStatus::Done).count();
+    let enc_done = s.tracks.iter().filter(|t| t.enc == EncStatus::Done).count();
     let errors = s
         .tracks
         .iter()
@@ -564,6 +549,7 @@ mod tests {
                     name: "track_01".into(),
                     dae: DaeStatus::Done,
                     enc: EncStatus::Done,
+                    selected: true,
                     path: None,
                 },
                 TrackStatus {
@@ -571,6 +557,7 @@ mod tests {
                     name: "track_02".into(),
                     dae: DaeStatus::Reading,
                     enc: EncStatus::Pending,
+                    selected: true,
                     path: None,
                 },
             ],

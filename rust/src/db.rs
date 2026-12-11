@@ -30,6 +30,9 @@ pub struct ArtifactRecord {
     pub encoder: Option<String>,
     /// JSON blob of the effective settings that produced it.
     pub settings: Option<String>,
+    /// Whether the track is selected for processing (the web UI checkbox);
+    /// `None` = unset. Set when the artifact is recorded and on each toggle.
+    pub selected: Option<bool>,
     /// Derivation source (lineage): the device/image the WAV was read from, or
     /// the parent artifact this one was encoded from.
     pub parent_path: Option<String>,
@@ -169,13 +172,14 @@ impl Db {
         conn.execute(
             "INSERT INTO artifacts
                  (disc_id, track_number, artifact, path, checksum, encoder,
-                  settings, deleted, last_changed, parent_path)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9)
+                  settings, selected, deleted, last_changed, parent_path)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10)
              ON CONFLICT(disc_id, track_number, path) DO UPDATE SET
                  artifact     = excluded.artifact,
                  checksum     = excluded.checksum,
                  encoder      = excluded.encoder,
                  settings     = excluded.settings,
+                 selected     = excluded.selected,
                  deleted      = 0,
                  last_changed = excluded.last_changed,
                  parent_path  = excluded.parent_path",
@@ -187,6 +191,7 @@ impl Db {
                 rec.checksum,
                 rec.encoder,
                 rec.settings,
+                rec.selected,
                 Db::now_rfc3339(),
                 rec.parent_path,
             ],
@@ -236,6 +241,21 @@ impl Db {
         )
         .map_err(|e| self.sqlite_err(e))?;
         tx.commit().map_err(|e| self.sqlite_err(e))?;
+        Ok(())
+    }
+
+    /// Set the `selected` flag for every artifact of a disc + track (called
+    /// when the user toggles a track's selection, so the DB reflects the
+    /// current choice). A no-op if the track has no artifact rows yet (it has
+    /// not been ripped).
+    pub fn set_selected(&self, disc_id: &str, track: u32, selected: bool) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE artifacts SET selected = ?3, last_changed = ?4
+             WHERE disc_id = ?1 AND track_number = ?2",
+            params![disc_id, track as i64, selected as i64, Db::now_rfc3339()],
+        )
+        .map_err(|e| self.sqlite_err(e))?;
         Ok(())
     }
 
@@ -309,6 +329,7 @@ mod tests {
                 Some("flac".into())
             },
             settings: None,
+            selected: Some(true),
             parent_path: None,
         }
     }
@@ -406,6 +427,31 @@ mod tests {
         let rows = db.artifacts_for_disc("p1.D").unwrap();
         assert_eq!(rows.len(), 1, "the old row at the target is replaced");
         assert_eq!(rows[0].path, "/w/01.Title.flac");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_selected_updates_track_rows() {
+        let (db, dir) = temp_db("set_selected");
+        db.record_artifact(&rec("p1.D", 1, "wav", "/w/track_01.wav"))
+            .unwrap();
+        db.record_artifact(&rec("p1.D", 1, "flac", "/w/track_01.flac"))
+            .unwrap();
+        db.record_artifact(&rec("p1.D", 2, "flac", "/w/track_02.flac"))
+            .unwrap();
+        // deselect track 1 → both its rows flip; track 2 is untouched
+        db.set_selected("p1.D", 1, false).unwrap();
+        let rows = db.artifacts_for_disc("p1.D").unwrap();
+        for r in rows.iter().filter(|r| r.track_number == 1) {
+            assert_eq!(r.selected, Some(false), "track 1 artifact deselected");
+        }
+        for r in rows.iter().filter(|r| r.track_number == 2) {
+            assert_eq!(
+                r.selected,
+                Some(true),
+                "track 2 untouched (rec defaults selected)"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

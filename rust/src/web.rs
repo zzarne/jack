@@ -26,13 +26,13 @@ use std::collections::HashMap;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
 
+use axum::Router;
 use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, Json};
-use axum::http::StatusCode;
 use axum::routing::{delete, get, post};
-use axum::Router;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio_stream::{StreamExt, wrappers::BroadcastStream};
 
 use crate::pipeline::Control;
@@ -52,12 +52,11 @@ pub fn parse_serve_addr(spec: &str) -> anyhow::Result<SocketAddr> {
     let (host, port_str) = match spec.rsplit_once(':') {
         Some((host, port)) if !host.is_empty() => (host, port),
         Some((_, port)) => ("0.0.0.0", port), // ":2424"
-        None => ("0.0.0.0", spec),             // "2424"
+        None => ("0.0.0.0", spec),            // "2424"
     };
-    let port: u16 = port_str
-        .trim()
-        .parse()
-        .map_err(|_| anyhow::anyhow!("invalid port '{port_str}' (expected [ip:]port, e.g. 2424)"))?;
+    let port: u16 = port_str.trim().parse().map_err(|_| {
+        anyhow::anyhow!("invalid port '{port_str}' (expected [ip:]port, e.g. 2424)")
+    })?;
     let mut addrs = format!("{host}:{port}")
         .to_socket_addrs()
         .map_err(|e| anyhow::anyhow!("cannot resolve '{host}': {e}"))?;
@@ -68,7 +67,10 @@ pub fn parse_serve_addr(spec: &str) -> anyhow::Result<SocketAddr> {
 
 /// Bind `addr` and spawn the web server task. Returns the join handle; the
 /// process may exit without awaiting it (the server dies with the process).
-pub fn spawn(addr: SocketAddr, session: Arc<SessionManager>) -> std::io::Result<tokio::task::JoinHandle<()>> {
+pub fn spawn(
+    addr: SocketAddr,
+    session: Arc<SessionManager>,
+) -> std::io::Result<tokio::task::JoinHandle<()>> {
     let listener = std::net::TcpListener::bind(addr)?;
     listener.set_nonblocking(true)?;
     let listener = tokio::net::TcpListener::from_std(listener)?;
@@ -81,6 +83,7 @@ pub fn spawn(addr: SocketAddr, session: Arc<SessionManager>) -> std::io::Result<
         .route("/api/events", get(events))
         .route("/cover", get(cover))
         .route("/api/control", post(post_control))
+        .route("/api/select", post(post_select))
         .route("/api/settings", get(get_settings).post(post_settings))
         .with_state(state);
     Ok(tokio::spawn(async move {
@@ -111,8 +114,11 @@ async fn add_tab(
     body: Option<Json<Value>>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     // a {"device": …} body overrides the configured cdrom for this read
-    let device = body
-        .and_then(|b| b.0.get("device").and_then(|v| v.as_str()).map(str::to_string));
+    let device = body.and_then(|b| {
+        b.0.get("device")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    });
     match state.session.add_new_tab(device).await {
         Ok(tab) => Ok(Json(json!({
             "disc_id": tab.disc_id,
@@ -158,8 +164,10 @@ async fn get_status(
 async fn events(
     State(state): State<Arc<WebState>>,
     Query(params): Query<HashMap<String, String>>,
-) -> Result<Sse<impl tokio_stream::Stream<Item = Result<Event, std::convert::Infallible>>>, (StatusCode, Json<Value>)>
-{
+) -> Result<
+    Sse<impl tokio_stream::Stream<Item = Result<Event, std::convert::Infallible>>>,
+    (StatusCode, Json<Value>),
+> {
     let disc = params
         .get("disc")
         .ok_or_else(|| bad_request("a 'disc' query parameter is required"))?;
@@ -229,11 +237,40 @@ async fn post_control(
         _ => {
             return Err(bad_request(
                 "action must be 'start', 'abort', 'refresh_meta', or 'refresh_art'",
-            ))
+            ));
         }
     };
     state.session.control(disc, cmd).map_err(session_err)?;
     Ok(Json(json!({ "ok": true, "action": action })))
+}
+
+/// Toggle a track's selection: `{"disc": …, "track": N, "selected": bool}`.
+/// Rewrites the tab's `tracks` spec (the selection source of truth), records
+/// the choice to the provenance DB, and refreshes the live snapshot (the
+/// checkbox state). Only selected tracks are processed by the rip.
+async fn post_select(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let disc = body.get("disc").and_then(|v| v.as_str()).unwrap_or("");
+    if disc.is_empty() {
+        return Err(bad_request("a 'disc' is required"));
+    }
+    let track = body
+        .get("track")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| bad_request("a 'track' number is required"))? as u32;
+    let selected = body
+        .get("selected")
+        .and_then(|v| v.as_bool())
+        .ok_or_else(|| bad_request("'selected' must be a boolean"))?;
+    state
+        .session
+        .select_track(disc, track, selected)
+        .map_err(session_err)?;
+    Ok(Json(
+        json!({ "ok": true, "track": track, "selected": selected }),
+    ))
 }
 
 /// Current settings as a JSON object (rc key → string value): the global set
@@ -242,7 +279,10 @@ async fn get_settings(
     State(state): State<Arc<WebState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    match state.session.get_settings(params.get("disc").map(|s| s.as_str())) {
+    match state
+        .session
+        .get_settings(params.get("disc").map(|s| s.as_str()))
+    {
         Ok(map) => Ok(Json(Value::Object(map))),
         Err(e) => Err(not_found(e)),
     }
@@ -257,9 +297,14 @@ async fn post_settings(
     Query(params): Query<HashMap<String, String>>,
     Json(edits): Json<HashMap<String, String>>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    match state.session.set_settings(params.get("disc").map(|s| s.as_str()), &edits) {
+    match state
+        .session
+        .set_settings(params.get("disc").map(|s| s.as_str()), &edits)
+    {
         Ok(map) => Ok(Json(json!({ "ok": true, "settings": Value::Object(map) }))),
-        Err(SettingsError::Invalid(errors)) => Err((StatusCode::BAD_REQUEST, Json(json!({ "errors": errors })))),
+        Err(SettingsError::Invalid(errors)) => {
+            Err((StatusCode::BAD_REQUEST, Json(json!({ "errors": errors }))))
+        }
         Err(SettingsError::UnknownDisc(d)) => Err(not_found(SessionError::UnknownDisc(d))),
         Err(SettingsError::Rc(e)) => Err((
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -270,7 +315,10 @@ async fn post_settings(
 
 /// A 404 JSON error from a [`SessionError`].
 fn not_found(e: SessionError) -> (StatusCode, Json<Value>) {
-    (StatusCode::NOT_FOUND, Json(json!({ "errors": [e.to_string()] })))
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "errors": [e.to_string()] })),
+    )
 }
 
 /// A 400 JSON error.
@@ -395,7 +443,7 @@ button:disabled { background: #333; color: #888; cursor: default; }
     <div id="sum"></div>
     <img id="cover" src="" alt="cover art">
     <table>
-    <thead><tr><th>#</th><th>track</th><th>DAE</th><th>ENC</th></tr></thead>
+    <thead><tr><th title="select"></th><th>#</th><th>track</th><th>DAE</th><th>ENC</th></tr></thead>
     <tbody id="tracks"></tbody>
     </table>
   </div>
@@ -731,6 +779,11 @@ function renderProgress(s) {
     if (t.dae === 'failed' || t.enc === 'failed') err++;
     if (t.dae === 'aborted' || t.enc === 'aborted') aborted++;
     const tr = tb.insertRow();
+    const cb = tr.insertCell().appendChild(document.createElement('input'));
+    cb.type = 'checkbox';
+    cb.checked = t.selected;
+    cb.title = 'select track ' + t.number + ' for processing';
+    cb.addEventListener('change', () => selectTrack(t.number, cb.checked, cb));
     tr.insertCell().textContent = t.number;
     tr.insertCell().textContent = t.name;
     tr.insertCell().appendChild(badge(t.dae));
@@ -793,6 +846,17 @@ function ripAction(action) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ action, disc: selected }),
   }).then(() => refreshTabs()).catch(() => {});
+}
+
+// --- track selection (a checkbox to the left of each track) ---
+function selectTrack(track, on, cb) {
+    fetch('/api/select', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ disc: selected, track: track, selected: on }),
+    }).then(r => {
+        if (!r.ok) { cb.checked = !on; showBanner('select failed for track ' + track); }
+    }).catch(() => { cb.checked = !on; showBanner('select failed for track ' + track); });
 }
 
 document.getElementById('btn-rip').addEventListener('click', () => {
@@ -913,6 +977,17 @@ mod tests {
     }
 
     #[test]
+    fn page_has_track_selection() {
+        // each track row carries a selection checkbox (leftmost column), the
+        // toggle POSTs /api/select, and the snapshot's `selected` drives it
+        assert!(PAGE.contains("<th title=\"select\"></th>"));
+        assert!(PAGE.contains("cb.type = 'checkbox'"));
+        assert!(PAGE.contains("cb.checked = t.selected"));
+        assert!(PAGE.contains("function selectTrack"));
+        assert!(PAGE.contains("/api/select"));
+    }
+
+    #[test]
     fn page_has_refresh_controls_and_banner() {
         // the two refresh buttons (meta + art) and the error banner are present
         assert!(PAGE.contains("btn-refresh-meta"));
@@ -938,11 +1013,11 @@ mod tests {
     // -- endpoint tests (handlers called directly, no server) --
     // Path/Query/State/Json/json/StatusCode/HashMap/Arc/SessionManager come
     // from `super::*`; only these need importing:
-    use std::path::PathBuf;
     use crate::config::Options;
     use crate::db::Db;
     use crate::session::RipState;
     use crate::toc::Toc;
+    use std::path::PathBuf;
 
     /// A session over a throwaway workdir, for endpoint tests.
     fn web_session(name: &str) -> (Arc<SessionManager>, PathBuf) {
@@ -1058,12 +1133,9 @@ mod tests {
         assert_eq!(arr.len(), 1);
         assert_eq!(arr[0]["disc_id"], tab.disc_id);
         // close → the tab is removed
-        let Json(v) = close_tab(
-            State(state.clone()),
-            Path(tab.disc_id.clone()),
-        )
-        .await
-        .unwrap();
+        let Json(v) = close_tab(State(state.clone()), Path(tab.disc_id.clone()))
+            .await
+            .unwrap();
         assert_eq!(v["ok"], true);
         let Json(v) = list_tabs(State(state.clone())).await;
         assert_eq!(v.as_array().unwrap().len(), 0);
@@ -1083,7 +1155,9 @@ mod tests {
         });
         let tab = session.add_tab(sample_toc()).unwrap();
         // global get → the full editable set (incl. device, the + source)
-        let Json(v) = get_settings(State(state.clone()), Query(HashMap::new())).await.unwrap();
+        let Json(v) = get_settings(State(state.clone()), Query(HashMap::new()))
+            .await
+            .unwrap();
         assert!(v.get("encoder_name").is_some());
         assert!(v.get("device").is_some(), "device is web-editable (global)");
         // disc get → the rip-relevant subset (no device/workdir/terminal keys)
@@ -1124,6 +1198,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&wd);
     }
 
+    #[tokio::test]
+    async fn select_endpoint_toggles_track() {
+        let (session, wd) = web_session("select_ep");
+        let state = Arc::new(WebState {
+            session: session.clone(),
+        });
+        let tab = session.add_tab(sample_toc()).unwrap();
+        let disc = tab.disc_id.clone();
+        // toggle track 2 off → ok, echoing the track + state
+        let Json(v) = post_select(
+            State(state.clone()),
+            Json(serde_json::json!({ "disc": disc, "track": 2, "selected": false })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["track"], 2);
+        assert_eq!(v["selected"], false);
+        // the selection was recorded on the tab (a tracks spec now exists)
+        assert!(tab.opts.lock().unwrap().tracks.is_some());
+        // missing disc → 400
+        match post_select(
+            State(state.clone()),
+            Json(serde_json::json!({ "track": 1, "selected": true })),
+        )
+        .await
+        {
+            Err((status, _)) => assert_eq!(status, StatusCode::BAD_REQUEST),
+            Ok(_) => panic!("missing disc should be rejected"),
+        }
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
     #[test]
     fn snapshot_serializes_for_sse() {
         use crate::config::MetadataServer;
@@ -1149,6 +1256,7 @@ mod tests {
                 name: "track_01".into(),
                 dae: DaeStatus::Reading,
                 enc: EncStatus::Pending,
+                selected: true,
                 path: None,
             }],
             last_error: None,
@@ -1156,6 +1264,7 @@ mod tests {
         let json = serde_json::to_string(&snap).unwrap();
         assert!(json.contains("\"disc_id\":\"p1.XXX\""));
         assert!(json.contains("\"dae\":\"reading\""));
+        assert!(json.contains("\"selected\":true"));
         // the unused imports keep the test honest about the types involved
         let _ = TrackReport {
             number: 1,
