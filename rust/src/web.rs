@@ -623,7 +623,7 @@ tr.track-details > td { background: #1a1a1a; border-bottom: 1px solid #333;
     <div id="sum"></div>
     <img id="cover" src="" alt="cover art">
     <table>
-    <thead><tr><th title="select"></th><th>#</th><th title="play"></th><th>track</th><th>DAE</th><th>ENC</th><th></th></tr></thead>
+    <thead><tr><th title="select"></th><th>#</th><th title="play"></th><th>track</th><th title="length">length</th><th>DAE</th><th>ENC</th><th></th></tr></thead>
     <tbody id="tracks"></tbody>
     </table>
   </div>
@@ -1022,15 +1022,12 @@ function renderProgress(s) {
       play.addEventListener('click', () => playTrack(s.disc_id, t.number, t.name));
       playCell.appendChild(play);
     }
-    // track name + length (MM:SS.FF) after it
-    const nameCell = tr.insertCell();
-    nameCell.textContent = t.name;
-    if (t.length) {
-      const len = document.createElement('span');
-      len.className = 'track-length';
-      len.textContent = ' ' + t.length;
-      nameCell.appendChild(len);
-    }
+    // track name
+    tr.insertCell().textContent = t.name;
+    // length (MM:SS.FF) — its own column so the times align
+    const lenCell = tr.insertCell();
+    lenCell.className = 'track-length';
+    lenCell.textContent = t.length;
     // DAE (badge + delete the wav, when it exists)
     const daeCell = tr.insertCell();
     daeCell.appendChild(badge(t.dae));
@@ -1052,7 +1049,7 @@ function renderProgress(s) {
     // collapsible details row: shown when expanded, hidden entirely when collapsed
     const detailRow = tb.insertRow();
     detailRow.className = 'track-details';
-    detailRow.insertCell().colSpan = 7;
+    detailRow.insertCell().colSpan = 8;
     if (expandedTracks.has(trackKey(s.disc_id, t.number))) {
       detailRow.style.display = '';
       renderTrackDetails(s.disc_id, t.number);
@@ -1484,11 +1481,14 @@ mod tests {
 
     #[test]
     fn page_shows_track_length() {
-        // each track row shows its length (MM:SS.FF) after the name, in both
-        // the progress view (a muted span) and the TUI view (a column)
+        // each track row shows its length (MM:SS.FF) in its own column (so the
+        // times align), in both the progress view (a dedicated cell) and the
+        // TUI view (a column)
         assert!(PAGE.contains("track-length"));
-        assert!(PAGE.contains("len.textContent = ' ' + t.length"));
+        assert!(PAGE.contains("lenCell.textContent = t.length"));
         assert!(PAGE.contains("t.length.padEnd(9)"));
+        // the header carries a length column
+        assert!(PAGE.contains("<th title=\"length\">length</th>"));
     }
 
     #[test]
