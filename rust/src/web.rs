@@ -828,9 +828,12 @@ button:disabled { background: #333; color: #888; cursor: default; }
 .tui-pad { background: #111; color: #ddd; padding: .4rem .6rem; white-space: pre;
           min-height: 9rem; overflow-x: auto; }
 .tui-pad .active { color: #ffd75e; }
+/* top header: tabs anchored top-left, the player top-right; sticky on scroll */
+#header { display: flex; align-items: center; justify-content: space-between; gap: .8rem;
+          margin-bottom: .8rem; position: sticky; top: 0; z-index: 20;
+          background: #111; padding: .4rem 0; }
 /* tab bar */
-#tabbar { display: flex; gap: .3rem; flex-wrap: wrap; align-items: center;
-          margin-bottom: .8rem; }
+#tabbar { display: flex; gap: .3rem; flex-wrap: wrap; align-items: center; }
 .tab { background: #222; color: #bbb; border: 1px solid #444; padding: .3rem .7rem;
           cursor: pointer; border-radius: .3rem; font: inherit; display: inline-flex;
           align-items: center; gap: .45rem; }
@@ -853,9 +856,9 @@ button:disabled { background: #333; color: #888; cursor: default; }
           cursor: pointer; font-size: .85rem; margin-left: .3rem; }
 .artifact-delete:hover { color: #ff7b72; }
 tr.playing { background: #16202e; }
-/* now-playing bar (persistent across tabs while audio plays) */
+/* now-playing player (top-right of the header; persistent across tabs while audio plays) */
 #now-playing { display: flex; align-items: center; gap: .8rem; background: #1a1a1a;
-          border: 1px solid #444; border-radius: .3rem; padding: .5rem .8rem; margin-bottom: .8rem; }
+          border: 1px solid #444; border-radius: .3rem; padding: .5rem .8rem; flex: 0 0 auto; }
 #np-title { color: #9cf; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
           max-width: 16rem; }
 #now-playing audio { flex: 1; min-width: 0; height: 2rem; }
@@ -916,15 +919,16 @@ tr.track-details > td { background: #1a1a1a; border-bottom: 1px solid #333;
 </style>
 </head>
 <body>
-<div id="tabbar">
-  <button class="tab" id="tab-global" type="button">Global</button>
-  <button class="tab active" id="tab-library" type="button">Library</button>
-  <button id="btn-add" type="button" title="Add a rip — reads the drive's TOC">+</button>
-</div>
-
-<div id="now-playing" style="display:none">
-  <span id="np-title"></span>
-  <audio id="player" controls preload="none"></audio>
+<div id="header">
+  <div id="tabbar">
+    <button class="tab" id="tab-global" type="button">Settings</button>
+    <button class="tab active" id="tab-library" type="button">Library</button>
+    <button id="btn-add" type="button" title="Add a rip — reads the drive's TOC">+</button>
+  </div>
+  <div id="now-playing" style="display:none">
+    <span id="np-title"></span>
+    <audio id="player" controls preload="none"></audio>
+  </div>
 </div>
 
 <div id="banner" class="banner" style="display:none" role="alert">
@@ -1178,7 +1182,7 @@ function addTab() {
       selectTab(data.disc_id);
       if (!isNew) {
         showToast('"' + (data.label || data.disc_id) +
-          '" is already open — change its device in Settings (Global), or swap the disc in the drive, then press + to add another.');
+          '" is already open — change its device in Settings, or swap the disc in the drive, then press + to add another.');
       }
     } else {
       showBanner((data.errors || ['error']).join('; '));
@@ -1204,7 +1208,7 @@ function closeTab(disc) {
   }).catch(() => {});
 }
 
-// the tab bar's static buttons (Global, Library, +) are not created by
+// the tab bar's static buttons (Settings, Library, +) are not created by
 // renderTabBar, so wire their clicks here; the script runs after the tabbar
 // markup, so they exist
 document.getElementById('tab-global').addEventListener('click', () => selectTab('global'));
@@ -2070,14 +2074,21 @@ mod tests {
 
     #[test]
     fn page_has_tab_bar_and_add() {
-        // the tab bar (global + library + disc tabs) and the + (add) button
+        // the top header anchors the tabs top-left with the player top-right,
+        // and holds the tab bar (settings + library + disc tabs) and the + button
+        assert!(PAGE.contains("id=\"header\""));
         assert!(PAGE.contains("id=\"tabbar\""));
         assert!(PAGE.contains("id=\"tab-global\""));
         assert!(PAGE.contains("id=\"tab-library\""));
         assert!(PAGE.contains("id=\"btn-add\""));
+        // the header is anchored (sticky) so the tabs stay at the top on scroll
+        assert!(PAGE.contains("position: sticky"));
+        // the settings tab is labeled "Settings" (not "Global")
+        assert!(PAGE.contains(">Settings</button>"));
+        assert!(!PAGE.contains(">Global</button>"));
         // the static tab-bar buttons must be WIRED (a present-but-unwired button
-        // is the exact bug this guards against): Global selects the global tab,
-        // Library selects the library tab, + adds a disc tab
+        // is the exact bug this guards against): Settings selects the settings
+        // tab, Library selects the library tab, + adds a disc tab
         assert!(PAGE.contains("getElementById('tab-global').addEventListener('click'"));
         assert!(PAGE.contains("getElementById('tab-library').addEventListener('click'"));
         assert!(PAGE.contains("getElementById('btn-add').addEventListener('click'"));
@@ -2691,7 +2702,7 @@ mod tests {
 
     #[test]
     fn page_has_library_tab() {
-        // the Library tab sits right of Global and is the default selection
+        // the Library tab sits right of Settings and is the default selection
         assert!(PAGE.contains("id=\"tab-library\""));
         assert!(PAGE.contains("id=\"library-section\""));
         // the view switcher is a 4-option radio group (Recent/Tracked/Untracked/History)
