@@ -92,6 +92,7 @@ pub fn spawn(
         .route("/api/settings", get(get_settings).post(post_settings))
         .route("/api/library", get(get_library))
         .route("/api/library/art", get(get_library_art))
+        .route("/api/library/import", post(post_import_library))
         .with_state(state);
     Ok(tokio::spawn(async move {
         eprintln!("web UI: http://{addr}");
@@ -235,8 +236,10 @@ async fn cover(
 
 /// Library data: the recorded releases (metadata) joined with a workdir scan
 /// (which files still exist → live vs. gone; the images → a cover). Partitioned
-/// into `recent` (live, newest first, bounded to 20), `all` (live), and
-/// `history` (gone). `?refresh=1` forces a rescan of the workdir.
+/// into `recent` (live tracked, newest first, bounded to 20), `tracked` (live),
+/// `untracked` (album dirs on disk with no `releases` row, detected
+/// best-effort — read-only), and `history` (gone). `?refresh=1` forces a
+/// rescan of the workdir.
 async fn get_library(
     State(state): State<Arc<WebState>>,
     Query(params): Query<HashMap<String, String>>,
@@ -248,23 +251,27 @@ async fn get_library(
     let workdir = state.session.workdir();
     let db = state.session.db().clone();
     // the DB read + filesystem scan are blocking; keep them off the async runtime
+    let workdir_scan = workdir.clone();
     let (releases, snap) = tokio::task::spawn_blocking(move || {
         let releases = db.all_releases().map_err(|e| e.to_string())?;
-        let snap = crate::library::ScanCache::xdg().ensure(&workdir, force);
+        let snap = crate::library::ScanCache::xdg().ensure(&workdir_scan, force);
         Ok::<(Vec<crate::db::ReleaseRow>, crate::library::ScanSnapshot), String>((releases, snap))
     })
     .await
     .map_err(|e| internal_err(&e.to_string()))?
     .map_err(|e| internal_err(&e))?;
 
-    let mut all: Vec<Value> = Vec::new();
+    let mut tracked: Vec<Value> = Vec::new();
     let mut history: Vec<Value> = Vec::new();
+    let mut tracked_dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
     for row in &releases {
         let r = &row.record;
+        tracked_dirs.insert(r.dir.clone());
         let live = crate::library::album_has_files(&snap, &r.dir);
-        let images = crate::library::album_images(&snap, &r.dir);
-        let cover = crate::library::pick_cover(&images)
-            .map(|_| format!("/api/library/art?disc={}", r.disc_id));
+        // cover = whether a cover image resolved; the page builds the art URL
+        // from `dir` (/api/library/art?dir=…)
+        let cover =
+            crate::library::pick_cover(&crate::library::album_images(&snap, &r.dir)).is_some();
         let entry = json!({
             "disc_id": r.disc_id,
             "artist": r.artist,
@@ -276,51 +283,73 @@ async fn get_library(
             "cover": cover,
         });
         if live {
-            all.push(entry);
+            tracked.push(entry);
         } else {
             history.push(entry);
         }
     }
-    // recent = the live albums, newest rip first, bounded to ~20
-    all.sort_by(|a, b| {
+    // untracked: the scanned album dirs with no releases row, detected
+    // best-effort (read-only; no DB writes until import)
+    let mut untracked: Vec<Value> = Vec::new();
+    let mut dirs: Vec<&String> = snap.albums.keys().collect();
+    dirs.sort();
+    for dir in dirs {
+        if tracked_dirs.contains(dir.as_str()) {
+            continue;
+        }
+        let scan = &snap.albums[dir];
+        for album in crate::library::detect_untracked(&workdir, dir, &scan.files, &scan.images) {
+            untracked.push(json!({
+                "dir": album.dir,
+                "artist": album.artist,
+                "album": album.album,
+                "year": album.year,
+                "genre": album.genre,
+                "cover": album.cover,
+            }));
+        }
+    }
+    // recent = the live tracked albums, newest rip first, bounded to ~20
+    tracked.sort_by(|a, b| {
         b["last_changed"]
             .as_str()
             .unwrap_or("")
             .cmp(a["last_changed"].as_str().unwrap_or(""))
     });
-    let recent: Vec<Value> = all.iter().take(20).cloned().collect();
+    let recent: Vec<Value> = tracked.iter().take(20).cloned().collect();
     Ok(Json(json!({
         "scanned_at": snap.scanned_at,
         "recent": recent,
-        "all": all,
+        "tracked": tracked,
+        "untracked": untracked,
         "history": history,
     })))
 }
 
 /// Serve a library album's cover image (resolved from the workdir scan via the
 /// [`crate::library::pick_cover`] rules), with its MIME type; 404 when the
-/// album has no cover image (the page shows a placeholder instead).
+/// album has no cover image (the page shows a placeholder instead). The album
+/// is addressed by its workdir-relative `dir` — no DB lookup, so it works for
+/// untracked albums too (the page builds the URL from the album's `dir`).
 async fn get_library_art(
     State(state): State<Arc<WebState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
-    let disc = match params.get("disc") {
+    let dir = match params.get("dir") {
         Some(d) if !d.is_empty() => d.clone(),
         _ => {
             return (
                 StatusCode::BAD_REQUEST,
                 [(axum::http::header::CONTENT_TYPE, "text/plain")],
-                b"a 'disc' query parameter is required".to_vec(),
+                b"a 'dir' query parameter is required".to_vec(),
             );
         }
     };
     let workdir = state.session.workdir();
-    let db = state.session.db().clone();
-    // resolve the disc's cover image (DB lookup + scan) off the async runtime
+    // resolve the dir's cover image (scan only) off the async runtime
     let resolved = tokio::task::spawn_blocking(move || -> Option<PathBuf> {
-        let row = db.release_for(&disc).ok().flatten()?;
         let snap = crate::library::ScanCache::xdg().ensure(&workdir, false);
-        let images = crate::library::album_images(&snap, &row.record.dir);
+        let images = crate::library::album_images(&snap, &dir);
         let img = crate::library::pick_cover(&images)?;
         Some(workdir.join(img))
     })
@@ -339,6 +368,115 @@ async fn get_library_art(
             b"no cover art".to_vec(),
         ),
     }
+}
+
+/// Import untracked albums into the library — creates their `releases` rows.
+/// Body `{"all": true}` imports every detected untracked album (the "Import
+/// all" button); `{"items": [{dir, artist, album, year, genre}]}` imports the
+/// chosen ones (per-row Import buttons). Idempotent: the disc id comes from
+/// the album's `jack.toc` when present, else a deterministic synthetic id
+/// (`local-<hash(dir, artist, album)>`), so re-importing refreshes the row
+/// instead of duplicating it.
+async fn post_import_library(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    // collect the albums to import: `all` re-detects from the scan (read-only);
+    // `items` takes them as given (the page already has the detected metadata)
+    let workdir = state.session.workdir();
+    let db = state.session.db().clone();
+    let albums: Vec<crate::library::UntrackedAlbum> =
+        if body.get("all").and_then(|v| v.as_bool()).unwrap_or(false) {
+            // clone so the branch closure does not consume the originals (the
+            // upsert below reuses them)
+            let workdir = workdir.clone();
+            let db = db.clone();
+            tokio::task::spawn_blocking(move || {
+                let releases = db.all_releases().map_err(|e| e.to_string())?;
+                let snap = crate::library::ScanCache::xdg().ensure(&workdir, false);
+                let tracked_dirs: std::collections::HashSet<String> =
+                    releases.iter().map(|r| r.record.dir.clone()).collect();
+                let mut out = Vec::new();
+                let mut dirs: Vec<&String> = snap.albums.keys().collect();
+                dirs.sort();
+                for dir in dirs {
+                    if tracked_dirs.contains(dir.as_str()) {
+                        continue;
+                    }
+                    let scan = &snap.albums[dir];
+                    out.extend(crate::library::detect_untracked(
+                        &workdir,
+                        dir,
+                        &scan.files,
+                        &scan.images,
+                    ));
+                }
+                Ok::<Vec<crate::library::UntrackedAlbum>, String>(out)
+            })
+            .await
+            .map_err(|e| internal_err(&e.to_string()))?
+            .map_err(|e| internal_err(&e))?
+        } else if let Some(items) = body.get("items").and_then(|v| v.as_array()) {
+            items
+                .iter()
+                .filter_map(|it| {
+                    let dir = it.get("dir").and_then(|v| v.as_str())?;
+                    if dir.is_empty() {
+                        return None;
+                    }
+                    let field = |k: &str| it.get(k).and_then(|v| v.as_str()).map(str::to_string);
+                    Some(crate::library::UntrackedAlbum {
+                        dir: dir.to_string(),
+                        artist: field("artist"),
+                        album: field("album"),
+                        year: field("year"),
+                        genre: field("genre"),
+                        cover: false,
+                    })
+                })
+                .collect()
+        } else {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "body must be {\"all\": true} or {\"items\": [...]}"})),
+            ));
+        };
+
+    if albums.is_empty() {
+        return Ok(Json(json!({"imported": 0, "disc_ids": []})));
+    }
+
+    // upsert the releases rows (DB writes + toc reads off the async runtime)
+    let disc_ids = tokio::task::spawn_blocking(move || -> Result<Vec<String>, String> {
+        let mut ids = Vec::new();
+        for a in &albums {
+            let disc_id = crate::library::disc_id_for(
+                &workdir,
+                &a.dir,
+                a.artist.as_deref().unwrap_or(""),
+                a.album.as_deref().unwrap_or(""),
+            );
+            db.upsert_release(&crate::db::ReleaseRecord {
+                disc_id: disc_id.clone(),
+                artist: a.artist.clone(),
+                album: a.album.clone(),
+                year: a.year.clone(),
+                genre: a.genre.clone(),
+                dir: a.dir.clone(),
+                art_path: None,
+            })
+            .map_err(|e| e.to_string())?;
+            ids.push(disc_id);
+        }
+        Ok(ids)
+    })
+    .await
+    .map_err(|e| internal_err(&e.to_string()))?
+    .map_err(|e| internal_err(&e))?;
+
+    Ok(Json(
+        json!({"imported": disc_ids.len(), "disc_ids": disc_ids}),
+    ))
 }
 
 /// The MIME type for an image path (cover serving).
@@ -750,13 +888,23 @@ tr.track-details > td { background: #1a1a1a; border-bottom: 1px solid #333;
               white-space: nowrap; }
 .lib-album { color: #ccc; font-size: .8rem; overflow: hidden; text-overflow: ellipsis;
              white-space: nowrap; }
-#lib-search { width: 100%; max-width: 24rem; padding: .35rem .5rem; margin-bottom: .6rem;
+.lib-search { width: 100%; max-width: 24rem; padding: .35rem .5rem;
               background: #111; color: #ddd; border: 1px solid #444; border-radius: .3rem;
               font: inherit; }
-#lib-table th[data-sort] { cursor: pointer; user-select: none; }
-#lib-table th[data-sort]:hover { color: #9cf; }
-#lib-table tbody tr { cursor: pointer; }
-#lib-table tbody tr:hover { background: #16202e; }
+/* filter bar above a library table (search + import-all) */
+.lib-filter-bar { display: flex; gap: .6rem; align-items: center; margin-bottom: .6rem; }
+.lib-filter-bar .lib-search { flex: 1; }
+.lib-table th[data-sort] { cursor: pointer; user-select: none; }
+.lib-table th[data-sort]:hover { color: #9cf; }
+.lib-table tbody tr { cursor: pointer; }
+.lib-table tbody tr:hover { background: #16202e; }
+/* import affordances (untracked staging area) */
+.lib-import-btn, #btn-import-all { background: #1a1a1a; color: #9cf; border: 1px solid #444;
+              border-radius: .3rem; padding: .3rem .7rem; cursor: pointer; font: inherit;
+              white-space: nowrap; }
+.lib-import-btn:hover, #btn-import-all:hover { border-color: #1d4d8f; background: #16202e; }
+#btn-import-all { background: #1d4d8f; color: #fff; border-color: #1d4d8f; }
+#btn-import-all:hover { background: #2a6bc4; border-color: #2a6bc4; }
 .lib-history-row { display: flex; justify-content: space-between; gap: .8rem; width: 100%;
                    background: #1a1a1a; border: 1px solid #333; border-radius: .3rem;
                    padding: .4rem .6rem; margin-bottom: .35rem; cursor: pointer;
@@ -823,7 +971,8 @@ tr.track-details > td { background: #1a1a1a; border-bottom: 1px solid #333;
   <div class="topbar">
     <div class="view-toggle" role="radiogroup" aria-label="library view" id="lib-view-toggle">
       <button class="view-btn active" data-view="recent" type="button" role="radio" aria-checked="true">Recent</button>
-      <button class="view-btn" data-view="all" type="button" role="radio" aria-checked="false">All</button>
+      <button class="view-btn" data-view="tracked" type="button" role="radio" aria-checked="false">Tracked</button>
+      <button class="view-btn" data-view="untracked" type="button" role="radio" aria-checked="false">Untracked</button>
       <button class="view-btn" data-view="history" type="button" role="radio" aria-checked="false">History</button>
     </div>
     <div class="controls">
@@ -832,16 +981,34 @@ tr.track-details > td { background: #1a1a1a; border-bottom: 1px solid #333;
   </div>
   <div id="lib-scanned" class="lib-meta"></div>
   <div id="lib-recent" class="lib-grid"></div>
-  <div id="lib-all" style="display:none">
-    <input id="lib-search" type="search" placeholder="Search artist or album…" aria-label="search the library">
-    <table id="lib-table">
+  <div id="lib-tracked" style="display:none">
+    <div class="lib-filter-bar">
+      <input id="lib-search" class="lib-search" type="search" placeholder="Search artist or album…" aria-label="search the tracked albums">
+    </div>
+    <table id="lib-table" class="lib-table">
       <thead><tr>
         <th data-sort="artist" title="sort by artist">Artist</th>
         <th data-sort="album" title="sort by album">Album</th>
         <th data-sort="year" title="sort by year">Year</th>
         <th data-sort="genre" title="sort by genre">Genre</th>
       </tr></thead>
-      <tbody id="lib-all-body"></tbody>
+      <tbody id="lib-tracked-body"></tbody>
+    </table>
+  </div>
+  <div id="lib-untracked" style="display:none">
+    <div class="lib-filter-bar">
+      <input id="lib-untracked-search" class="lib-search" type="search" placeholder="Search artist or album…" aria-label="search the untracked albums">
+      <button id="btn-import-all" type="button" title="Import every detected album into the library">Import all</button>
+    </div>
+    <table id="lib-untracked-table" class="lib-table">
+      <thead><tr>
+        <th data-sort="artist" title="sort by artist">Artist</th>
+        <th data-sort="album" title="sort by album">Album</th>
+        <th data-sort="year" title="sort by year">Year</th>
+        <th data-sort="genre" title="sort by genre">Genre</th>
+        <th title="import into the library">Import</th>
+      </tr></thead>
+      <tbody id="lib-untracked-body"></tbody>
     </table>
   </div>
   <div id="lib-history" style="display:none"></div>
@@ -916,10 +1083,11 @@ let artifactsByTrack = {}; // { track: { dae: <path|null>, enc: <path|null> } } 
 let currentTrack = null;   // { disc, track, name } loaded in the player
 let playQueue = [];        // [{number, name}] of the playing disc (for auto-advance)
 // --- library ---
-let libraryData = { recent: [], all: [], history: [], scanned_at: null };
+let libraryData = { recent: [], tracked: [], untracked: [], history: [], scanned_at: null };
 let libView = localStorage.getItem('jack-library-view') || 'recent';
-let libSort = { key: 'artist', dir: 1 };  // All-table sort (dir 1 = asc)
-let libQuery = '';                        // All-table search filter
+let libSort = { key: 'artist', dir: 1 };  // table sort (Tracked/Untracked share it; dir 1 = asc)
+let libQuery = '';                        // Tracked-table search filter
+let libUntrackedQuery = '';               // Untracked-table search filter
 
 // inline SVG icons for the play button — font-independent (the ⏸/▶ unicode
 // glyphs fall back to an emoji font for some codepoints) and inherit currentColor
@@ -1622,12 +1790,14 @@ function renderLibrary() {
   });
   // show the selected view
   document.getElementById('lib-recent').style.display = libView === 'recent' ? '' : 'none';
-  document.getElementById('lib-all').style.display = libView === 'all' ? '' : 'none';
+  document.getElementById('lib-tracked').style.display = libView === 'tracked' ? '' : 'none';
+  document.getElementById('lib-untracked').style.display = libView === 'untracked' ? '' : 'none';
   document.getElementById('lib-history').style.display = libView === 'history' ? '' : 'none';
   document.getElementById('lib-scanned').textContent =
     libraryData.scanned_at ? 'scanned ' + libraryData.scanned_at : '';
   if (libView === 'recent') renderRecent();
-  else if (libView === 'all') renderAll();
+  else if (libView === 'tracked') renderTracked();
+  else if (libView === 'untracked') renderUntracked();
   else renderHistory();
 }
 
@@ -1642,19 +1812,24 @@ function renderRecent() {
   for (const a of items) grid.appendChild(albumCard(a));
 }
 
-function renderAll() {
-  const body = document.getElementById('lib-all-body');
+// the shared Tracked/Untracked sort (libSort key/direction)
+function libSorted(rows) {
+  const k = libSort.key;
+  return rows.slice().sort((x, y) =>
+    (x[k] || '').localeCompare(y[k] || '', undefined, { numeric: true }) * libSort.dir);
+}
+
+function renderTracked() {
+  const body = document.getElementById('lib-tracked-body');
   body.innerHTML = '';
-  let rows = libraryData.all || [];
+  let rows = libraryData.tracked || [];
   if (libQuery) {
     const q = libQuery.toLowerCase();
     rows = rows.filter(a =>
       (a.artist || '').toLowerCase().includes(q) ||
       (a.album || '').toLowerCase().includes(q));
   }
-  const k = libSort.key;
-  rows = rows.slice().sort((x, y) =>
-    (x[k] || '').localeCompare(y[k] || '', undefined, { numeric: true }) * libSort.dir);
+  rows = libSorted(rows);
   if (!rows.length) {
     body.innerHTML = '<tr><td colspan="4" class="lib-empty">No matching albums.</td></tr>';
     return;
@@ -1667,6 +1842,43 @@ function renderAll() {
       td.textContent = a[key] || (key === 'year' || key === 'genre' ? '' : '\u2014');
       tr.appendChild(td);
     }
+    body.appendChild(tr);
+  }
+}
+
+function renderUntracked() {
+  const body = document.getElementById('lib-untracked-body');
+  body.innerHTML = '';
+  let rows = libraryData.untracked || [];
+  if (libUntrackedQuery) {
+    const q = libUntrackedQuery.toLowerCase();
+    rows = rows.filter(a =>
+      (a.artist || '').toLowerCase().includes(q) ||
+      (a.album || '').toLowerCase().includes(q));
+  }
+  rows = libSorted(rows);
+  if (!rows.length) {
+    body.innerHTML = '<tr><td colspan="5" class="lib-empty">No untracked albums — every album dir is imported.</td></tr>';
+    return;
+  }
+  for (const a of rows) {
+    const tr = document.createElement('tr');
+    // clicking a row imports it (the row's primary action)
+    tr.addEventListener('click', () => importAlbums([a]));
+    for (const key of ['artist', 'album', 'year', 'genre']) {
+      const td = document.createElement('td');
+      td.textContent = a[key] || (key === 'year' || key === 'genre' ? '' : '\u2014');
+      tr.appendChild(td);
+    }
+    const td = document.createElement('td');
+    const btn = document.createElement('button');
+    btn.className = 'lib-import-btn';
+    btn.type = 'button';
+    btn.textContent = 'Import';
+    btn.title = 'Import \u201c' + (a.album || a.dir) + '\u201d into the library';
+    btn.addEventListener('click', e => { e.stopPropagation(); importAlbums([a]); });
+    td.appendChild(btn);
+    tr.appendChild(td);
     body.appendChild(tr);
   }
 }
@@ -1709,7 +1921,8 @@ function albumCard(a) {
     img.className = 'lib-art';
     img.loading = 'lazy';
     img.alt = '';
-    img.src = a.cover;
+    // the cover flag is just "has art"; the URL addresses the album by dir
+    img.src = '/api/library/art?dir=' + encodeURIComponent(a.dir);
     // a missing/unreadable cover falls back to the placeholder
     img.addEventListener('error', () => img.replaceWith(libPlaceholder()));
     wrap.appendChild(img);
@@ -1754,21 +1967,49 @@ function openDiscFromLibrary(disc) {
   }).catch(err => showBanner(String(err)));
 }
 
-// library wiring: view radio group, refresh, search, sortable headers
+// import untracked album(s) into the library (creates releases rows). `items`
+// is an array of detected albums, or `null` for "import all". Idempotent on
+// the server (re-import refreshes), so this is safe to repeat.
+function importAlbums(items) {
+  const body = items
+    ? { items: items.map(a => ({ dir: a.dir, artist: a.artist, album: a.album, year: a.year, genre: a.genre })) }
+    : { all: true };
+  fetch('/api/library/import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  }).then(async r => {
+    const data = await r.json();
+    if (r.ok) {
+      const n = data.imported || 0;
+      showToast('imported ' + n + ' album' + (n === 1 ? '' : 's'));
+      loadLibrary(false); // re-partition (imported albums move to tracked/recent)
+    } else {
+      showBanner('import: ' + (data.error || 'failed'));
+    }
+  }).catch(err => showBanner('import: ' + String(err)));
+}
+
+// library wiring: view radio group, refresh, search, sortable headers, import
 document.querySelectorAll('#lib-view-toggle .view-btn').forEach(btn => {
   btn.addEventListener('click', () => selectLibView(btn.dataset.view));
 });
 document.getElementById('btn-lib-refresh').addEventListener('click', () => loadLibrary(true));
 document.getElementById('lib-search').addEventListener('input', e => {
   libQuery = e.target.value;
-  renderAll();
+  renderTracked();
 });
-document.querySelectorAll('#lib-table th[data-sort]').forEach(th => {
+document.getElementById('lib-untracked-search').addEventListener('input', e => {
+  libUntrackedQuery = e.target.value;
+  renderUntracked();
+});
+document.getElementById('btn-import-all').addEventListener('click', () => importAlbums(null));
+document.querySelectorAll('.lib-table th[data-sort]').forEach(th => {
   th.addEventListener('click', () => {
     const k = th.dataset.sort;
     if (libSort.key === k) libSort.dir *= -1;
     else { libSort.key = k; libSort.dir = 1; }
-    renderAll();
+    renderLibrary(); // re-render whichever table view is active (shared sort)
   });
 });
 
@@ -2453,25 +2694,31 @@ mod tests {
         // the Library tab sits right of Global and is the default selection
         assert!(PAGE.contains("id=\"tab-library\""));
         assert!(PAGE.contains("id=\"library-section\""));
-        // the view switcher is a 3-option radio group (Recent/All/History)
+        // the view switcher is a 4-option radio group (Recent/Tracked/Untracked/History)
         assert!(PAGE.contains("role=\"radiogroup\""));
         assert!(PAGE.contains("data-view=\"recent\""));
-        assert!(PAGE.contains("data-view=\"all\""));
+        assert!(PAGE.contains("data-view=\"tracked\""));
+        assert!(PAGE.contains("data-view=\"untracked\""));
         assert!(PAGE.contains("data-view=\"history\""));
         // the view choice persists in the browser
         assert!(PAGE.contains("jack-library-view"));
         // library is the default tab on load
         assert!(PAGE.contains("selectTab('library')"));
-        // the library data endpoint + the three view renderers + a card
+        // the library data endpoint + the four view renderers + a card
         assert!(PAGE.contains("/api/library"));
         assert!(PAGE.contains("function renderRecent"));
-        assert!(PAGE.contains("function renderAll"));
+        assert!(PAGE.contains("function renderTracked"));
+        assert!(PAGE.contains("function renderUntracked"));
         assert!(PAGE.contains("function renderHistory"));
         assert!(PAGE.contains("function albumCard"));
+        // the untracked staging area: import endpoint + per-row import + import-all
+        assert!(PAGE.contains("/api/library/import"));
+        assert!(PAGE.contains("lib-import-btn"));
+        assert!(PAGE.contains("btn-import-all"));
     }
 
     #[tokio::test]
-    async fn library_endpoint_partitions_recent_all_history() {
+    async fn library_endpoint_partitions_views() {
         let (session, wd) = web_session("library_ep");
         let state = Arc::new(WebState {
             session: session.clone(),
@@ -2502,10 +2749,13 @@ mod tests {
             })
             .unwrap();
         // materialize the live album's dir + a cover image; the gone album
-        // has no dir on disk
+        // has no dir on disk. A third dir on disk with no releases row is
+        // detected as untracked.
         std::fs::create_dir_all(wd.join("Live Album")).unwrap();
         std::fs::write(wd.join("Live Album/01.Track.flac"), b"x").unwrap();
         std::fs::write(wd.join("Live Album/cover.jpg"), b"x").unwrap();
+        std::fs::create_dir_all(wd.join("New Album")).unwrap();
+        std::fs::write(wd.join("New Album/01.Track.flac"), b"x").unwrap();
 
         // refresh=1 forces a rescan (deterministic regardless of cache state)
         let Json(v) = get_library(
@@ -2514,24 +2764,155 @@ mod tests {
         )
         .await
         .unwrap();
-        // live → recent + all; gone → history
-        let all = v["all"].as_array().unwrap();
+        // live → recent + tracked; gone → history; the no-row dir → untracked
+        let tracked = v["tracked"].as_array().unwrap();
         let recent = v["recent"].as_array().unwrap();
         let history = v["history"].as_array().unwrap();
-        assert_eq!(all.len(), 1, "only the live album is in `all`");
-        assert_eq!(all[0]["disc_id"], "p1.LIVE");
-        assert_eq!(all[0]["artist"], "Live Artist");
-        assert_eq!(all[0]["album"], "Live Album");
+        let untracked = v["untracked"].as_array().unwrap();
+        assert_eq!(tracked.len(), 1, "only the live album is tracked");
+        assert_eq!(tracked[0]["disc_id"], "p1.LIVE");
+        assert_eq!(tracked[0]["artist"], "Live Artist");
+        assert_eq!(tracked[0]["album"], "Live Album");
         assert_eq!(recent.len(), 1);
         assert_eq!(history.len(), 1);
         assert_eq!(history[0]["disc_id"], "p1.GONE");
-        // the live album resolves a cover (exactly one image → used)
-        assert!(
-            v["recent"][0]["cover"]
-                .as_str()
-                .unwrap()
-                .starts_with("/api/library/art?disc=")
+        // the live album resolves a cover (exactly one image → used); cover is
+        // a bool now (the page builds the art URL from `dir`)
+        assert_eq!(tracked[0]["cover"], true);
+        assert_eq!(recent[0]["cover"], true);
+        // the untracked dir is detected (junk-byte track → dir name is the album)
+        assert_eq!(untracked.len(), 1);
+        assert_eq!(untracked[0]["dir"], "New Album");
+        assert_eq!(untracked[0]["album"], "New Album");
+        assert_eq!(untracked[0]["cover"], false, "no images → placeholder");
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
+    async fn library_art_endpoint_serves_by_dir() {
+        let (session, wd) = web_session("library_art");
+        let state = Arc::new(WebState {
+            session: session.clone(),
+        });
+        // an album dir with a cover image, no releases row (untracked is fine)
+        std::fs::create_dir_all(wd.join("Art Album")).unwrap();
+        std::fs::write(wd.join("Art Album/front.jpg"), b"jpeg-bytes").unwrap();
+
+        let resp = get_library_art(
+            State(state.clone()),
+            Query([("dir".to_string(), "Art Album".to_string())].into()),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 64).await.unwrap();
+        assert_eq!(&body[..], &b"jpeg-bytes"[..]);
+
+        // a dir with no images → 404 (the page shows a placeholder)
+        std::fs::create_dir_all(wd.join("No Art")).unwrap();
+        std::fs::write(wd.join("No Art/01.Track.flac"), b"x").unwrap();
+        let resp = get_library_art(
+            State(state.clone()),
+            Query([("dir".to_string(), "No Art".to_string())].into()),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // no `dir` param → 400
+        let resp = get_library_art(State(state), Query([].into()))
+            .await
+            .into_response();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
+    async fn library_import_creates_release_rows() {
+        let (session, wd) = web_session("library_import");
+        let state = Arc::new(WebState {
+            session: session.clone(),
+        });
+        // two album dirs on disk, no releases rows
+        std::fs::create_dir_all(wd.join("Album One")).unwrap();
+        std::fs::write(wd.join("Album One/01.Track.flac"), b"x").unwrap();
+        std::fs::create_dir_all(wd.join("Album Two")).unwrap();
+        std::fs::write(wd.join("Album Two/01.Track.flac"), b"x").unwrap();
+
+        // {"all": true} imports every detected album
+        let Json(v) = post_import_library(State(state.clone()), Json(json!({"all": true})))
+            .await
+            .unwrap();
+        assert_eq!(v["imported"], 2);
+        let ids = v["disc_ids"].as_array().unwrap();
+        assert_eq!(ids.len(), 2);
+        // no jack.toc → deterministic synthetic ids
+        for id in ids {
+            assert!(id.as_str().unwrap().starts_with("local-"), "{id}");
+        }
+        // the rows exist with the detected metadata
+        let releases = session.db().all_releases().unwrap();
+        assert_eq!(releases.len(), 2);
+        let mut dirs: Vec<&str> = releases.iter().map(|r| r.record.dir.as_str()).collect();
+        dirs.sort();
+        assert_eq!(dirs, vec!["Album One", "Album Two"]);
+
+        // re-running "import all" is idempotent: the albums are now tracked,
+        // so nothing new is detected and no duplicate rows are created
+        let Json(v2) = post_import_library(State(state), Json(json!({"all": true})))
+            .await
+            .unwrap();
+        assert_eq!(
+            v2["imported"], 0,
+            "already-tracked albums are not re-detected"
         );
+        assert_eq!(
+            session.db().all_releases().unwrap().len(),
+            2,
+            "no duplicate rows"
+        );
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
+    async fn library_import_items_subset() {
+        let (session, wd) = web_session("library_import_items");
+        let state = Arc::new(WebState {
+            session: session.clone(),
+        });
+        std::fs::create_dir_all(wd.join("Chosen")).unwrap();
+        std::fs::write(wd.join("Chosen/01.Track.flac"), b"x").unwrap();
+        std::fs::create_dir_all(wd.join("Other")).unwrap();
+        std::fs::write(wd.join("Other/01.Track.flac"), b"x").unwrap();
+
+        // import just one, with explicit metadata
+        let Json(v) = post_import_library(
+            State(state.clone()),
+            Json(json!({"items": [{
+                "dir": "Chosen",
+                "artist": "Some Artist",
+                "album": "Chosen Album",
+                "year": "2024",
+                "genre": "Rock"
+            }]})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(v["imported"], 1);
+        let releases = session.db().all_releases().unwrap();
+        assert_eq!(releases.len(), 1, "only the chosen album is imported");
+        let r = &releases[0].record;
+        assert_eq!(r.dir, "Chosen");
+        assert_eq!(r.artist.as_deref(), Some("Some Artist"));
+        assert_eq!(r.album.as_deref(), Some("Chosen Album"));
+        assert_eq!(r.year.as_deref(), Some("2024"));
+        assert_eq!(r.genre.as_deref(), Some("Rock"));
+
+        // a bad body → 400
+        let err = post_import_library(State(state), Json(json!({"nope": 1})))
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
         let _ = std::fs::remove_dir_all(&wd);
     }
 

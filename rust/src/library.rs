@@ -295,6 +295,247 @@ fn is_main_art(path: &str) -> bool {
         .is_some_and(|s| s.to_ascii_lowercase().starts_with("jack.caa.front."))
 }
 
+/// An album detected on disk but **not yet imported** (no `releases` row).
+/// Derived best-effort from the album dir's jack* files, or — when those are
+/// absent — from the track tags (grouped, so one dir can yield several).
+/// `cover` is whether a cover image resolved (the UI serves it by `dir`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UntrackedAlbum {
+    /// Album dir, workdir-relative.
+    pub dir: String,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub year: Option<String>,
+    pub genre: Option<String>,
+    pub cover: bool,
+}
+
+/// Detect the untracked albums under one album dir. Best-effort:
+///
+/// 1. trust `jack.musicbrainz` when present — one album, metadata from the
+///    form file (`result.releases[0]`, tolerating both the raw-MB and the
+///    parsed-`MetadataResult` field shapes);
+/// 2. else read the track tags (lofty) and **group by (artist, album)** — so
+///    one dir can yield multiple albums. With no readable tags, the dir name
+///    is the album.
+///
+/// Read-only (no DB writes); `files`/`images` are the dir's scanned entries.
+pub fn detect_untracked(
+    workdir: &Path,
+    dir: &str,
+    files: &[String],
+    images: &[String],
+) -> Vec<UntrackedAlbum> {
+    let album_path = workdir.join(dir);
+    let cover = pick_cover(images).is_some();
+    // 1. trust jack.musicbrainz when it is present
+    if let Ok(json) = std::fs::read_to_string(album_path.join("jack.musicbrainz")) {
+        if let Some((artist, album, year, genre)) = form_file_metadata(&json) {
+            return vec![UntrackedAlbum {
+                dir: dir.to_string(),
+                artist,
+                album,
+                year,
+                genre,
+                cover,
+            }];
+        }
+    }
+    // 2. else: read the track tags and group by (artist, album)
+    let mut groups: Vec<(String, String, Option<String>, Option<String>)> = Vec::new();
+    for rel in files.iter().filter(|f| is_audio(f)) {
+        let (artist, album, year, genre) = read_track_tags(&album_path.join(rel));
+        let artist = artist.unwrap_or_default();
+        let album = album.unwrap_or_else(|| fallback_name(workdir, dir));
+        match groups
+            .iter_mut()
+            .find(|(a, b, _, _)| *a == artist && *b == album)
+        {
+            Some(g) => {
+                if g.2.is_none() {
+                    g.2 = year;
+                }
+                if g.3.is_none() {
+                    g.3 = genre;
+                }
+            }
+            None => groups.push((artist, album, year, genre)),
+        }
+    }
+    // no readable tags at all → the dir name is the album (best effort), but
+    // only when the dir actually has audio — a dir of stray files (e.g. just
+    // the DB) is not an album
+    if groups.is_empty() && files.iter().any(|f| is_audio(f)) {
+        groups.push((String::new(), fallback_name(workdir, dir), None, None));
+    }
+    groups
+        .into_iter()
+        .map(|(artist, album, year, genre)| UntrackedAlbum {
+            dir: dir.to_string(),
+            artist: if artist.is_empty() {
+                None
+            } else {
+                Some(artist)
+            },
+            album: Some(album),
+            year,
+            genre,
+            cover,
+        })
+        .collect()
+}
+
+/// The album name for a dir without readable tags: the dir name, or — for a
+/// flat (`.`/empty) layout — the workdir's own name.
+fn fallback_name(workdir: &Path, dir: &str) -> String {
+    if dir == "." || dir.is_empty() {
+        workdir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Album")
+            .to_string()
+    } else {
+        dir.to_string()
+    }
+}
+
+/// A file is an audio track (tag-readable) when its extension is a common
+/// audio container.
+fn is_audio(path: &str) -> bool {
+    matches!(
+        Path::new(path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("flac")
+            | Some("mp3")
+            | Some("ogg")
+            | Some("oga")
+            | Some("m4a")
+            | Some("aac")
+            | Some("wav")
+            | Some("opus")
+            | Some("wv")
+            | Some("ape")
+            | Some("mp4")
+    )
+}
+
+/// Read (artist, album, year, genre) off one audio file's tags (lofty),
+/// best-effort (`None`s when absent / unreadable).
+fn read_track_tags(
+    path: &Path,
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
+    use lofty::prelude::{ItemKey, TaggedFileExt};
+    let tagged = match lofty::read_from_path(path) {
+        Ok(t) => t,
+        Err(_) => return (None, None, None, None),
+    };
+    let Some(tag) = tagged.primary_tag() else {
+        return (None, None, None, None);
+    };
+    let text = |k: ItemKey| {
+        tag.get_string(k)
+            .map(str::to_string)
+            .filter(|s| !s.is_empty())
+    };
+    (
+        text(ItemKey::TrackArtist),
+        text(ItemKey::AlbumTitle),
+        text(ItemKey::RecordingDate),
+        text(ItemKey::Genre),
+    )
+}
+
+/// Extract (artist, album, year, genre) from a `jack.musicbrainz` form file.
+/// Tolerates both shapes: the raw MusicBrainz release (`title`,
+/// `artist-credit[].name`, `date` / `release-events[].date`, `genres`) and the
+/// parsed `MetadataResult` (`album`, `artist`, `year`, `genre`).
+fn form_file_metadata(
+    json: &str,
+) -> Option<(
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+)> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    // releases live under `result.releases` (form file) or top-level `releases`
+    let releases = v
+        .get("result")
+        .and_then(|r| r.get("releases"))
+        .or_else(|| v.get("releases"))
+        .and_then(|r| r.as_array())?;
+    let rel = releases.first()?;
+    let album = text(rel, "title").or_else(|| text(rel, "album"));
+    let artist = rel
+        .get("artist-credit")
+        .and_then(|ac| ac.as_array())
+        .and_then(|c| c.first())
+        .and_then(|c| text(c, "name"))
+        .or_else(|| text(rel, "artist"));
+    let year = text(rel, "date")
+        .or_else(|| {
+            rel.get("release-events")
+                .and_then(|re| re.as_array())
+                .and_then(|evs| evs.first())
+                .and_then(|e| text(e, "date"))
+        })
+        .or_else(|| text(rel, "year"));
+    let genre = text(rel, "genre")
+        .or_else(|| first_genre_name(rel.get("genres")))
+        .or_else(|| first_genre_name(rel.get("release-group").and_then(|rg| rg.get("genres"))));
+    // need at least an album or artist to be a useful entry
+    if album.is_none() && artist.is_none() {
+        return None;
+    }
+    Some((artist, album, year, genre))
+}
+
+/// A non-empty string field, if present.
+fn text(v: &serde_json::Value, key: &str) -> Option<String> {
+    v.get(key)
+        .and_then(|t| t.as_str())
+        .map(str::to_string)
+        .filter(|s| !s.is_empty())
+}
+
+/// The first genre `name` from an MB `genres` list (`[{name}]`), if any.
+fn first_genre_name(v: Option<&serde_json::Value>) -> Option<String> {
+    v?.as_array()?
+        .first()?
+        .get("name")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// The disc id for an album being imported: from its `jack.toc` when present
+/// (the real MusicBrainz disc id), else a deterministic synthetic `local-<hash>`
+/// from `dir+artist+album` (stable, so re-importing refreshes rather than
+/// duplicates).
+pub fn disc_id_for(workdir: &Path, dir: &str, artist: &str, album: &str) -> String {
+    let toc_path = workdir.join(dir).join(crate::workdir::TOC_FILE);
+    if let Ok(toc) = crate::toc::parse_cdrdao_toc(&toc_path) {
+        return crate::discid::from_toc(&toc).musicbrainz;
+    }
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(format!("{dir}\0{artist}\0{album}"));
+    let digest = h.finalize();
+    format!("local-{}", hex(&digest[..8]))
+}
+
+/// Lowercase hex of a byte slice.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Current UTC time as an RFC3339 string (same format as the DB timestamps).
 fn now_rfc3339() -> String {
     use time::format_description::well_known::Rfc3339;
@@ -437,5 +678,145 @@ mod tests {
         assert_eq!(pick_cover(&["z.jpg".into(), "a.jpg".into()]), Some("a.jpg"));
         // no images → None (placeholder)
         assert_eq!(pick_cover(&[]), None);
+    }
+
+    #[test]
+    fn form_file_metadata_reads_both_shapes() {
+        // Python-jack shape: result.releases[0] with raw-MB field names
+        let raw = r#"{
+            "query_id": "x",
+            "result": {
+                "releases": [{
+                    "title": "Russian Roulette",
+                    "date": "2002-05-21",
+                    "artist-credit": [{"name": "Accept"}],
+                    "genres": [],
+                    "release-group": {"genres": [{"name": "Rock"}]}
+                }]
+            }
+        }"#;
+        let (artist, album, year, genre) = form_file_metadata(raw).unwrap();
+        assert_eq!(artist.as_deref(), Some("Accept"));
+        assert_eq!(album.as_deref(), Some("Russian Roulette"));
+        assert_eq!(year.as_deref(), Some("2002-05-21"));
+        assert_eq!(genre.as_deref(), Some("Rock"));
+
+        // Rust shape: result.releases[0] with parsed field names
+        let parsed = r#"{
+            "result": {
+                "releases": [{
+                    "artist": "Front 242",
+                    "album": "Headhunter 2000",
+                    "year": "1999",
+                    "genre": "Electronic"
+                }]
+            }
+        }"#;
+        let (artist, album, year, genre) = form_file_metadata(parsed).unwrap();
+        assert_eq!(artist.as_deref(), Some("Front 242"));
+        assert_eq!(album.as_deref(), Some("Headhunter 2000"));
+        assert_eq!(year.as_deref(), Some("1999"));
+        assert_eq!(genre.as_deref(), Some("Electronic"));
+
+        // top-level releases (no `result` wrapper) also works
+        let toplevel = r#"{"releases": [{"title": "T", "artist-credit": []}]}"#;
+        let (artist, album, _, _) = form_file_metadata(toplevel).unwrap();
+        assert_eq!(album.as_deref(), Some("T"));
+        assert_eq!(artist, None);
+
+        // garbage / empty → None
+        assert!(form_file_metadata("not json").is_none());
+        assert!(form_file_metadata("{}").is_none());
+        assert!(form_file_metadata(r#"{"releases": []}"#).is_none());
+    }
+
+    #[test]
+    fn detect_untracked_trusts_form_file_when_present() {
+        let dir = std::env::temp_dir().join("jackrs-lib-untracked-form");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Accept - 2002 - Russian Roulette")).unwrap();
+        std::fs::write(
+            dir.join("Accept - 2002 - Russian Roulette/jack.musicbrainz"),
+            r#"{"result": {"releases": [{
+                "title": "Russian Roulette",
+                "date": "2002-05-21",
+                "artist-credit": [{"name": "Accept"}]
+            }]}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("Accept - 2002 - Russian Roulette/front.jpg"), b"x").unwrap();
+        std::fs::write(dir.join("Accept - 2002 - Russian Roulette/01.t.flac"), b"x").unwrap();
+
+        let files = vec![
+            "Accept - 2002 - Russian Roulette/01.t.flac".to_string(),
+            "Accept - 2002 - Russian Roulette/front.jpg".to_string(),
+        ];
+        let images = vec!["Accept - 2002 - Russian Roulette/front.jpg".to_string()];
+        let albums = detect_untracked(&dir, "Accept - 2002 - Russian Roulette", &files, &images);
+        // one album from the form file (not one per track)
+        assert_eq!(albums.len(), 1);
+        assert_eq!(albums[0].dir, "Accept - 2002 - Russian Roulette");
+        assert_eq!(albums[0].artist.as_deref(), Some("Accept"));
+        assert_eq!(albums[0].album.as_deref(), Some("Russian Roulette"));
+        assert_eq!(albums[0].year.as_deref(), Some("2002-05-21"));
+        assert!(albums[0].cover, "front.jpg resolves a cover");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_untracked_falls_back_to_dir_name_without_jack_files() {
+        let dir = std::env::temp_dir().join("jackrs-lib-untracked-tags");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Mystery Dir")).unwrap();
+        // junk-byte audio files: tag reading fails, so the dir name is the album
+        std::fs::write(dir.join("Mystery Dir/01.a.flac"), b"junk").unwrap();
+        std::fs::write(dir.join("Mystery Dir/02.b.flac"), b"junk").unwrap();
+
+        let files = vec![
+            "Mystery Dir/01.a.flac".to_string(),
+            "Mystery Dir/02.b.flac".to_string(),
+        ];
+        let albums = detect_untracked(&dir, "Mystery Dir", &files, &[]);
+        assert_eq!(albums.len(), 1);
+        assert_eq!(albums[0].dir, "Mystery Dir");
+        assert_eq!(albums[0].artist, None);
+        assert_eq!(albums[0].album.as_deref(), Some("Mystery Dir"));
+        assert!(!albums[0].cover, "no images → placeholder");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disc_id_for_toc_or_synthetic() {
+        let dir = std::env::temp_dir().join("jackrs-lib-discid");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // no jack.toc → deterministic synthetic local-<hash> id
+        std::fs::create_dir_all(dir.join("No Toc Album")).unwrap();
+        let a = disc_id_for(&dir, "No Toc Album", "Some Artist", "Some Album");
+        let b = disc_id_for(&dir, "No Toc Album", "Some Artist", "Some Album");
+        assert_eq!(a, b, "synthetic id is stable across calls");
+        assert!(a.starts_with("local-"), "synthetic id: {a}");
+        assert_ne!(
+            a,
+            disc_id_for(&dir, "No Toc Album", "Other Artist", "Some Album")
+        );
+
+        // with jack.toc → the real MusicBrainz disc id (not synthetic)
+        std::fs::create_dir_all(dir.join("With Toc")).unwrap();
+        std::fs::write(
+            dir.join("With Toc/jack.toc"),
+            r#"CD_DA
+
+TRACK AUDIO
+FILE "data.bin" 0 05:00:00
+TRACK AUDIO
+FILE "data.bin" 05:00:00 04:00:00
+"#,
+        )
+        .unwrap();
+        let id = disc_id_for(&dir, "With Toc", "A", "B");
+        assert!(!id.starts_with("local-"), "toc-derived id: {id}");
+        assert!(!id.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
