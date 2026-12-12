@@ -141,19 +141,33 @@ impl Toc {
 
     /// Render as a cdrdao-style TOC (round-trips with [`parse_cdrdao_toc`]).
     ///
-    /// Mirrors the original's `cdrdao_puttoc` (functions.py): an optional
-    /// `CATALOG` (MCN), a `CD_DA` header, a `// DB-ID=` comment, and one
-    /// block per track. The `FILE` name uses the disc's shared image (when
-    /// all tracks live in one image) so re-reading infers image mode;
-    /// otherwise a per-track `track_NN.wav` name is used.
+    /// Mirrors what `cdrdao read-toc` writes: a disc-type header (`CD_DA` for
+    /// audio-only, `CD_ROM` when a data track is present), an optional
+    /// `CATALOG` (MCN), a provenance comment, and one block per track carrying
+    /// the control-nibble flags, a `SILENCE` pre-gap, the `FILE` audio
+    /// reference and a `START` marker. The `FILE` name uses the disc's shared
+    /// image (when all tracks live in one image) so re-reading infers image
+    /// mode; otherwise a per-track `track_N.wav` name is used.
     pub fn to_cdrdao(&self) -> String {
         let mut out = String::new();
+        // Disc type: a data track makes it CD_ROM, audio-only stays CD_DA
+        // (cdrdao's tocType rule; CD_ROM_XA is not modelled).
+        let disc_type = if self
+            .entries
+            .iter()
+            .any(|e| e.track_type == TrackType::Other)
+        {
+            "CD_ROM"
+        } else {
+            "CD_DA"
+        };
+        out.push_str(disc_type);
+        out.push_str("\n\n");
         if let Some(mcn) = self.entries.first().and_then(|e| e.mcn.as_deref()) {
-            out.push_str(&format!("// MCN\nCATALOG \"{mcn}\"\n\n"));
+            out.push_str(&format!("CATALOG \"{mcn}\"\n\n"));
         }
-        out.push_str("CD_DA\n\n");
         let ids = crate::discid::from_toc(self);
-        out.push_str(&format!("// DB-ID={}\n\n", ids.freedb));
+        out.push_str(&format!("// MusicBrainz-DiscID={}\n\n", ids.musicbrainz));
         let shared_image = self
             .image_file()
             .and_then(|p| p.file_name())
@@ -165,18 +179,27 @@ impl Toc {
                 TrackType::Other => "TRACK MODE1\n",
             });
             out.push_str(if e.copy { "COPY\n" } else { "NO COPY\n" });
-            out.push_str(if e.preemphasis {
-                "PRE_EMPHASIS\n"
-            } else {
-                "NO PRE_EMPHASIS\n"
-            });
-            out.push_str(match e.channels {
-                2 => "TWO_CHANNEL_AUDIO\n",
-                4 => "FOUR_CHANNEL_AUDIO\n",
-                _ => "// not supported by jack!\n",
-            });
-            if let Some(isrc) = &e.isrc {
-                out.push_str(&format!("ISRC \"{isrc}\"\n"));
+            // Pre-emphasis / channel / ISRC are audio-track concepts.
+            if e.track_type == TrackType::Audio {
+                out.push_str(if e.preemphasis {
+                    "PRE_EMPHASIS\n"
+                } else {
+                    "NO PRE_EMPHASIS\n"
+                });
+                out.push_str(match e.channels {
+                    4 => "FOUR_CHANNEL_AUDIO\n",
+                    _ => "TWO_CHANNEL_AUDIO\n",
+                });
+                if let Some(isrc) = &e.isrc {
+                    out.push_str(&format!("ISRC \"{isrc}\"\n"));
+                }
+            }
+            // Pre-gap as zero data, then the audio reference, then the START
+            // marker (cdrdao read-toc layout); SILENCE/START appear only when
+            // the track actually has a pre-gap. FILE carries the audio length
+            // (the pregap is the separate SILENCE).
+            if e.pregap > 0 {
+                out.push_str(&format!("SILENCE {}\n", CDTime::from_blocks(e.pregap)));
             }
             let file_name = shared_image
                 .clone()
@@ -184,7 +207,7 @@ impl Toc {
             out.push_str(&format!(
                 "FILE \"{}\" 0 {}\n",
                 file_name,
-                CDTime::from_blocks(e.region_length())
+                CDTime::from_blocks(e.length)
             ));
             if e.pregap > 0 {
                 out.push_str(&format!("START {}\n", CDTime::from_blocks(e.pregap)));
@@ -531,13 +554,17 @@ fn read_device_toc_sgio(device: &str) -> Result<Toc, TocError> {
 /// run to the next track's start (or the lead-out) with no pregap (device
 /// mode, like the cdparanoia parser).
 fn parse_mmc_toc(data: &[u8]) -> Result<Toc, TocError> {
-    let mut tracks: Vec<(u32, u64)> = Vec::new();
+    // (number, start, control nibble) per track descriptor
+    let mut tracks: Vec<(u32, u64, u8)> = Vec::new();
     let mut lead_out: Option<u64> = None;
     let mut i = 4; // skip the 4-byte header (length, first track, last track)
     while i + 8 <= data.len() {
         let number = data[i + 2] as u32;
-        // MSF start address: bytes i+5, i+6, i+7 are minute/second/frame
-        // (binary); byte i+4 is reserved. Guard against out-of-range values.
+        // byte i+1 packs ADR (high nibble) | control (low nibble); the control
+        // nibble carries the track flags (mapped below, as cdrdao does). MSF
+        // start address: bytes i+5, i+6, i+7 are minute/second/frame (binary);
+        // byte i+4 is reserved. Guard against out-of-range values.
+        let ctl = data[i + 1] & 0x0f;
         let m = u64::from(data[i + 5]);
         let s = u64::from(data[i + 6]);
         let f = u64::from(data[i + 7]);
@@ -550,7 +577,7 @@ fn parse_mmc_toc(data: &[u8]) -> Result<Toc, TocError> {
         if number == 0 {
             continue; // unused/padding descriptor
         }
-        tracks.push((number, start));
+        tracks.push((number, start, ctl));
     }
     if tracks.is_empty() {
         return Err(TocError::NoTracks);
@@ -564,21 +591,37 @@ fn parse_mmc_toc(data: &[u8]) -> Result<Toc, TocError> {
     // in device mode. A drive that anchors track 1 at MSF 00:00:00 (before the
     // 150-block lead-in) falls back to that address as the origin.
     let origin = u64::from(crate::discid::MSF_OFFSET).min(tracks[0].1);
-    let lead_out = lead_out.unwrap_or_else(|| tracks.last().map(|(_, s)| s + 1).unwrap_or(0));
+    let lead_out =
+        lead_out.unwrap_or_else(|| tracks.last().map(|(_, s, _)| s + 1).unwrap_or(0));
     let mut entries = Vec::with_capacity(tracks.len());
-    for (idx, &(number, start)) in tracks.iter().enumerate() {
+    for (idx, &(number, start, ctl)) in tracks.iter().enumerate() {
         let start = start.saturating_sub(origin);
         let pregap = if idx == 0 { start } else { 0 };
         let next = tracks
             .get(idx + 1)
-            .map_or(lead_out, |&(_, s)| s)
+            .map_or(lead_out, |&(_, s, _)| s)
             .saturating_sub(origin);
+        // Control nibble, mapped as cdrdao does: bit0 pre-emphasis, bit1 copy
+        // permitted, bit2 data track (set) vs audio (clear), bit3 4-channel.
+        let is_audio = ctl & 0x04 == 0;
         entries.push(TocEntry {
             number,
-            track_type: TrackType::Audio,
-            copy: true,
-            preemphasis: false,
-            channels: 2,
+            track_type: if is_audio {
+                TrackType::Audio
+            } else {
+                TrackType::Other
+            },
+            copy: ctl & 0x02 != 0,
+            preemphasis: is_audio && ctl & 0x01 != 0,
+            channels: if is_audio {
+                if ctl & 0x08 != 0 {
+                    4
+                } else {
+                    2
+                }
+            } else {
+                0
+            },
             media: Media::Cd,
             image_name: None,
             image_offset: 0,
@@ -1206,12 +1249,12 @@ FILE "disc.bin" 02:30:00 02:30:00
         // sits at MSF 00:02:32 — a 32-block pregap after the CD-standard
         // 150-block lead-in (MSF 00:02:00); the parser rebases from the lead-in.
         let mut data = vec![0x00, 0x20, 0x01, 0x03];
-        // t1 @ MSF 00:02:32 = 182 (150 lead-in + 32 pregap)
-        data.extend_from_slice(&[0x00, 0x10, 0x01, 0x00, 0x00, 0x00, 0x02, 0x20]);
-        // t2 @ MSF 02:02:00 = 9150
-        data.extend_from_slice(&[0x00, 0x10, 0x02, 0x00, 0x00, 0x02, 0x02, 0x00]);
-        // t3 @ MSF 05:02:00 = 22650
-        data.extend_from_slice(&[0x00, 0x10, 0x03, 0x00, 0x00, 0x05, 0x02, 0x00]);
+        // t1 @ MSF 00:02:32 = 182 (150 lead-in + 32 pregap); control 0x2 = copy
+        data.extend_from_slice(&[0x00, 0x12, 0x01, 0x00, 0x00, 0x00, 0x02, 0x20]);
+        // t2 @ MSF 02:02:00 = 9150; control 0x3 = copy + pre-emphasis
+        data.extend_from_slice(&[0x00, 0x13, 0x02, 0x00, 0x00, 0x02, 0x02, 0x00]);
+        // t3 @ MSF 05:02:00 = 22650; control 0x9 = pre-emphasis + 4-channel
+        data.extend_from_slice(&[0x00, 0x19, 0x03, 0x00, 0x00, 0x05, 0x02, 0x00]);
         // lead-out @ MSF 07:02:00 = 31650
         data.extend_from_slice(&[0x00, 0x10, 0xAA, 0x00, 0x00, 0x07, 0x02, 0x00]);
 
@@ -1229,13 +1272,23 @@ FILE "disc.bin" 02:30:00 02:30:00
         // track 1 carries the lead-in pregap; later tracks have none (device mode)
         let pregaps: Vec<u64> = toc.entries.iter().map(|e| e.pregap).collect();
         assert_eq!(pregaps, vec![32, 0, 0]);
-        // device-mode defaults, matching the cdparanoia parser
+        // flags come from each descriptor's control nibble (byte i+1)
+        let flags: Vec<(TrackType, bool, bool, u8)> = toc
+            .entries
+            .iter()
+            .map(|e| (e.track_type, e.copy, e.preemphasis, e.channels))
+            .collect();
+        assert_eq!(
+            flags,
+            vec![
+                (TrackType::Audio, true, false, 2), // t1: copy, no pre-em, 2ch
+                (TrackType::Audio, true, true, 2),  // t2: copy + pre-em, 2ch
+                (TrackType::Audio, false, true, 4), // t3: pre-em, 4ch, no copy
+            ]
+        );
+        // device-mode media (no image file), like the cdparanoia parser
         for e in &toc.entries {
-            assert_eq!(e.track_type, TrackType::Audio);
             assert_eq!(e.media, Media::Cd);
-            assert!(e.copy);
-            assert!(!e.preemphasis);
-            assert_eq!(e.channels, 2);
         }
         // end_pos is the (rebased) lead-out: MSF 07:02:00 = 31650 - 150
         assert_eq!(toc.end_pos, 31500);
@@ -1274,5 +1327,80 @@ FILE "disc.bin" 02:30:00 02:30:00
         data.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
         let err = parse_mmc_toc(&data).unwrap_err();
         assert!(matches!(err, TocError::NoTracks));
+    }
+
+    #[test]
+    fn parse_mmc_toc_data_track_flag() {
+        // control bit2 (0x04) set => data track (MODE1); bit clear => audio.
+        let mut data = vec![0x00, 0x18, 0x01, 0x02]; // header: 2 tracks
+        // t1 data @ MSF 00:02:00 = 150; control 0x6 = data + copy
+        data.extend_from_slice(&[0x00, 0x16, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00]);
+        // t2 audio @ MSF 05:02:00 = 22650; control 0x2 = copy, audio, 2ch
+        data.extend_from_slice(&[0x00, 0x12, 0x02, 0x00, 0x00, 0x05, 0x02, 0x00]);
+        // lead-out @ MSF 10:02:00 = 45150
+        data.extend_from_slice(&[0x00, 0x10, 0xAA, 0x00, 0x00, 0x10, 0x02, 0x00]);
+        let toc = parse_mmc_toc(&data).unwrap();
+        assert_eq!(toc.entries.len(), 2);
+        // t1: data track -> Other, copy permitted, no audio channels
+        assert_eq!(toc.entries[0].track_type, TrackType::Other);
+        assert!(toc.entries[0].copy);
+        assert_eq!(toc.entries[0].channels, 0);
+        // t2: audio track -> Audio, 2ch, copy
+        assert_eq!(toc.entries[1].track_type, TrackType::Audio);
+        assert!(toc.entries[1].copy);
+        assert_eq!(toc.entries[1].channels, 2);
+    }
+
+    #[test]
+    fn to_cdrdao_matches_read_toc_layout() {
+        // A small audio disc: track 1 with a 32-block lead-in pregap, track 2
+        // without. to_cdrdao must emit the cdrdao read-toc layout: disc-type
+        // header, a MusicBrainz provenance comment, per-track flags, then
+        // SILENCE + audio-only FILE + START (pregap only where present).
+        let entry = |number, start, length, pregap| TocEntry {
+            number,
+            track_type: TrackType::Audio,
+            copy: false,
+            preemphasis: false,
+            channels: 2,
+            media: Media::Cd,
+            image_name: None,
+            image_offset: 0,
+            start,
+            length,
+            pregap,
+            mcn: None,
+            isrc: None,
+        };
+        let toc = Toc {
+            entries: vec![entry(1, 32, 17540, 32), entry(2, 17572, 23613, 0)],
+            end_pos: 41185,
+        };
+        let s = toc.to_cdrdao();
+        // header + provenance comment
+        assert!(s.starts_with("CD_DA\n\n// MusicBrainz-DiscID="));
+        // track 1: flags + SILENCE pregap + audio-only FILE + START
+        assert!(s.contains(
+            "NO COPY\nNO PRE_EMPHASIS\nTWO_CHANNEL_AUDIO\nSILENCE 00:00:32\n\
+             FILE \"track_1.wav\" 0 03:53:65\nSTART 00:00:32\n"
+        ));
+        // track 2: no pregap => no SILENCE/START, FILE carries the audio
+        assert!(s.contains(
+            "NO COPY\nNO PRE_EMPHASIS\nTWO_CHANNEL_AUDIO\nFILE \"track_2.wav\" 0 05:14:63\n"
+        ));
+        // round-trip: parsing the output recovers the same track structure
+        with_dir("to-cdrdao-layout", |dir| {
+            let path = dir.join("jack.toc");
+            std::fs::write(&path, &s).unwrap();
+            let back = parse_cdrdao_toc(&path).unwrap();
+            assert_eq!(back.entries.len(), 2);
+            assert_eq!(back.entries[0].pregap, 32);
+            assert_eq!(back.entries[0].start, 32);
+            assert_eq!(back.entries[0].length, 17540);
+            assert_eq!(back.entries[1].pregap, 0);
+            assert_eq!(back.entries[1].start, 17572);
+            assert_eq!(back.entries[1].length, 23613);
+            assert_eq!(back.end_pos, 41185);
+        });
     }
 }
