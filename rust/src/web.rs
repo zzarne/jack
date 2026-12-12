@@ -1104,7 +1104,7 @@ tr.track-details > td { background: #1a1a1a; border-bottom: 1px solid #333;
   <div id="lib-recent" class="lib-grid"></div>
   <div id="lib-tracked" style="display:none">
     <div class="lib-filter-bar">
-      <input id="lib-search" class="lib-search" type="search" placeholder="Search artist or album…" aria-label="search the tracked albums">
+      <input id="lib-search" class="lib-search" type="search" placeholder="Filter artist or album…" aria-label="filter the tracked albums">
     </div>
     <table id="lib-table" class="lib-table">
       <thead><tr>
@@ -1118,8 +1118,8 @@ tr.track-details > td { background: #1a1a1a; border-bottom: 1px solid #333;
   </div>
   <div id="lib-untracked" style="display:none">
     <div class="lib-filter-bar">
-      <input id="lib-untracked-search" class="lib-search" type="search" placeholder="Search artist or album…" aria-label="search the untracked albums">
-      <button id="btn-import-all" type="button" title="Import every detected album into the library">Import all</button>
+      <input id="lib-untracked-search" class="lib-search" type="search" placeholder="Filter artist or album…" aria-label="filter the untracked albums">
+      <button id="btn-import-all" type="button" title="Import the albums shown into the library">Import all</button>
     </div>
     <table id="lib-untracked-table" class="lib-table">
       <thead><tr>
@@ -1967,9 +1967,10 @@ function renderTracked() {
   }
 }
 
-function renderUntracked() {
-  const body = document.getElementById('lib-untracked-body');
-  body.innerHTML = '';
+// the untracked rows currently shown: the detected albums narrowed by the
+// filter input and ordered by the shared sort — the single source of truth
+// for both rendering the table and "Import all"
+function untrackedShown() {
   let rows = libraryData.untracked || [];
   if (libUntrackedQuery) {
     const q = libUntrackedQuery.toLowerCase();
@@ -1977,9 +1978,19 @@ function renderUntracked() {
       (a.artist || '').toLowerCase().includes(q) ||
       (a.album || '').toLowerCase().includes(q));
   }
-  rows = libSorted(rows);
+  return libSorted(rows);
+}
+
+function renderUntracked() {
+  const body = document.getElementById('lib-untracked-body');
+  body.innerHTML = '';
+  const rows = untrackedShown();
   if (!rows.length) {
-    body.innerHTML = '<tr><td colspan="5" class="lib-empty">No untracked albums — every album dir is imported.</td></tr>';
+    // distinguish "the filter matched nothing" from "nothing left to import"
+    const msg = (libraryData.untracked || []).length
+      ? 'No albums match the filter.'
+      : 'No untracked albums — every album dir is imported.';
+    body.innerHTML = '<tr><td colspan="5" class="lib-empty">' + msg + '</td></tr>';
     return;
   }
   for (const a of rows) {
@@ -2168,7 +2179,7 @@ document.getElementById('lib-untracked-search').addEventListener('input', e => {
   libUntrackedQuery = e.target.value;
   renderUntracked();
 });
-document.getElementById('btn-import-all').addEventListener('click', () => importAlbums(null));
+document.getElementById('btn-import-all').addEventListener('click', () => importAlbums(untrackedShown()));
 document.querySelectorAll('.lib-table th[data-sort]').forEach(th => {
   th.addEventListener('click', () => {
     const k = th.dataset.sort;
@@ -2929,6 +2940,10 @@ mod tests {
         assert!(PAGE.contains("/api/library/import"));
         assert!(PAGE.contains("lib-import-btn"));
         assert!(PAGE.contains("btn-import-all"));
+        // the filter input says "Filter"; import-all imports the shown rows
+        assert!(PAGE.contains("Filter artist or album"));
+        assert!(PAGE.contains("importAlbums(untrackedShown())"));
+        assert!(PAGE.contains("No albums match the filter"));
         // clicking an untracked row expands a preview (dir/cover/tags) rather
         // than importing; the import stays an explicit button action
         assert!(PAGE.contains("lib-preview-row"));
