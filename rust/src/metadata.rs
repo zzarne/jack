@@ -769,7 +769,9 @@ pub fn write_form_file(
 ) -> std::io::Result<PathBuf> {
     let path = dir.join(file_stem);
     if path.exists() {
-        let _ = std::fs::rename(&path, dir.join(format!("{file_stem}.bak")));
+        // rotate the existing form file to .bak before overwriting it; a failed
+        // rotation is surfaced rather than silently losing the old content
+        std::fs::rename(&path, dir.join(format!("{file_stem}.bak")))?;
     }
     let query = serde_json::json!({
         "query_id": disc_id,

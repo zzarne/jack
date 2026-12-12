@@ -1015,9 +1015,13 @@ async fn run_rip(
             crate::config::MetadataServer::Musicbrainz => "jack.musicbrainz",
             _ => "jack.freedb",
         };
-        let _ = metadata::write_form_file(&out_dir, stem, &ids.musicbrainz, result);
+        if let Err(e) = metadata::write_form_file(&out_dir, stem, &ids.musicbrainz, result) {
+            eprintln!(" *warning* metadata form file: {e}");
+        }
         if !art_files.is_empty() {
-            let _ = albumart::save_art_files(&out_dir, &art_files);
+            if let Err(e) = albumart::save_art_files(&out_dir, &art_files) {
+                eprintln!(" *warning* album art files: {e}");
+            }
         }
     }
     // build + run the pipeline

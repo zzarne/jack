@@ -321,14 +321,15 @@ pub fn build_command(
     args
 }
 
-/// Build the cdparanoia ripper command (device mode).
-pub fn rip_command(opts: &Options, item: &TodoItem, workdir: &Path, otf: bool) -> Vec<String> {
+/// Build the cdparanoia ripper command (device mode). `out` is the output WAV
+/// path (`%o`); the OTF template pipes the ripper's stdout into the encoder
+/// (no `%o`), so `out` is unused there.
+pub fn rip_command(opts: &Options, item: &TodoItem, out: &Path, otf: bool) -> Vec<String> {
     let template = if otf {
         "cdparanoia --abort-on-skip -e -d %d %n -R -"
     } else {
         "cdparanoia --abort-on-skip -d %d %n %o"
     };
-    let out = item.wav_path(workdir);
     template
         .split_whitespace()
         .map(|token| {
@@ -1547,7 +1548,11 @@ async fn db_rename_artifact(
     .await;
 }
 
-/// DAE stage: read the image into a WAV, or run the ripper (device mode).
+/// DAE stage: read the image into a WAV, or run the ripper (device mode). The
+/// WAV is extracted into a unique temp file and published atomically to the
+/// working name: the DAE runs in a non-cancellable blocking task, so writing to
+/// a unique temp path means a stale or abandoned read never races a restart's
+/// write to the working name (cancellation waits for the fs-writing worker).
 async fn do_dae(
     item: &TodoItem,
     entry: &TocEntry,
@@ -1556,53 +1561,73 @@ async fn do_dae(
     workdir: &Path,
 ) -> Result<(), PipelineError> {
     let wav = item.wav_path(workdir);
-    if let Some(img) = image {
-        let img = img.to_path_buf();
-        let entry = entry.clone();
-        let wav = wav.clone();
-        tokio::task::spawn_blocking(move || extract_track_to_wav(&img, &entry, &wav))
-            .await
-            .map_err(|e| PipelineError::Join(e.to_string()))?
-            .map(|_| ())
-    } else {
-        // device mode: lib (in-process reader) or binary (external ripper)
-        match &opts.ripper_mode {
-            RipperMode::Lib => {
-                let device = PathBuf::from(&opts.device);
+    let temp_wav = crate::fsafety::temp_path(workdir, &format!("{}.wav", item.name));
+    let extracted = async {
+        match image {
+            Some(img) => {
+                let img = img.to_path_buf();
                 let entry = entry.clone();
-                let wav = wav.clone();
-                let lib = tokio::task::spawn_blocking(move || {
-                    read_device_track_to_wav(&device, &entry, &wav)
-                })
-                .await
-                .map_err(|e| PipelineError::Join(e.to_string()))?;
-                match lib {
-                    Ok(_) => Ok(()),
-                    // libparanoia could not read the disc in-process — fall
-                    // back to the external ripper (cdparanoia) as a safety net
-                    Err(PipelineError::Cdda { .. }) => rip_with_binary(opts, item, workdir).await,
-                    Err(e) => Err(e),
-                }
+                let tw = temp_wav.clone();
+                tokio::task::spawn_blocking(move || extract_track_to_wav(&img, &entry, &tw))
+                    .await
+                    .map_err(|e| PipelineError::Join(e.to_string()))?
+                    .map(|_| ())
             }
-            RipperMode::Binary => rip_with_binary(opts, item, workdir).await,
+            None => match &opts.ripper_mode {
+                RipperMode::Lib => {
+                    let device = PathBuf::from(&opts.device);
+                    let entry = entry.clone();
+                    let tw = temp_wav.clone();
+                    let lib = tokio::task::spawn_blocking(move || {
+                        read_device_track_to_wav(&device, &entry, &tw)
+                    })
+                    .await
+                    .map_err(|e| PipelineError::Join(e.to_string()))?;
+                    match lib {
+                        Ok(_) => Ok(()),
+                        // libparanoia could not read the disc in-process — fall
+                        // back to the external ripper (cdparanoia) as a safety
+                        // net
+                        Err(PipelineError::Cdda { .. }) => {
+                            rip_with_binary(opts, item, &temp_wav).await
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                RipperMode::Binary => rip_with_binary(opts, item, &temp_wav).await,
+            },
+        }
+    }
+    .await;
+    match extracted {
+        Ok(()) => {
+            // publish the temp WAV atomically to the working name
+            crate::fsafety::publish(&temp_wav, &wav)?;
+            Ok(())
+        }
+        Err(e) => {
+            // clean up the temp WAV on failure (best effort — it is our own
+            // temp file, not user data) so no orphan is left behind
+            let _ = crate::fsafety::remove(&temp_wav);
+            Err(e)
         }
     }
 }
 
-/// Rip one track with the external ripper program (cdparanoia): the binary
-/// backend, and the fallback when the in-process library read hits an I/O
-/// error (some drives reject plain block reads of an audio disc).
+/// Rip one track with the external ripper program (cdparanoia) into `out`: the
+/// binary backend, and the fallback when the in-process library read hits an
+/// I/O error (some drives reject plain block reads of an audio disc).
 async fn rip_with_binary(
     opts: &Options,
     item: &TodoItem,
-    workdir: &Path,
+    out: &Path,
 ) -> Result<(), PipelineError> {
-    let args = apply_nice(rip_command(opts, item, workdir, false), opts.nice);
-    let out = run_command(&args).await?;
-    if !out.status.success() {
+    let args = apply_nice(rip_command(opts, item, out, false), opts.nice);
+    let rip = run_command(&args).await?;
+    if !rip.status.success() {
         return Err(PipelineError::RipperFailed {
             track: item.number,
-            status: out.status.to_string(),
+            status: rip.status.to_string(),
         });
     }
     Ok(())
@@ -1859,7 +1884,12 @@ async fn do_otf(
     let ext = spec.ext.trim_start_matches('.');
     // encode into a unique temp file (write-then-publish)
     let temp_out = crate::fsafety::temp_path(workdir, &format!("{}.{}", item.name, ext));
-    let rip_args = apply_nice(rip_command(opts, item, workdir, true), opts.nice);
+    // OTF pipes the ripper's stdout into the encoder (no `%o`), so the output
+    // path is a placeholder here
+    let rip_args = apply_nice(
+        rip_command(opts, item, &item.wav_path(workdir), true),
+        opts.nice,
+    );
     let enc_template = if opts.vbr {
         spec.vbr_otf_cmd
     } else {
@@ -2074,7 +2104,8 @@ mod tests {
     #[test]
     fn rip_command_device() {
         let opts = Options::default();
-        let args = rip_command(&opts, &item(2), Path::new("/w"), false);
+        // `out` is the output WAV path (%o); the device is opts.device
+        let args = rip_command(&opts, &item(2), Path::new("/w/track_02.wav"), false);
         // "cdparanoia --abort-on-skip -d %d %n %o"
         assert_eq!(args[0], "cdparanoia");
         assert!(args.contains(&"-d".to_string()));
@@ -2986,5 +3017,44 @@ mod tests {
             EncStatus::Pending,
             false
         ));
+    }
+
+    #[tokio::test]
+    async fn do_dae_publishes_temp_to_working_name() {
+        // cancellation safety (checklist #8): the DAE stage extracts into a
+        // unique temp WAV and publishes it atomically to the working name, so
+        // a stale/abandoned read (spawn_blocking is non-cancellable) never
+        // races a restart's write to the working name.
+        let dir = temp_workdir("dae-publish");
+        write_test_image(&dir, 500);
+        let item = TodoItem::new(1);
+        let entry = sample_entry();
+        let image = dir.join("data.bin");
+        do_dae(
+            &item,
+            &entry,
+            Some(image.as_path()),
+            &Options::default(),
+            &dir,
+        )
+        .await
+        .unwrap();
+        // the working-name WAV is produced (published from the temp)
+        let wav = item.wav_path(&dir);
+        assert!(
+            wav.is_file(),
+            "the DAE published the WAV to the working name"
+        );
+        let data = std::fs::read(&wav).unwrap();
+        assert_eq!(&data[0..4], b"RIFF", "the published WAV is valid");
+        // no orphan temp files remain (the temp was renamed, not left behind)
+        let orphans: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with('.') && n.contains(".part"))
+            .collect();
+        assert!(orphans.is_empty(), "no orphan temp WAV files: {orphans:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

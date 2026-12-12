@@ -46,14 +46,18 @@ pub struct WebState {
 
 /// Parse `[ip:]port` into a [`SocketAddr`].
 ///
-/// - `"2424"` → `0.0.0.0:2424` (all interfaces)
-/// - `":2424"` → `0.0.0.0:2424`
+/// The web interface binds to **localhost by default** (it is not exposed on
+/// the network unless an explicit non-loopback address is given):
+///
+/// - `"2424"` → `127.0.0.1:2424` (localhost only)
+/// - `":2424"` → `127.0.0.1:2424`
 /// - `"127.0.0.1:2424"` / `"localhost:2424"` → that address (hostnames resolve)
+/// - `"0.0.0.0:2424"` → all interfaces (explicit opt-in)
 pub fn parse_serve_addr(spec: &str) -> anyhow::Result<SocketAddr> {
     let (host, port_str) = match spec.rsplit_once(':') {
         Some((host, port)) if !host.is_empty() => (host, port),
-        Some((_, port)) => ("0.0.0.0", port), // ":2424"
-        None => ("0.0.0.0", spec),            // "2424"
+        Some((_, port)) => ("127.0.0.1", port), // ":2424"
+        None => ("127.0.0.1", spec),            // "2424"
     };
     let port: u16 = port_str.trim().parse().map_err(|_| {
         anyhow::anyhow!("invalid port '{port_str}' (expected [ip:]port, e.g. 2424)")
@@ -2205,15 +2209,16 @@ mod tests {
 
     #[test]
     fn serve_addr_port_only() {
+        // no host given → localhost by default (not exposed on the network)
         let addr = parse_serve_addr("2424").unwrap();
-        assert_eq!(addr.ip().to_string(), "0.0.0.0");
+        assert_eq!(addr.ip().to_string(), "127.0.0.1");
         assert_eq!(addr.port(), 2424);
     }
 
     #[test]
     fn serve_addr_leading_colon() {
         let addr = parse_serve_addr(":9000").unwrap();
-        assert_eq!(addr.ip().to_string(), "0.0.0.0");
+        assert_eq!(addr.ip().to_string(), "127.0.0.1");
         assert_eq!(addr.port(), 9000);
     }
 
@@ -2228,6 +2233,15 @@ mod tests {
         let addr = parse_serve_addr("localhost:2424").unwrap();
         assert_eq!(addr.port(), 2424);
         assert!(addr.ip().is_loopback());
+    }
+
+    #[test]
+    fn serve_addr_explicit_all_interfaces() {
+        // an explicit 0.0.0.0 opts in to all interfaces (overriding the
+        // localhost-by-default binding)
+        let addr = parse_serve_addr("0.0.0.0:2424").unwrap();
+        assert_eq!(addr.ip().to_string(), "0.0.0.0");
+        assert_eq!(addr.port(), 2424);
     }
 
     #[test]
