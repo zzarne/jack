@@ -1116,8 +1116,10 @@ mod tests {
                 pregap: 0,
                 mcn: None,
                 isrc: None,
+                cdtext: crate::toc::CdText::default(),
             }],
             end_pos: 1500,
+            cdtext: crate::toc::CdText::default(),
         };
         let t3 = session.add_tab(other).unwrap();
         assert_ne!(t1.disc_id, t3.disc_id);
@@ -1545,8 +1547,10 @@ mod tests {
                 pregap: 0,
                 mcn: None,
                 isrc: None,
+                cdtext: crate::toc::CdText::default(),
             }],
             end_pos: 2000,
+            cdtext: crate::toc::CdText::default(),
         }
     }
 }

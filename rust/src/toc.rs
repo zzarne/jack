@@ -64,6 +64,168 @@ pub enum Media {
     Cd,
 }
 
+// ---------------------------------------------------------------------------
+// CD-TEXT model (READ TOC/PMA/ATIP format 5; cdrdao's CD_TEXT toc statements).
+// ---------------------------------------------------------------------------
+
+/// A CD-TEXT pack type, with the toc-file keyword it renders as. The binary
+/// kinds (Genre, TocInfo1/2, SizeInfo) carry raw bytes; the rest carry text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CdTextKind {
+    Title,
+    Performer,
+    Songwriter,
+    Composer,
+    Arranger,
+    Message,
+    DiscId,
+    Genre,
+    TocInfo1,
+    TocInfo2,
+    UpcEanIsrc,
+    SizeInfo,
+}
+
+impl CdTextKind {
+    /// Map an MMC CD-TEXT pack type byte (0x80..=0x8f) to a kind; the
+    /// reserved/closed types (0x8a..=0x8d) are skipped.
+    fn from_pack_type(b: u8) -> Option<Self> {
+        Some(match b {
+            0x80 => CdTextKind::Title,
+            0x81 => CdTextKind::Performer,
+            0x82 => CdTextKind::Songwriter,
+            0x83 => CdTextKind::Composer,
+            0x84 => CdTextKind::Arranger,
+            0x85 => CdTextKind::Message,
+            0x86 => CdTextKind::DiscId,
+            0x87 => CdTextKind::Genre,
+            0x88 => CdTextKind::TocInfo1,
+            0x89 => CdTextKind::TocInfo2,
+            0x8e => CdTextKind::UpcEanIsrc,
+            0x8f => CdTextKind::SizeInfo,
+            _ => return None,
+        })
+    }
+
+    /// Whether this kind carries raw binary bytes (vs text).
+    fn is_binary(self) -> bool {
+        matches!(self, CdTextKind::Genre | CdTextKind::TocInfo1 | CdTextKind::TocInfo2 | CdTextKind::SizeInfo)
+    }
+
+    /// The toc-file keyword. `UpcEanIsrc` renders as `ISRC` on a track and
+    /// `UPC_EAN` at album level (cdrdao's `packType2String(isTrack, ..)`).
+    fn keyword(self, is_track: bool) -> &'static str {
+        match self {
+            CdTextKind::Title => "TITLE",
+            CdTextKind::Performer => "PERFORMER",
+            CdTextKind::Songwriter => "SONGWRITER",
+            CdTextKind::Composer => "COMPOSER",
+            CdTextKind::Arranger => "ARRANGER",
+            CdTextKind::Message => "MESSAGE",
+            CdTextKind::DiscId => "DISC_ID",
+            CdTextKind::Genre => "GENRE",
+            CdTextKind::TocInfo1 => "TOC_INFO1",
+            CdTextKind::TocInfo2 => "TOC_INFO2",
+            CdTextKind::UpcEanIsrc => {
+                if is_track {
+                    "ISRC"
+                } else {
+                    "UPC_EAN"
+                }
+            }
+            CdTextKind::SizeInfo => "SIZE_INFO",
+        }
+    }
+}
+
+/// A CD-TEXT item's value: a text string (SBCC packs) or raw bytes (binary
+/// packs, rendered as a `{ n, n, .. }` list).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CdTextValue {
+    Text(String),
+    Binary(Vec<u8>),
+}
+
+/// One CD-TEXT item: a pack-type keyword and its value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CdTextItem {
+    pub kind: CdTextKind,
+    pub value: CdTextValue,
+}
+
+/// One language block (0..=7): the items sharing a CD-TEXT language block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CdTextBlock {
+    pub language: u8,
+    pub items: Vec<CdTextItem>,
+}
+
+/// A CD-TEXT container — album-level (on [`Toc`]) or per-track (on
+/// [`TocEntry`]). `language_map` maps a block number to its language code and
+/// is only meaningful at album level (cdrdao emits it just for the global
+/// block). Empty when the disc carries no CD-TEXT.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CdText {
+    pub language_map: Vec<(u8, u8)>,
+    pub blocks: Vec<CdTextBlock>,
+}
+
+impl CdText {
+    pub fn is_empty(&self) -> bool {
+        self.language_map.is_empty() && self.blocks.is_empty()
+    }
+}
+
+/// Emit a CD-TEXT container as cdrdao toc lines: `CD_TEXT { .. }` with an
+/// optional album-level `LANGUAGE_MAP`. `is_track` selects the per-track
+/// keyword form (UPC_EAN → ISRC) and suppresses the language map, exactly as
+/// cdrdao's `CdTextContainer::print(isTrack, ..)` does.
+fn emit_cdtext(ct: &CdText, is_track: bool) -> String {
+    let mut out = String::new();
+    out.push_str("CD_TEXT {\n");
+    if !is_track && !ct.language_map.is_empty() {
+        out.push_str("  LANGUAGE_MAP {\n");
+        for (idx, code) in &ct.language_map {
+            out.push_str(&format!("    {idx}: {code}\n"));
+        }
+        out.push_str("  }\n");
+    }
+    for block in &ct.blocks {
+        out.push_str(&format!("  LANGUAGE {} {{\n", block.language));
+        for item in &block.items {
+            out.push_str("    ");
+            out.push_str(&emit_cdtext_item(item, is_track));
+            out.push_str("\n");
+        }
+        out.push_str("  }\n");
+    }
+    out.push_str("}\n");
+    out
+}
+
+/// Emit one CD-TEXT item: `KEY "text"` (escaping `"` and `\`) for text kinds,
+/// `KEY { n, n, .. }` (decimal byte list) for binary kinds.
+fn emit_cdtext_item(item: &CdTextItem, is_track: bool) -> String {
+    let key = item.kind.keyword(is_track);
+    match &item.value {
+        CdTextValue::Text(t) => {
+            let mut esc = String::with_capacity(t.len() + 2);
+            for c in t.chars() {
+                match c {
+                    '"' => esc.push_str("\\\""),
+                    '\\' => esc.push_str("\\\\"),
+                    _ => esc.push(c),
+                }
+            }
+            format!("{key} \"{esc}\"")
+        }
+        CdTextValue::Binary(bytes) => {
+            let nums: Vec<String> = bytes.iter().map(|b| b.to_string()).collect();
+            format!("{key} {{ {} }}", nums.join(", "))
+        }
+    }
+}
+
 /// One TOC entry (track).
 ///
 /// `start` and `length` are in CDDA blocks and already account for the
@@ -93,6 +255,8 @@ pub struct TocEntry {
     /// Media catalog number (MCN), from the `CATALOG` statement.
     pub mcn: Option<String>,
     pub isrc: Option<String>,
+    /// Per-track CD-TEXT (TITLE/PERFORMER/…); empty when the track carries none.
+    pub cdtext: CdText,
 }
 
 impl TocEntry {
@@ -119,6 +283,9 @@ pub struct Toc {
     pub entries: Vec<TocEntry>,
     /// Total blocks covered by all track regions (incl. pregaps).
     pub end_pos: u64,
+    /// Album-level CD-TEXT (TITLE/PERFORMER/GENRE/… for the disc); empty when
+    /// the disc carries none.
+    pub cdtext: CdText,
 }
 
 impl Toc {
@@ -169,6 +336,12 @@ impl Toc {
         }
         let ids = crate::discid::from_toc(self);
         out.push_str(&format!("// MusicBrainz-DiscID={}\n\n", ids.musicbrainz));
+        // Album-level CD-TEXT (cdrdao prints the global block here, before the
+        // tracks); omitted when the disc carries none.
+        if !self.cdtext.is_empty() {
+            out.push_str(&emit_cdtext(&self.cdtext, false));
+            out.push_str("\n");
+        }
         let shared_image = self
             .image_file()
             .and_then(|p| p.file_name())
@@ -193,6 +366,11 @@ impl Toc {
                 });
                 if let Some(isrc) = &e.isrc {
                     out.push_str(&format!("ISRC \"{isrc}\"\n"));
+                }
+                // Per-track CD-TEXT (cdrdao prints the track's block after the
+                // control flags, before the layout statements).
+                if !e.cdtext.is_empty() {
+                    out.push_str(&emit_cdtext(&e.cdtext, true));
                 }
             }
             // Pre-gap as zero data, then the audio reference, then the START
@@ -296,13 +474,18 @@ pub fn parse_cdparanoia_toc(output: &str) -> Result<Toc, TocError> {
             pregap: 0,
             mcn: None,
             isrc: None,
+            cdtext: CdText::default(),
         });
     }
     if entries.is_empty() {
         return Err(TocError::NoTracks);
     }
     let end_pos = entries.iter().map(|e| e.region_length()).sum();
-    Ok(Toc { entries, end_pos })
+    Ok(Toc {
+        entries,
+        end_pos,
+        cdtext: CdText::default(),
+    })
 }
 
 /// Read the TOC from a CD device. A real drive is queried in-process via
@@ -504,12 +687,254 @@ fn read_isrc(f: &std::fs::File, device: &str, track: u32) -> Result<Option<Strin
 
 /// `cd-text` level: read the disc's CD-TEXT (album- and per-track TITLE /
 /// PERFORMER / SONGWRITER / COMPOSER / ARRANGER / GENRE / MESSAGE) via the MMC
-/// READ TOC/PMA/ATIP format-5 command, populating the CD-TEXT model.
+/// READ TOC/PMA/ATIP format-5 command, populating [`Toc::cdtext`] and each
+/// [`TocEntry::cdtext`].
 ///
 /// Best-effort: a drive without CD-TEXT (or a failing read) pushes to
-/// `warnings` and leaves the base TOC intact. *(Scaffolded in the plumbing
-/// commit; implemented in the cd-text slice.)*
-fn read_cdtext(_f: &std::fs::File, _device: &str, _toc: &mut Toc, _warnings: &mut Vec<String>) {}
+/// `warnings` and leaves the base TOC intact. *(Untested against a real
+/// CD-TEXT disc — the test disc carries none; validated by synthetic packs.)*
+fn read_cdtext(f: &std::fs::File, device: &str, toc: &mut Toc, warnings: &mut Vec<String>) {
+    match read_cdtext_packs(f, device) {
+        Ok(Some(packs)) => {
+            let (album, per_track) = decode_cdtext_packs(&packs);
+            toc.cdtext = album;
+            for (track, ct) in per_track {
+                if let Some(e) = toc.entries.iter_mut().find(|e| e.number == track) {
+                    e.cdtext = ct;
+                }
+            }
+        }
+        Ok(None) => {} // no CD-TEXT on this disc; not an error
+        Err(e) => warnings.push(format!("CD-TEXT read: {e}")),
+    }
+}
+
+/// One decoded 18-byte CD-TEXT pack (the sequence and CRC bytes are dropped;
+/// continuation packs are grouped by kind/block/track, as cdrdao does).
+struct CdTextPackRaw {
+    pack_type: u8,
+    track: u8,
+    block: u8, // (blockCharacter >> 4) & 0x07 — the language block 0..=7
+    data: [u8; 12],
+}
+
+/// A CD-TEXT item being assembled from one or more consecutive packs.
+struct RawItem {
+    kind: CdTextKind,
+    block: u8,
+    track: u8,
+    data: Vec<u8>,
+}
+
+/// Build a 12-byte MMC READ TOC/PMA/ATIP CDB for CD-TEXT (format 5) with the
+/// given allocation length (bytes 7-8, big-endian).
+fn read_toc_cdtext_cdb(alloc_len: usize) -> [u8; 12] {
+    let mut cdb = [0u8; 12];
+    cdb[0] = 0x43; // READ TOC/PMA/ATIP
+    cdb[2] = 0x05; // format 5 = CD-TEXT
+    cdb[7] = (alloc_len >> 8) as u8;
+    cdb[8] = (alloc_len & 0xff) as u8;
+    cdb
+}
+
+/// Read the disc's CD-TEXT via READ TOC/PMA/ATIP format 5, in cdrdao's
+/// `readCdTextPacks` two-phase form: first a 4-byte header request to learn the
+/// total length, then the full read. The payload is a 4-byte header followed by
+/// 18-byte packs. `Ok(None)` when the disc carries no CD-TEXT.
+fn read_cdtext_packs(
+    f: &std::fs::File,
+    device: &str,
+) -> Result<Option<Vec<CdTextPackRaw>>, TocError> {
+    // Phase 1: a 4-byte request whose first two bytes give the total length.
+    let req = sgio(f, device, &read_toc_cdtext_cdb(4), 4, "READ TOC (CD-TEXT length)")?;
+    let len = (((req[0] as usize) << 8) | (req[1] as usize)) + 2;
+    if len <= 4 {
+        return Ok(None); // no CD-TEXT data
+    }
+    // Phase 2: the full CD-TEXT read.
+    let data = sgio(f, device, &read_toc_cdtext_cdb(len), len, "READ TOC (CD-TEXT)")?;
+    let n = len.saturating_sub(4) / 18; // 4-byte header, then 18-byte packs
+    let mut packs = Vec::with_capacity(n);
+    for i in 0..n {
+        let off = 4 + i * 18;
+        if off + 18 > data.len() {
+            break;
+        }
+        packs.push(CdTextPackRaw {
+            pack_type: data[off],
+            track: data[off + 1],
+            block: (data[off + 3] >> 4) & 0x07,
+            data: data[off + 4..off + 16].try_into().unwrap(),
+        });
+    }
+    Ok(Some(packs))
+}
+
+/// Assemble CD-TEXT packs into an album [`CdText`] and a per-track list,
+/// following cdrdao's `processPacks`: packs run in sections of equal (pack
+/// kind, language block); within a text section each NUL-terminated string
+/// completes an item assigned to consecutive track numbers (zero padding
+/// between strings is skipped and a string may span packs), while a binary
+/// section accumulates raw 12-byte chunks until it ends.
+fn decode_cdtext_packs(packs: &[CdTextPackRaw]) -> (CdText, Vec<(u32, CdText)>) {
+    // 1. walk the packs section by section, completing items
+    let mut items: Vec<RawItem> = Vec::new();
+    let mut sec: Option<(CdTextKind, u8, u8)> = None; // (kind, block, first track)
+    let mut text_buf: Vec<u8> = Vec::new(); // in-progress string (text sections)
+    let mut bin_buf: Vec<u8> = Vec::new(); // accumulated bytes (binary sections)
+    let mut next_track: u8 = 0; // track for the next string to complete
+    for p in packs {
+        let kind = match CdTextKind::from_pack_type(p.pack_type) {
+            Some(k) => k,
+            None => continue, // reserved/closed pack types are skipped
+        };
+        // a new section starts when the kind or language block changes
+        if sec.map_or(true, |(k, b, _)| k != kind || b != p.block) {
+            if let Some((k, b, ft)) = sec {
+                flush_section(k, b, ft, next_track, &text_buf, &bin_buf, &mut items);
+            }
+            sec = Some((kind, p.block, p.track));
+            text_buf.clear();
+            bin_buf.clear();
+            next_track = p.track;
+        }
+        if kind.is_binary() {
+            bin_buf.extend_from_slice(&p.data);
+        } else {
+            // text: characters accumulate; a NUL terminates the string and
+            // completes an item, then zero padding is skipped
+            for &b in &p.data {
+                if b == 0 {
+                    if !text_buf.is_empty() {
+                        items.push(RawItem {
+                            kind,
+                            block: p.block,
+                            track: next_track,
+                            data: std::mem::take(&mut text_buf),
+                        });
+                        next_track = next_track.wrapping_add(1);
+                    }
+                    // a NUL with an empty buffer is inter-string padding: skip
+                } else {
+                    text_buf.push(b);
+                }
+            }
+        }
+    }
+    if let Some((k, b, ft)) = sec {
+        flush_section(k, b, ft, next_track, &text_buf, &bin_buf, &mut items);
+    }
+
+    // 2. language map from the album SIZE_INFO item (data[28..36] = block->code)
+    let mut language_map = Vec::new();
+    if let Some(si) = items.iter().find(|it| it.kind == CdTextKind::SizeInfo) {
+        if si.data.len() >= 36 {
+            for i in 0..8u8 {
+                let code = si.data[28 + i as usize];
+                if code > 0 {
+                    language_map.push((i, code));
+                }
+            }
+        }
+    }
+
+    // 3. split album (track 0) from per-track, building a CdText for each
+    let mut album_items: Vec<RawItem> = Vec::new();
+    let mut track_items: std::collections::BTreeMap<u32, Vec<RawItem>> =
+        std::collections::BTreeMap::new();
+    for it in items {
+        if it.track == 0 {
+            album_items.push(it);
+        } else {
+            track_items.entry(it.track as u32).or_default().push(it);
+        }
+    }
+    let mut album = build_cdtext(album_items);
+    album.language_map = language_map;
+    let per_track: Vec<(u32, CdText)> = track_items
+        .into_iter()
+        .map(|(t, its)| (t, build_cdtext(its)))
+        .collect();
+    (album, per_track)
+}
+
+/// Complete an in-progress CD-TEXT section into an item: binary kinds
+/// accumulate raw bytes (Genre drops trailing zero padding, as cdrdao does),
+/// text kinds flush an unterminated string best effort.
+fn flush_section(
+    kind: CdTextKind,
+    block: u8,
+    first_track: u8,
+    next_track: u8,
+    text_buf: &[u8],
+    bin_buf: &[u8],
+    items: &mut Vec<RawItem>,
+) {
+    if kind.is_binary() {
+        if !bin_buf.is_empty() {
+            let mut data = bin_buf.to_vec();
+            if kind == CdTextKind::Genre {
+                while data.last() == Some(&0) {
+                    data.pop();
+                }
+            }
+            items.push(RawItem {
+                kind,
+                block,
+                track: first_track,
+                data,
+            });
+        }
+    } else if !text_buf.is_empty() {
+        items.push(RawItem {
+            kind,
+            block,
+            track: next_track,
+            data: text_buf.to_vec(),
+        });
+    }
+}
+
+/// Build a [`CdText`] from raw items: group them into language blocks (by
+/// `block`), converting each item's bytes to a text or binary value.
+fn build_cdtext(items: Vec<RawItem>) -> CdText {
+    let mut blocks: Vec<CdTextBlock> = Vec::new();
+    for it in items {
+        let value = if it.kind.is_binary() {
+            CdTextValue::Binary(it.data)
+        } else {
+            CdTextValue::Text(decode_latin1(&strip_nul(&it.data)))
+        };
+        let item = CdTextItem {
+            kind: it.kind,
+            value,
+        };
+        match blocks.iter_mut().find(|b| b.language == it.block) {
+            Some(b) => b.items.push(item),
+            None => blocks.push(CdTextBlock {
+                language: it.block,
+                items: vec![item],
+            }),
+        }
+    }
+    blocks.sort_by_key(|b| b.language);
+    CdText {
+        language_map: Vec::new(),
+        blocks,
+    }
+}
+
+/// Cut a CD-TEXT text pack's bytes at the first NUL (the text is NUL-padded).
+fn strip_nul(data: &[u8]) -> Vec<u8> {
+    let end = data.iter().position(|&b| b == 0).unwrap_or(data.len());
+    data[..end].to_vec()
+}
+
+/// Decode ISO-8859-1 (Latin-1) bytes to a UTF-8 [`String`] — CD-TEXT's default
+/// encoding. Latin-1 maps byte-for-byte onto the first 256 Unicode code points.
+fn decode_latin1(data: &[u8]) -> String {
+    data.iter().map(|&b| char::from(b)).collect()
+}
 
 /// `pregaps` level: detect each track's inter-track pre-gap (the INDEX-00
 /// silence region before its audio start) via a backward Q-subchannel scan,
@@ -562,10 +987,12 @@ fn read_file_device_toc(device: &str) -> Result<Toc, TocError> {
         pregap: 0,
         mcn: None,
         isrc: None,
+        cdtext: CdText::default(),
     };
     Ok(Toc {
         entries: vec![entry],
         end_pos: sectors,
+        cdtext: CdText::default(),
     })
 }
 
@@ -842,11 +1269,13 @@ fn parse_mmc_toc(data: &[u8]) -> Result<Toc, TocError> {
             pregap,
             mcn: None,
             isrc: None,
+            cdtext: CdText::default(),
         });
     }
     Ok(Toc {
         entries,
         end_pos: lead_out.saturating_sub(origin),
+        cdtext: CdText::default(),
     })
 }
 
@@ -878,6 +1307,11 @@ struct CdrdaoParser {
     image_pos: u64,
     entries: Vec<TocEntry>,
     cur: Option<CurrentTrack>,
+    /// Album-level CD-TEXT (the global `CD_TEXT { .. }` block).
+    cdtext: CdText,
+    /// In-progress CD-TEXT block being buffered across lines (None when no
+    /// `CD_TEXT { .. }` is open).
+    cdtext_buf: Option<CdTextBuf>,
 }
 
 /// A track being accumulated from TOC lines.
@@ -888,6 +1322,8 @@ struct CurrentTrack {
     preemphasis: bool,
     channels: u8,
     isrc: Option<String>,
+    /// Per-track CD-TEXT (a `CD_TEXT { .. }` block inside the track).
+    cdtext: CdText,
     /// Accumulated declared length (FILE + SILENCE blocks).
     declared: u64,
     /// Pregap from START (last statement wins).
@@ -896,6 +1332,15 @@ struct CurrentTrack {
     /// Accumulated SILENCE blocks (track-1 pregap fallback).
     silence: u64,
     image_name: Option<PathBuf>,
+}
+
+/// An in-progress `CD_TEXT { .. }` block: the lines buffered so far and the
+/// brace depth still open. `target_is_track` routes the finished block to the
+/// current track (true) or the album level (false).
+struct CdTextBuf {
+    target_is_track: bool,
+    depth: i32,
+    lines: Vec<String>,
 }
 
 impl CdrdaoParser {
@@ -908,11 +1353,22 @@ impl CdrdaoParser {
             image_pos: 0,
             entries: Vec::new(),
             cur: None,
+            cdtext: CdText::default(),
+            cdtext_buf: None,
         }
     }
 
     fn feed(&mut self, raw: &str) -> Result<(), TocError> {
         let line = raw.trim();
+        // CD-TEXT: buffer a `CD_TEXT { .. }` block across lines until its
+        // braces balance, then fold it into the album or the current track.
+        if self.cdtext_buf.is_some()
+            || line == "CD_TEXT"
+            || strip_keyword(line, "CD_TEXT").is_some()
+        {
+            self.feed_cdtext(line);
+            return Ok(());
+        }
         if line.is_empty() || line.starts_with("//") {
             return Ok(());
         }
@@ -939,6 +1395,7 @@ impl CdrdaoParser {
                 preemphasis: false,
                 channels: if track_type == TrackType::Audio { 2 } else { 0 },
                 isrc: None,
+                cdtext: CdText::default(),
                 declared: 0,
                 pregap: 0,
                 has_start: false,
@@ -1045,6 +1502,7 @@ impl CdrdaoParser {
             pregap,
             mcn: self.mcn.clone(),
             isrc: t.isrc,
+            cdtext: t.cdtext,
         });
         self.end_pos += t.declared;
     }
@@ -1057,8 +1515,205 @@ impl CdrdaoParser {
         Ok(Toc {
             entries: self.entries,
             end_pos: self.end_pos,
+            cdtext: self.cdtext,
         })
     }
+
+    /// Buffer one line of a `CD_TEXT { .. }` block (started by [`Self::feed`]);
+    /// when the braces balance, parse the block and fold it into the album or
+    /// the current track.
+    fn feed_cdtext(&mut self, line: &str) {
+        if line.is_empty() || line.starts_with("//") {
+            // blank/comment lines inside the block carry no structure
+            return;
+        }
+        let buf = self.cdtext_buf.get_or_insert_with(|| CdTextBuf {
+            target_is_track: self.cur.is_some(),
+            depth: 0,
+            lines: Vec::new(),
+        });
+        buf.lines.push(line.to_string());
+        buf.depth += net_braces(line);
+        if buf.depth <= 0 {
+            // balanced: the CD_TEXT block is complete
+            let buf = self.cdtext_buf.take().unwrap();
+            let ct = parse_cdtext_lines(&buf.lines);
+            if buf.target_is_track {
+                if let Some(cur) = self.cur.as_mut() {
+                    cur.cdtext = ct;
+                }
+            } else {
+                self.cdtext = ct;
+            }
+        }
+    }
+}
+
+/// Net brace balance of a line, ignoring braces inside double-quoted strings
+/// (so a title containing `{`/`}` does not throw off CD-TEXT block tracking).
+fn net_braces(line: &str) -> i32 {
+    let mut depth = 0;
+    let mut in_quote = false;
+    let mut escaped = false;
+    for c in line.chars() {
+        if in_quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_quote = false;
+            }
+        } else if c == '"' {
+            in_quote = true;
+        } else if c == '{' {
+            depth += 1;
+        } else if c == '}' {
+            depth -= 1;
+        }
+    }
+    depth
+}
+
+/// Parse the buffered lines of a `CD_TEXT { .. }` block into a [`CdText`]:
+/// an optional `LANGUAGE_MAP`, then `LANGUAGE n { .. }` blocks of items.
+fn parse_cdtext_lines(lines: &[String]) -> CdText {
+    let mut ct = CdText::default();
+    let mut in_lang_map = false;
+    let mut cur_block: Option<CdTextBlock> = None;
+    for line in lines {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with("//") {
+            continue;
+        }
+        // the outer `CD_TEXT {` opener carries no content
+        if line == "CD_TEXT" || strip_keyword(line, "CD_TEXT").is_some() {
+            continue;
+        }
+        if in_lang_map {
+            if line.starts_with('}') {
+                in_lang_map = false;
+            } else if let Some((idx, code)) = parse_lang_map_entry(line) {
+                ct.language_map.push((idx, code));
+            }
+            continue;
+        }
+        if strip_keyword(line, "LANGUAGE_MAP").is_some() {
+            in_lang_map = true;
+            continue;
+        }
+        if let Some(rest) = strip_keyword(line, "LANGUAGE") {
+            if let Some(b) = cur_block.take() {
+                ct.blocks.push(b);
+            }
+            let lang = rest
+                .split_whitespace()
+                .next()
+                .map(|t| t.trim_end_matches('{'))
+                .and_then(|t| t.parse::<u8>().ok())
+                .unwrap_or(0);
+            cur_block = Some(CdTextBlock {
+                language: lang,
+                items: Vec::new(),
+            });
+            continue;
+        }
+        if line.starts_with('}') {
+            // closes the current LANGUAGE block (the outer CD_TEXT `}` is a
+            // no-op once every block is closed)
+            if let Some(b) = cur_block.take() {
+                ct.blocks.push(b);
+            }
+            continue;
+        }
+        if let Some(item) = parse_cdtext_item(line) {
+            if let Some(b) = cur_block.as_mut() {
+                b.items.push(item);
+            }
+        }
+    }
+    if let Some(b) = cur_block {
+        ct.blocks.push(b);
+    }
+    ct
+}
+
+/// Parse a `LANGUAGE_MAP` entry line (`<block>: <code>`) into `(block, code)`.
+fn parse_lang_map_entry(line: &str) -> Option<(u8, u8)> {
+    let (idx, code) = line.split_once(':')?;
+    let idx = idx.trim().parse::<u8>().ok()?;
+    let code = code.trim();
+    // cdrdao accepts an integer code or the `EN` keyword for English
+    let code = if code.eq_ignore_ascii_case("EN") {
+        9
+    } else {
+        code.parse::<u8>().ok()?
+    };
+    Some((idx, code))
+}
+
+/// Parse one CD-TEXT item line: `KEY "text"` (string) or `KEY { n, n, .. }`
+/// (binary byte list). Returns `None` for an unrecognised keyword.
+fn parse_cdtext_item(line: &str) -> Option<CdTextItem> {
+    let (key, rest) = line.split_once(char::is_whitespace)?;
+    let kind = match key {
+        "TITLE" => CdTextKind::Title,
+        "PERFORMER" => CdTextKind::Performer,
+        "SONGWRITER" => CdTextKind::Songwriter,
+        "COMPOSER" => CdTextKind::Composer,
+        "ARRANGER" => CdTextKind::Arranger,
+        "MESSAGE" => CdTextKind::Message,
+        "DISC_ID" => CdTextKind::DiscId,
+        "GENRE" => CdTextKind::Genre,
+        "TOC_INFO1" => CdTextKind::TocInfo1,
+        "TOC_INFO2" => CdTextKind::TocInfo2,
+        "ISRC" | "UPC_EAN" => CdTextKind::UpcEanIsrc,
+        "SIZE_INFO" => CdTextKind::SizeInfo,
+        _ => return None,
+    };
+    let rest = rest.trim();
+    if rest.len() >= 2 && rest.starts_with('"') && rest.ends_with('"') {
+        let inner = &rest[1..rest.len() - 1];
+        Some(CdTextItem {
+            kind,
+            value: CdTextValue::Text(unescape_cdtext(inner)),
+        })
+    } else if rest.starts_with('{') {
+        let inner = rest.trim_start_matches('{').trim_end_matches('}');
+        let bytes = inner
+            .split(',')
+            .filter_map(|s| s.trim().parse::<u8>().ok())
+            .collect();
+        Some(CdTextItem {
+            kind,
+            value: CdTextValue::Binary(bytes),
+        })
+    } else {
+        None
+    }
+}
+
+/// Reverse cdrdao's item escapes: `\"` → `"`, `\\` → `\` (other characters,
+/// including octal `\NNN`, pass through — best effort).
+fn unescape_cdtext(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Strip a leading keyword from a TOC line; `Some(rest)` if it matches
@@ -1583,10 +2238,12 @@ FILE "disc.bin" 02:30:00 02:30:00
             pregap,
             mcn: None,
             isrc: None,
+            cdtext: CdText::default(),
         };
         let toc = Toc {
             entries: vec![entry(1, 32, 17540, 32), entry(2, 17572, 23613, 0)],
             end_pos: 41185,
+            cdtext: CdText::default(),
         };
         let s = toc.to_cdrdao();
         // header + provenance comment
@@ -1613,6 +2270,164 @@ FILE "disc.bin" 02:30:00 02:30:00
             assert_eq!(back.entries[1].start, 17572);
             assert_eq!(back.entries[1].length, 23613);
             assert_eq!(back.end_pos, 41185);
+        });
+    }
+
+    #[test]
+    fn decode_cdtext_packs_builds_album_and_track_text() {
+        // Synthetic CD-TEXT packs: an album TITLE spanning two packs (the
+        // string is only NUL-terminated at the end), an album GENRE (binary,
+        // trailing zero padding dropped), an album SIZE_INFO triple carrying
+        // the language map, and a per-track TITLE in the same text section.
+        let pack = |pack_type: u8, track: u8, block: u8, text: &[u8]| CdTextPackRaw {
+            pack_type,
+            track,
+            block,
+            data: {
+                let mut d = [0u8; 12];
+                d[..text.len().min(12)].copy_from_slice(&text[..text.len().min(12)]);
+                d
+            },
+        };
+        let packs = vec![
+            // album TITLE, first pack: 12 chars, no terminator (spans packs)
+            pack(0x80, 0, 0, b"Rhythm of Ti"),
+            // ... continuation: the NUL completes "Rhythm of Time" for track 0
+            pack(0x80, 0, 0, b"me"),
+            pack(0x87, 0, 0, &[1, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), // album GENRE (binary)
+            pack(0x8f, 0, 0, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), // SIZE_INFO 1/3
+            pack(0x8f, 0, 0, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), // SIZE_INFO 2/3
+            // SIZE_INFO 3/3: language codes live at overall bytes 28..36, i.e.
+            // this pack's data[4..12]; block 0 -> English (9).
+            pack(0x8f, 0, 0, &[0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0]),
+            pack(0x80, 1, 0, b"Anti-G mix"), // per-track TITLE (same section)
+        ];
+        let (album, per_track) = decode_cdtext_packs(&packs);
+        // language map from the SIZE_INFO item
+        assert_eq!(album.language_map, vec![(0, 9)]);
+        // one language block with TITLE (spanning), GENRE and SIZE_INFO
+        assert_eq!(album.blocks.len(), 1);
+        assert_eq!(album.blocks[0].language, 0);
+        let title = album
+            .blocks[0]
+            .items
+            .iter()
+            .find(|i| i.kind == CdTextKind::Title)
+            .expect("album TITLE");
+        assert_eq!(title.value, CdTextValue::Text("Rhythm of Time".into()));
+        let genre = album
+            .blocks[0]
+            .items
+            .iter()
+            .find(|i| i.kind == CdTextKind::Genre)
+            .expect("album GENRE");
+        // genre codes only: trailing zero padding is dropped
+        assert_eq!(genre.value, CdTextValue::Binary(vec![1, 15]));
+        let size_info = album
+            .blocks[0]
+            .items
+            .iter()
+            .find(|i| i.kind == CdTextKind::SizeInfo)
+            .expect("album SIZE_INFO");
+        match &size_info.value {
+            CdTextValue::Binary(b) => assert_eq!(b.len(), 36),
+            _ => panic!("SIZE_INFO must be binary"),
+        }
+        // per-track: only track 1 carries text
+        assert_eq!(per_track.len(), 1);
+        assert_eq!(per_track[0].0, 1);
+        assert_eq!(
+            per_track[0].1.blocks[0].items[0].value,
+            CdTextValue::Text("Anti-G mix".into())
+        );
+    }
+
+    #[test]
+    fn to_cdrdao_emits_cdtext_and_round_trips() {
+        // Album CD-TEXT with a language map + title; track 1 CD-TEXT with a
+        // quoted title and a binary genre. to_cdrdao must emit the album block
+        // before the tracks and the track block inside the track (after the
+        // flags, before SILENCE), and parse_cdrdao_toc must recover both.
+        let entry = |number, start, length, pregap, cdtext| TocEntry {
+            number,
+            track_type: TrackType::Audio,
+            copy: false,
+            preemphasis: false,
+            channels: 2,
+            media: Media::Cd,
+            image_name: None,
+            image_offset: 0,
+            start,
+            length,
+            pregap,
+            mcn: None,
+            isrc: None,
+            cdtext,
+        };
+        let album_text = CdText {
+            language_map: vec![(0, 9)],
+            blocks: vec![CdTextBlock {
+                language: 0,
+                items: vec![CdTextItem {
+                    kind: CdTextKind::Title,
+                    value: CdTextValue::Text("Rhythm of Time".into()),
+                }],
+            }],
+        };
+        let track_text = CdText {
+            language_map: Vec::new(),
+            blocks: vec![CdTextBlock {
+                language: 0,
+                items: vec![
+                    CdTextItem {
+                        kind: CdTextKind::Title,
+                        value: CdTextValue::Text("The \"Anti-G\" mix".into()),
+                    },
+                    CdTextItem {
+                        kind: CdTextKind::Genre,
+                        value: CdTextValue::Binary(vec![1, 15]),
+                    },
+                ],
+            }],
+        };
+        let toc = Toc {
+            entries: vec![
+                entry(1, 32, 17540, 32, track_text),
+                entry(2, 17572, 23613, 0, CdText::default()),
+            ],
+            end_pos: 41185,
+            cdtext: album_text,
+        };
+        let s = toc.to_cdrdao();
+        // album block: CD_TEXT with LANGUAGE_MAP, before the tracks
+        assert!(s.contains(
+            "CD_TEXT {\n  LANGUAGE_MAP {\n    0: 9\n  }\n  LANGUAGE 0 {\n    TITLE \"Rhythm of Time\"\n  }\n}\n"
+        ));
+        // track block: inside track 1, after the flags, before SILENCE; the
+        // quoted title is escaped, the binary genre a decimal byte list
+        assert!(s.contains(
+            "TWO_CHANNEL_AUDIO\nCD_TEXT {\n  LANGUAGE 0 {\n    TITLE \"The \\\"Anti-G\\\" mix\"\n    GENRE { 1, 15 }\n  }\n}\nSILENCE 00:00:32\n"
+        ));
+        // round-trip: parsing the output recovers the CD-TEXT structure
+        with_dir("to-cdrdao-cdtext", |dir| {
+            let path = dir.join("jack.toc");
+            std::fs::write(&path, &s).unwrap();
+            let back = parse_cdrdao_toc(&path).unwrap();
+            assert_eq!(back.cdtext.language_map, vec![(0, 9)]);
+            assert_eq!(
+                back.cdtext.blocks[0].items[0].value,
+                CdTextValue::Text("Rhythm of Time".into())
+            );
+            assert_eq!(
+                back.entries[0].cdtext.blocks[0].items[0].value,
+                CdTextValue::Text("The \"Anti-G\" mix".into())
+            );
+            assert_eq!(
+                back.entries[0].cdtext.blocks[0].items[1].value,
+                CdTextValue::Binary(vec![1, 15])
+            );
+            // track 2 carries no CD-TEXT
+            assert_eq!(back.entries[1].cdtext, CdText::default());
         });
     }
 

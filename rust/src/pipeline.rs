@@ -1724,7 +1724,7 @@ async fn run_command(args: &[String]) -> Result<std::process::Output, PipelineEr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::toc::{Media, TocEntry, TrackType};
+    use crate::toc::{CdText, Media, TocEntry, TrackType};
 
     fn item(n: u32) -> TodoItem {
         TodoItem::new(n)
@@ -1745,6 +1745,7 @@ mod tests {
             pregap: 11,
             mcn: None,
             isrc: None,
+            cdtext: CdText::default(),
         }
     }
 
@@ -1949,6 +1950,7 @@ mod tests {
             pregap: 15,
             mcn: None,
             isrc: None,
+            cdtext: CdText::default(),
         };
         let region_start = entry.region_start(); // 100
         let region_blocks = entry.region_length(); // 115
@@ -2041,10 +2043,12 @@ mod tests {
             pregap: 0,
             mcn: None,
             isrc: None,
+            cdtext: CdText::default(),
         };
         let toc = Toc {
             entries: vec![toc_entry(1, 0), toc_entry(2, 150)],
             end_pos: 300,
+            cdtext: CdText::default(),
         };
         // deterministic raw CDDA image: 300 blocks × 2352 bytes
         let write_image = |dir: &Path| {
@@ -2141,10 +2145,12 @@ mod tests {
             pregap: 0,
             mcn: None,
             isrc: None,
+            cdtext: CdText::default(),
         };
         let toc = Toc {
             entries: vec![toc_entry(1, 0), toc_entry(2, 150)],
             end_pos: 300,
+            cdtext: CdText::default(),
         };
         let dir = std::env::temp_dir().join("jackrs-db-rip");
         let _ = std::fs::remove_dir_all(&dir);
@@ -2205,10 +2211,12 @@ mod tests {
             pregap: 0,
             mcn: None,
             isrc: None,
+            cdtext: CdText::default(),
         };
         let toc = Toc {
             entries: vec![toc_entry(1, 0), toc_entry(2, 150)],
             end_pos: 300,
+            cdtext: CdText::default(),
         };
         let dir = std::env::temp_dir().join("jackrs-live-status");
         let _ = std::fs::remove_dir_all(&dir);

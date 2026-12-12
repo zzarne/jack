@@ -225,7 +225,7 @@ pub fn is_encoded_complete(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::toc::{Media, Toc, TocEntry, TrackType};
+    use crate::toc::{CdText, Media, Toc, TocEntry, TrackType};
 
     fn sample_toc() -> Toc {
         let mut entries = Vec::new();
@@ -244,6 +244,7 @@ mod tests {
                 pregap,
                 mcn: None,
                 isrc: None,
+                cdtext: CdText::default(),
             });
         }
         entries.push(TocEntry {
@@ -260,10 +261,12 @@ mod tests {
             pregap: 0,
             mcn: None,
             isrc: None,
+            cdtext: CdText::default(),
         });
         Toc {
             entries,
             end_pos: 0,
+            cdtext: CdText::default(),
         }
     }
 

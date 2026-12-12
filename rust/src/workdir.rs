@@ -211,7 +211,7 @@ pub fn rename_to_template(
 mod tests {
     use super::*;
     use crate::config::Options;
-    use crate::toc::{Media, Toc, TocEntry, TrackType};
+    use crate::toc::{CdText, Media, Toc, TocEntry, TrackType};
 
     fn sample_toc() -> Toc {
         let entries = vec![
@@ -229,6 +229,7 @@ mod tests {
                 pregap: 0,
                 mcn: None,
                 isrc: None,
+                cdtext: CdText::default(),
             },
             TocEntry {
                 number: 2,
@@ -244,11 +245,13 @@ mod tests {
                 pregap: 0,
                 mcn: None,
                 isrc: None,
+                cdtext: CdText::default(),
             },
         ];
         Toc {
             entries,
             end_pos: 5000,
+            cdtext: CdText::default(),
         }
     }
 
@@ -329,8 +332,10 @@ mod tests {
                 pregap: 0,
                 mcn: None,
                 isrc: None,
+                cdtext: CdText::default(),
             }],
             end_pos: 999,
+            cdtext: CdText::default(),
         };
         let other_path = home.join("jack-other");
         std::fs::create_dir_all(&other_path).unwrap();
