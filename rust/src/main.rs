@@ -194,11 +194,18 @@ async fn terminal_mode(opts: Options) -> Result<()> {
     }
 
     // finalize the output dir: with `artifacts_with_tracks` (the original's
-    // layout), a freshly created scratch dir is renamed to the album dir
-    // (`<workdir>/<dir_template>`) and the metadata form file + fetched art
-    // are saved alongside the tracks; otherwise the artifacts stay at the
-    // workdir root and metadata/art are cache-only.
-    let out_dir = if wd.created && opts.artifacts_with_tracks {
+    // layout), the scratch dir is renamed to the album dir (`<workdir>/<dir_template>`)
+    // and the metadata form file + fetched art are saved alongside the tracks;
+    // otherwise the artifacts stay at the workdir root and metadata/art are
+    // cache-only. The rename applies both to a freshly created workdir and to a
+    // *found* one still carrying the generic `jack-<discid>` scratch name, so a
+    // re-rip normalises the dir name (a user-chosen dir name is left alone).
+    let scratch_named = wd
+        .path
+        .file_name()
+        .map(|n| n.to_string_lossy().starts_with("jack-"))
+        .unwrap_or(false);
+    let out_dir = if opts.artifacts_with_tracks && (wd.created || scratch_named) {
         match &query_result {
             Some((release, _)) => {
                 workdir::rename_to_template(&opts.workdir, &wd.path, &opts, release).unwrap_or_else(
