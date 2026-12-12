@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  licenses:
+    name: Dependency licenses
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --locked
+      - name: Check dependency licenses
+        run: cargo deny check licenses
+        working-directory: rust
+
+  build-test:
+    name: Build & test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libcdparanoia-dev flac vorbis-tools lame fdkaac
+      - name: Build
+        run: cargo build
+        working-directory: rust
+      - name: Test
+        run: cargo test
+        working-directory: rust
