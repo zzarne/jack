@@ -1034,6 +1034,7 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "libc",
  "lofty",
  "ratatui",
  "regex",

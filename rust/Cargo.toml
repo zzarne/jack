@@ -12,6 +12,7 @@ name = "jack-rs"
 path = "src/main.rs"
 
 [dependencies]
+libc = "0.2"
 anyhow = "1"
 thiserror = "2"
 clap = { version = "4", features = ["derive"] }

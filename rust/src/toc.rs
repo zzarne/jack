@@ -294,8 +294,16 @@ pub fn read_device_toc(device: &str) -> Result<Toc, TocError> {
             return read_file_device_toc(device);
         }
     }
-    // Real drive: query it with cdparanoia.
-    read_device_toc_cdparanoia(device)
+    // Real drive: query it in-process via SG_IO (MMC READ TOC). The external
+    // ripper's -Q query is an optional fallback for drives that reject SCSI
+    // passthrough.
+    match read_device_toc_sgio(device) {
+        Ok(toc) => Ok(toc),
+        Err(sgio) => match read_device_toc_cdparanoia(device) {
+            Ok(toc) => Ok(toc),
+            Err(_) => Err(sgio),
+        },
+    }
 }
 
 /// Infer a TOC for a regular-file device. A raw CDDA file carries no
@@ -374,6 +382,208 @@ fn read_device_toc_cdparanoia(device: &str) -> Result<Toc, TocError> {
     text.push('\n');
     text.push_str(&String::from_utf8_lossy(&output.stderr));
     parse_cdparanoia_toc(&text)
+}
+
+// ---------------------------------------------------------------------------
+// In-process TOC read via SG_IO (SCSI/MMC passthrough) — no external binary.
+// ---------------------------------------------------------------------------
+
+/// Linux SG_IO ioctl number (from <scsi/sg.h>).
+const SG_IO: libc::c_ulong = 0x2285;
+/// SG_IO transfer direction: read data from the device.
+const SG_DXFER_FROM_DEV: libc::c_int = -3;
+
+/// `struct sg_io_hdr` as the kernel defines it (<scsi/sg.h>), `repr(C)`.
+#[repr(C)]
+struct SgIoHdr {
+    interface_id: libc::c_int,
+    dxfer_direction: libc::c_int,
+    cmd_len: libc::c_uchar,
+    mx_sb_len: libc::c_uchar,
+    iovec_count: libc::c_ushort,
+    dxfer_len: libc::c_uint,
+    dxferp: *mut libc::c_void,
+    cmdp: *mut libc::c_uchar,
+    sbp: *mut libc::c_uchar,
+    timeout: libc::c_uint,
+    flags: libc::c_uint,
+    pack_id: libc::c_int,
+    usr_ptr: *mut libc::c_void,
+    status: libc::c_uchar,
+    masked_status: libc::c_uchar,
+    msg_status: libc::c_uchar,
+    sb_len_wr: libc::c_uchar,
+    host_status: libc::c_ushort,
+    driver_status: libc::c_ushort,
+    resid: libc::c_int,
+    duration: libc::c_uint,
+    info: libc::c_uint,
+}
+
+/// Read the TOC from a real CD drive in-process via SG_IO: issue the MMC
+/// READ TOC command (opcode 0x43, full TOC, MSF/time address format) and
+/// parse the descriptor response. No external binary; cdparanoia stays an
+/// optional fallback for drives that reject SCSI passthrough.
+fn read_device_toc_sgio(device: &str) -> Result<Toc, TocError> {
+    use std::os::unix::io::AsRawFd;
+    let f = std::fs::File::options()
+        .read(true)
+        .open(device)
+        .map_err(|e| TocError::Device {
+            device: device.to_string(),
+            reason: format!("cannot open device: {e}"),
+        })?;
+    // MMC READ TOC CDB (12 bytes): full TOC. Byte 1 bit 1 is the TIME/MSF
+    // flag (0 = LBA address format, 1 = MSF/time format); byte 2 low nibble
+    // is the TOC format (0 = full TOC). The allocation length (bytes 7-8,
+    // big-endian) bounds the descriptor data.
+    const ALLOC_LEN: u16 = 512; // ~60 tracks + lead-out fits comfortably
+    let cdb: [u8; 12] = [
+        0x43, // READ TOC
+        0x02, // TIME/MSF flag set -> MSF (time) address format
+        0x00, // format = full TOC
+        0x00, // reserved
+        0x00, // reserved
+        0x00, // reserved
+        0x00, // starting track/session (0 = first track)
+        (ALLOC_LEN >> 8) as u8,
+        (ALLOC_LEN & 0xff) as u8,
+        0x00, // control
+        0x00, // (extended CDB padding)
+        0x00, // (extended CDB padding)
+    ];
+    let mut data = vec![0u8; ALLOC_LEN as usize];
+    let mut sense = [0u8; 64];
+    let mut hdr = SgIoHdr {
+        interface_id: b'S' as libc::c_int,
+        dxfer_direction: SG_DXFER_FROM_DEV,
+        cmd_len: 12,
+        mx_sb_len: 64,
+        iovec_count: 0,
+        dxfer_len: ALLOC_LEN as u32,
+        dxferp: data.as_mut_ptr() as *mut libc::c_void,
+        cmdp: cdb.as_ptr() as *mut libc::c_uchar,
+        sbp: sense.as_mut_ptr(),
+        timeout: 30_000,
+        flags: 0,
+        pack_id: 0,
+        usr_ptr: std::ptr::null_mut(),
+        status: 0,
+        masked_status: 0,
+        msg_status: 0,
+        sb_len_wr: 0,
+        host_status: 0,
+        driver_status: 0,
+        resid: 0,
+        duration: 0,
+        info: 0,
+    };
+    let ret = unsafe { libc::ioctl(f.as_raw_fd(), SG_IO, &mut hdr as *mut SgIoHdr) };
+    if ret < 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(TocError::Device {
+            device: device.to_string(),
+            reason: format!("SG_IO passthrough failed: {e}"),
+        });
+    }
+    if hdr.status != 0 || hdr.host_status != 0 || hdr.driver_status != 0 {
+        let sense_hex: String = sense[..(hdr.sb_len_wr as usize).min(16)]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        return Err(TocError::Device {
+            device: device.to_string(),
+            reason: format!(
+                "READ TOC rejected: scsi={} host={} driver={} sense=[{}]",
+                hdr.status, hdr.host_status, hdr.driver_status, sense_hex
+            ),
+        });
+    }
+    if std::env::var_os("JACK_TOC_DEBUG").is_some() {
+        let len = u16::from_be_bytes([data[0], data[1]]) as usize;
+        let total = (2 + len).min(data.len());
+        let hex: String = data[..total]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        eprintln!("mmc_toc_raw (data_len={len}): {hex}");
+    }
+    parse_mmc_toc(&data)
+}
+
+/// Parse an MMC READ TOC response (MSF/time address format) into a [`Toc`].
+///
+/// Response layout (MMC): bytes 0-1 TOC data length, byte 2 first track,
+/// byte 3 last track, then 8-byte track descriptors —
+/// `[reserved, ADR|control, track number, reserved, 0, M, S, F]`. A track
+/// number of `0xAA` marks the lead-out descriptor. With the TIME/MSF flag set
+/// in the CDB, each track's start address is a minute/second/frame tuple in
+/// **binary** (not BCD): one MSF frame is exactly one CDDA block (2352-byte
+/// sector, 1/75 s), so `M*4500 + S*75 + F` yields the block position
+/// directly — no logical-block-size conversion needed.
+///
+/// The drive reports absolute positions (track 1 sits after the lead-in), so
+/// we rebasing so the first track starts at block 0, matching the model's
+/// relative convention (see [`crate::discid`], which adds the 150-sector
+/// lead-in back). Each track's length runs to the next track's start (or the
+/// lead-out), with no pregap (device mode, like the cdparanoia parser).
+fn parse_mmc_toc(data: &[u8]) -> Result<Toc, TocError> {
+    let mut tracks: Vec<(u32, u64)> = Vec::new();
+    let mut lead_out: Option<u64> = None;
+    let mut i = 4; // skip the 4-byte header (length, first track, last track)
+    while i + 8 <= data.len() {
+        let number = data[i + 2] as u32;
+        // MSF start address: bytes i+5, i+6, i+7 are minute/second/frame
+        // (binary); byte i+4 is reserved. Guard against out-of-range values.
+        let m = u64::from(data[i + 5]);
+        let s = u64::from(data[i + 6]);
+        let f = u64::from(data[i + 7]);
+        let start = m * 4500 + s * 75 + f;
+        i += 8;
+        if number == 0xAA {
+            lead_out = Some(start);
+            break;
+        }
+        if number == 0 {
+            continue; // unused/padding descriptor
+        }
+        tracks.push((number, start));
+    }
+    if tracks.is_empty() {
+        return Err(TocError::NoTracks);
+    }
+    // Rebase so the first track starts at block 0: the drive reports absolute
+    // MSF (lead-in included); the model is relative to the first track.
+    let origin = tracks[0].1;
+    let lead_out = lead_out.unwrap_or_else(|| tracks.last().map(|(_, s)| s + 1).unwrap_or(0));
+    let mut entries = Vec::with_capacity(tracks.len());
+    for (idx, &(number, start)) in tracks.iter().enumerate() {
+        let start = start.saturating_sub(origin);
+        let next = tracks
+            .get(idx + 1)
+            .map_or(lead_out, |&(_, s)| s)
+            .saturating_sub(origin);
+        entries.push(TocEntry {
+            number,
+            track_type: TrackType::Audio,
+            copy: true,
+            preemphasis: false,
+            channels: 2,
+            media: Media::Cd,
+            image_name: None,
+            image_offset: 0,
+            start,
+            length: next.saturating_sub(start),
+            pregap: 0,
+            mcn: None,
+            isrc: None,
+        });
+    }
+    Ok(Toc {
+        entries,
+        end_pos: lead_out.saturating_sub(origin),
+    })
 }
 
 /// Parse a cdrdao-style TOC file.
@@ -976,5 +1186,56 @@ FILE "disc.bin" 02:30:00 02:30:00
             // 02:30:00 = 2*4500 + 30*75 blocks per track
             assert_eq!(toc.entries[0].length, 2 * 4500 + 30 * 75);
         });
+    }
+
+    #[test]
+    fn parse_mmc_toc_three_tracks_with_leadout() {
+        // synthetic MMC READ TOC response in MSF/time format: a 4-byte header
+        // (data length, first track, last track) then 8-byte descriptors
+        // [reserved, ADR|control, number, reserved, 0, M, S, F] with binary
+        // minute/second/frame; a number of 0xAA marks the lead-out. Track 1
+        // sits at the CD-standard 00:02:00 (frame 150); the parser rebases so
+        // the first track starts at block 0.
+        let mut data = vec![0x00, 0x20, 0x01, 0x03];
+        // t1 @ MSF 00:02:00 = 150
+        data.extend_from_slice(&[0x00, 0x10, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00]);
+        // t2 @ MSF 02:02:00 = 9150
+        data.extend_from_slice(&[0x00, 0x10, 0x02, 0x00, 0x00, 0x02, 0x02, 0x00]);
+        // t3 @ MSF 05:02:00 = 22650
+        data.extend_from_slice(&[0x00, 0x10, 0x03, 0x00, 0x00, 0x05, 0x02, 0x00]);
+        // lead-out @ MSF 07:02:00 = 31650
+        data.extend_from_slice(&[0x00, 0x10, 0xAA, 0x00, 0x00, 0x07, 0x02, 0x00]);
+
+        let toc = parse_mmc_toc(&data).unwrap();
+        assert_eq!(toc.entries.len(), 3);
+        let numbers: Vec<u32> = toc.entries.iter().map(|e| e.number).collect();
+        assert_eq!(numbers, vec![1, 2, 3]);
+        // rebased: first track (MSF 00:02:00 = frame 150) becomes block 0, so
+        // starts are 150 less than the raw MSF frames.
+        let starts: Vec<u64> = toc.entries.iter().map(|e| e.start).collect();
+        assert_eq!(starts, vec![0, 9000, 22500]);
+        // each track runs to the next (or the lead-out)
+        let lengths: Vec<u64> = toc.entries.iter().map(|e| e.length).collect();
+        assert_eq!(lengths, vec![9000, 13500, 9000]);
+        // device-mode defaults, matching the cdparanoia parser
+        for e in &toc.entries {
+            assert_eq!(e.track_type, TrackType::Audio);
+            assert_eq!(e.media, Media::Cd);
+            assert_eq!(e.pregap, 0);
+            assert!(e.copy);
+            assert!(!e.preemphasis);
+            assert_eq!(e.channels, 2);
+        }
+        // end_pos is the (rebased) lead-out: MSF 07:02:00 = 31650 - 150
+        assert_eq!(toc.end_pos, 31500);
+    }
+
+    #[test]
+    fn parse_mmc_toc_no_tracks_errors() {
+        // header + a single padding descriptor (track number 0) => no tracks
+        let mut data = vec![0x00, 0x08, 0x00, 0x00];
+        data.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        let err = parse_mmc_toc(&data).unwrap_err();
+        assert!(matches!(err, TocError::NoTracks));
     }
 }
