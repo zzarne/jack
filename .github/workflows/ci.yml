@@ -2,7 +2,13 @@ name: CI
 
 on:
   push:
+    paths:
+      - rust/**
+      - .github/workflows/ci.yml
   pull_request:
+    paths:
+      - rust/**
+      - .github/workflows/ci.yml
 
 env:
   CARGO_TERM_COLOR: always
