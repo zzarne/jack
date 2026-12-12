@@ -131,7 +131,7 @@ async fn terminal_mode(opts: Options) -> Result<()> {
     // resolve the TOC: from a cdrdao file, or (device mode) by querying the drive
     let toc = match &opts.from_tocfile {
         Some(path) => toc::parse_cdrdao_toc(path)?,
-        None => toc::read_device_toc(&opts.device)?,
+        None => toc::read_device_toc(&opts.device, opts.toc_effort.clone())?,
     };
     let ids = discid::from_toc(&toc);
 

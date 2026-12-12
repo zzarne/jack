@@ -349,18 +349,20 @@ impl SessionManager {
         &self,
         device_override: Option<String>,
     ) -> Result<Arc<RipTab>, SessionError> {
-        let (from_tocfile, device) = {
+        let (from_tocfile, device, toc_effort) = {
             let opts = self.global.lock().unwrap();
             (
                 opts.from_tocfile.clone(),
                 device_override.unwrap_or_else(|| opts.device.clone()),
+                opts.toc_effort.clone(),
             )
         };
         // read the disc from the drive; fall back to the toc file when there
         // is no drive to query (headless / test setups)
-        let device_toc = tokio::task::spawn_blocking(move || toc::read_device_toc(&device))
-            .await
-            .map_err(|e| SessionError::Toc(e.to_string()))?;
+        let device_toc =
+            tokio::task::spawn_blocking(move || toc::read_device_toc(&device, toc_effort))
+                .await
+                .map_err(|e| SessionError::Toc(e.to_string()))?;
         let toc = match device_toc {
             Ok(t) => t,
             Err(_) => match from_tocfile {

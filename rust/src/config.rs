@@ -103,6 +103,51 @@ impl std::str::FromStr for RipperMode {
     }
 }
 
+/// TOC generation effort: how much metadata to read from the drive when
+/// querying a real device. Levels are **cumulative** — each includes the ones
+/// below it (`Toc` ⊂ `CatalogIsrc` ⊂ `CdText` ⊂ `Pregaps`) — so the variant
+/// order doubles as the effort ranking (compare with `>=`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Default, ValueEnum)]
+pub enum TocEffort {
+    /// MMC READ TOC only: track starts + control-nibble flags.
+    Toc,
+    /// + CATALOG (MCN) and per-track ISRC (Q-subchannel scan + READ SUB-CHANNEL).
+    #[default]
+    CatalogIsrc,
+    /// + CD-TEXT (READ TOC format 5: TITLE/PERFORMER/GENRE/…).
+    CdText,
+    /// + inter-track pregaps (backward Q-subchannel INDEX-00 scan).
+    Pregaps,
+}
+
+impl TocEffort {
+    /// Canonical CLI/rc spelling of this level.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TocEffort::Toc => "toc",
+            TocEffort::CatalogIsrc => "catalog-isrc",
+            TocEffort::CdText => "cd-text",
+            TocEffort::Pregaps => "pregaps",
+        }
+    }
+}
+
+impl std::str::FromStr for TocEffort {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        // accept kebab- or snake-case, case-insensitively
+        match s.to_ascii_lowercase().replace(['-', '_'], "").as_str() {
+            "toc" => Ok(Self::Toc),
+            "catalogisrc" => Ok(Self::CatalogIsrc),
+            "cdtext" => Ok(Self::CdText),
+            "pregaps" | "pregap" => Ok(Self::Pregaps),
+            other => Err(format!(
+                "unknown TOC effort '{other}' (toc, catalog-isrc, cd-text, pregaps)"
+            )),
+        }
+    }
+}
+
 /// Raw CLI surface. All option fields are `Option<T>`: `None` means "not
 /// given on the command line", so rc files and defaults can fill them.
 #[derive(Parser, Clone, Debug)]
@@ -125,6 +170,12 @@ pub struct Cli {
     /// Ripper backend: lib (in-process, default) or binary (external program)
     #[arg(long, value_enum)]
     pub ripper_mode: Option<RipperMode>,
+
+    /// TOC generation effort — how much metadata to read from the drive in
+    /// device mode (cumulative: toc < catalog-isrc < cd-text < pregaps)
+    /// [default: catalog-isrc]
+    #[arg(long, value_enum)]
+    pub toc_effort: Option<TocEffort>,
 
     /// Which encoder to use [default: oggenc]
     #[arg(short = 'E', long)]
@@ -560,6 +611,9 @@ pub struct Options {
     pub device: String,
     /// Ripper backend: lib (in-process) or binary (external program).
     pub ripper_mode: RipperMode,
+    /// TOC generation effort (cumulative): how much metadata to read from the
+    /// drive in device mode (toc < catalog-isrc < cd-text < pregaps).
+    pub toc_effort: TocEffort,
     pub encoder_name: String,
     pub vbr: bool,
     pub quality: i32,
@@ -639,6 +693,7 @@ impl Default for Options {
             ripper: "cdparanoia".to_string(),
             device: "/dev/cdrom".to_string(),
             ripper_mode: RipperMode::Lib,
+            toc_effort: TocEffort::CatalogIsrc,
             encoder_name: "oggenc".to_string(),
             vbr: true,
             quality: 6,
@@ -737,6 +792,11 @@ impl Options {
             "device" => self.device = need_value(key, value)?.to_string(),
             "ripper_mode" => {
                 self.ripper_mode = need_value(key, value)?
+                    .parse()
+                    .map_err(|e| format!("option '{key}': {e}"))?
+            }
+            "toc_effort" => {
+                self.toc_effort = need_value(key, value)?
                     .parse()
                     .map_err(|e| format!("option '{key}': {e}"))?
             }
@@ -854,6 +914,9 @@ impl Options {
         }
         if let Some(v) = &cli.ripper_mode {
             self.ripper_mode = v.clone();
+        }
+        if let Some(v) = &cli.toc_effort {
+            self.toc_effort = v.clone();
         }
         if let Some(v) = &cli.encoder_name {
             self.encoder_name.clone_from(v);
@@ -1006,6 +1069,7 @@ impl Options {
             "ripper_mode",
             format!("{:?}", self.ripper_mode).to_lowercase(),
         );
+        add("toc_effort", self.toc_effort.as_str().to_string());
         add("encoder_name", self.encoder_name.clone());
         add("vbr", self.vbr.to_string());
         add("quality", self.quality.to_string());
@@ -1332,6 +1396,51 @@ quality: 7
         assert_eq!(opts.ripper_mode, RipperMode::Binary);
         assert!(
             opts.apply_rc(&RcEntry::new("ripper_mode", Some("bogus".into())))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn toc_effort_default_and_roundtrip() {
+        // catalog-isrc is the default; every level round-trips through as_str
+        assert_eq!(Options::default().toc_effort, TocEffort::CatalogIsrc);
+        for level in [
+            TocEffort::Toc,
+            TocEffort::CatalogIsrc,
+            TocEffort::CdText,
+            TocEffort::Pregaps,
+        ] {
+            assert_eq!(level.as_str().parse::<TocEffort>().unwrap(), level);
+        }
+        // kebab- or snake-case, case-insensitive
+        assert_eq!("CD-TEXT".parse::<TocEffort>().unwrap(), TocEffort::CdText);
+        assert_eq!(
+            "catalog_isrc".parse::<TocEffort>().unwrap(),
+            TocEffort::CatalogIsrc
+        );
+        assert!("bogus".parse::<TocEffort>().is_err());
+    }
+
+    #[test]
+    fn toc_effort_is_cumulative() {
+        // the variant order is the effort ranking: each level includes the lower
+        assert!(TocEffort::Toc < TocEffort::CatalogIsrc);
+        assert!(TocEffort::CatalogIsrc < TocEffort::CdText);
+        assert!(TocEffort::CdText < TocEffort::Pregaps);
+        assert!(TocEffort::Pregaps >= TocEffort::CdText);
+    }
+
+    #[test]
+    fn apply_rc_toc_effort() {
+        let mut opts = Options::default();
+        assert_eq!(opts.toc_effort, TocEffort::CatalogIsrc);
+        assert!(
+            opts.apply_rc(&RcEntry::new("toc_effort", Some("pregaps".into())))
+                .is_ok()
+        );
+        assert_eq!(opts.toc_effort, TocEffort::Pregaps);
+        assert!(
+            opts.apply_rc(&RcEntry::new("toc_effort", Some("bogus".into())))
                 .is_err()
         );
     }

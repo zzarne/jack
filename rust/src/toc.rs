@@ -48,6 +48,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use crate::cdtime::CDTime;
+use crate::config::TocEffort;
 
 /// Audio vs. data ("other") track. Only audio tracks are ripped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -304,30 +305,92 @@ pub fn parse_cdparanoia_toc(output: &str) -> Result<Toc, TocError> {
     Ok(Toc { entries, end_pos })
 }
 
-/// Read the TOC from a CD device. A real drive is queried with cdparanoia
-/// (`cdparanoia -d <device> -Q`); a regular-file "drive" (headless /
-/// sandbox setups) carries no embedded TOC, so a default single-track
-/// layout is inferred from the file. The device-mode counterpart of
-/// [`parse_cdrdao_toc`]: used when no `--from-tocfile` is given.
-pub fn read_device_toc(device: &str) -> Result<Toc, TocError> {
-    // A regular-file "drive" can't be queried with cdparanoia; infer the
-    // TOC from the file itself.
+/// Read the TOC from a CD device. A real drive is queried in-process via
+/// SG_IO (MMC READ TOC), with cdparanoia (`cdparanoia -d <device> -Q`) as an
+/// optional fallback for drives that reject SCSI passthrough; a regular-file
+/// "drive" (headless / sandbox setups) carries no embedded TOC, so a default
+/// single-track layout is inferred from the file. `effort` controls how much
+/// extra metadata is read from the drive (cumulative levels). The device-mode
+/// counterpart of [`parse_cdrdao_toc`]: used when no `--from-tocfile` is given.
+pub fn read_device_toc(device: &str, effort: TocEffort) -> Result<Toc, TocError> {
+    // A regular-file "drive" can't be queried; infer the TOC from the file.
     if let Ok(meta) = std::fs::metadata(device) {
         if meta.is_file() {
             return read_file_device_toc(device);
         }
     }
-    // Real drive: query it in-process via SG_IO (MMC READ TOC). The external
-    // ripper's -Q query is an optional fallback for drives that reject SCSI
-    // passthrough.
-    match read_device_toc_sgio(device) {
-        Ok(toc) => Ok(toc),
+    // Real drive: base MMC READ TOC in-process, with the cdparanoia fallback.
+    let mut toc = match read_device_toc_sgio(device) {
+        Ok(toc) => toc,
         Err(sgio) => match read_device_toc_cdparanoia(device) {
-            Ok(toc) => Ok(toc),
-            Err(_) => Err(sgio),
+            Ok(toc) => toc,
+            Err(_) => return Err(sgio),
         },
+    };
+    // Best-effort extras gated by effort; a failure warns and keeps the base.
+    for w in read_device_extras(device, &mut toc, effort) {
+        eprintln!(" *warning* {w}");
     }
+    Ok(toc)
 }
+
+/// Layer extra metadata reads on top of the base TOC, gated by `effort`
+/// (cumulative: each level includes the ones below). Every read is
+/// best-effort — a failure is collected as a warning string and the base TOC
+/// is kept, never a hard error. The device is opened once and shared by the
+/// level readers.
+fn read_device_extras(device: &str, toc: &mut Toc, effort: TocEffort) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let f = match open_device(device) {
+        Ok(f) => f,
+        Err(e) => {
+            warnings.push(format!("cannot open device for extra TOC reads: {e}"));
+            return warnings;
+        }
+    };
+    // catalog-isrc: CATALOG (MCN) + per-track ISRC  — filled in below.
+    if effort >= TocEffort::CatalogIsrc {
+        read_catalog_isrc(&f, device, toc, &mut warnings);
+    }
+    // cd-text: CD-TEXT (TITLE/PERFORMER/GENRE/…)  — filled in below.
+    if effort >= TocEffort::CdText {
+        read_cdtext(&f, device, toc, &mut warnings);
+    }
+    // pregaps: inter-track pre-gap via a backward Q-subchannel scan.
+    if effort >= TocEffort::Pregaps {
+        read_pregaps(&f, device, toc, &mut warnings);
+    }
+    warnings
+}
+
+/// `catalog-isrc` level: read the disc's Media Catalog Number (CATALOG/UPC)
+/// and per-track ISRC codes, populating `TocEntry.mcn`/`.isrc`.
+///
+/// Planned: a bounded Q-subchannel scan (READ CD 0xBE/PQ) near the disc start
+/// for the MCN (QMODE2) plus per-track INDEX positions (QMODE1DATA), and one
+/// READ SUB-CHANNEL (0x42, page 3) per track for a reliable ISRC. Best-effort:
+/// failures push to `warnings` and leave the base TOC intact. *(Scaffolded in
+/// the plumbing commit; implemented in the catalog-isrc slice.)*
+fn read_catalog_isrc(_f: &std::fs::File, _device: &str, _toc: &mut Toc, _warnings: &mut Vec<String>) {
+}
+
+/// `cd-text` level: read the disc's CD-TEXT (album- and per-track TITLE /
+/// PERFORMER / SONGWRITER / COMPOSER / ARRANGER / GENRE / MESSAGE) via the MMC
+/// READ TOC/PMA/ATIP format-5 command, populating the CD-TEXT model.
+///
+/// Best-effort: a drive without CD-TEXT (or a failing read) pushes to
+/// `warnings` and leaves the base TOC intact. *(Scaffolded in the plumbing
+/// commit; implemented in the cd-text slice.)*
+fn read_cdtext(_f: &std::fs::File, _device: &str, _toc: &mut Toc, _warnings: &mut Vec<String>) {}
+
+/// `pregaps` level: detect each track's inter-track pre-gap (the INDEX-00
+/// silence region before its audio start) via a backward Q-subchannel scan,
+/// populating `TocEntry.pregap` and re-tiling the track regions.
+///
+/// Best-effort: a drive without subchannel reads pushes to `warnings` and
+/// leaves the base TOC intact. *(Scaffolded in the plumbing commit;
+/// implemented in the pregaps slice.)*
+fn read_pregaps(_f: &std::fs::File, _device: &str, _toc: &mut Toc, _warnings: &mut Vec<String>) {}
 
 /// Infer a TOC for a regular-file device. A raw CDDA file carries no
 /// embedded TOC. When a cdrdao sidecar (same base name, `.toc`) sits next
@@ -443,47 +506,39 @@ struct SgIoHdr {
     info: libc::c_uint,
 }
 
-/// Read the TOC from a real CD drive in-process via SG_IO: issue the MMC
-/// READ TOC command (opcode 0x43, full TOC, MSF/time address format) and
-/// parse the descriptor response. No external binary; cdparanoia stays an
-/// optional fallback for drives that reject SCSI passthrough.
-fn read_device_toc_sgio(device: &str) -> Result<Toc, TocError> {
-    use std::os::unix::io::AsRawFd;
-    let f = std::fs::File::options()
+/// Open a CD device for reading (SG_IO passthrough needs read access).
+fn open_device(device: &str) -> Result<std::fs::File, TocError> {
+    std::fs::File::options()
         .read(true)
         .open(device)
         .map_err(|e| TocError::Device {
             device: device.to_string(),
             reason: format!("cannot open device: {e}"),
-        })?;
-    // MMC READ TOC CDB (12 bytes): full TOC. Byte 1 bit 1 is the TIME/MSF
-    // flag (0 = LBA address format, 1 = MSF/time format); byte 2 low nibble
-    // is the TOC format (0 = full TOC). The allocation length (bytes 7-8,
-    // big-endian) bounds the descriptor data.
-    const ALLOC_LEN: u16 = 512; // ~60 tracks + lead-out fits comfortably
-    let cdb: [u8; 12] = [
-        0x43, // READ TOC
-        0x02, // TIME/MSF flag set -> MSF (time) address format
-        0x00, // format = full TOC
-        0x00, // reserved
-        0x00, // reserved
-        0x00, // reserved
-        0x00, // starting track/session (0 = first track)
-        (ALLOC_LEN >> 8) as u8,
-        (ALLOC_LEN & 0xff) as u8,
-        0x00, // control
-        0x00, // (extended CDB padding)
-        0x00, // (extended CDB padding)
-    ];
-    let mut data = vec![0u8; ALLOC_LEN as usize];
+        })
+}
+
+/// Issue one SCSI/MMC command via SG_IO passthrough and read back `data_len`
+/// bytes. `cdb` is the command descriptor block (12 or 16 bytes); `desc` names
+/// the command for error messages. Returns the data buffer read from the
+/// device. The enrichment callers are best-effort (they map errors to
+/// warnings); the base-read caller propagates them.
+fn sgio(
+    f: &std::fs::File,
+    device: &str,
+    cdb: &[u8],
+    data_len: usize,
+    desc: &str,
+) -> Result<Vec<u8>, TocError> {
+    use std::os::unix::io::AsRawFd;
+    let mut data = vec![0u8; data_len];
     let mut sense = [0u8; 64];
     let mut hdr = SgIoHdr {
         interface_id: b'S' as libc::c_int,
         dxfer_direction: SG_DXFER_FROM_DEV,
-        cmd_len: 12,
+        cmd_len: cdb.len() as libc::c_uchar,
         mx_sb_len: 64,
         iovec_count: 0,
-        dxfer_len: ALLOC_LEN as u32,
+        dxfer_len: data_len as libc::c_uint,
         dxferp: data.as_mut_ptr() as *mut libc::c_void,
         cmdp: cdb.as_ptr() as *mut libc::c_uchar,
         sbp: sense.as_mut_ptr(),
@@ -506,7 +561,7 @@ fn read_device_toc_sgio(device: &str) -> Result<Toc, TocError> {
         let e = std::io::Error::last_os_error();
         return Err(TocError::Device {
             device: device.to_string(),
-            reason: format!("SG_IO passthrough failed: {e}"),
+            reason: format!("SG_IO passthrough failed ({desc}): {e}"),
         });
     }
     if hdr.status != 0 || hdr.host_status != 0 || hdr.driver_status != 0 {
@@ -517,11 +572,40 @@ fn read_device_toc_sgio(device: &str) -> Result<Toc, TocError> {
         return Err(TocError::Device {
             device: device.to_string(),
             reason: format!(
-                "READ TOC rejected: scsi={} host={} driver={} sense=[{}]",
+                "{desc} rejected: scsi={} host={} driver={} sense=[{}]",
                 hdr.status, hdr.host_status, hdr.driver_status, sense_hex
             ),
         });
     }
+    Ok(data)
+}
+
+/// Read the TOC from a real CD drive in-process via SG_IO: issue the MMC
+/// READ TOC command (opcode 0x43, full TOC, MSF/time address format) and
+/// parse the descriptor response. No external binary; cdparanoia stays an
+/// optional fallback for drives that reject SCSI passthrough.
+fn read_device_toc_sgio(device: &str) -> Result<Toc, TocError> {
+    let f = open_device(device)?;
+    // MMC READ TOC CDB (12 bytes): full TOC. Byte 1 bit 1 is the TIME/MSF
+    // flag (0 = LBA address format, 1 = MSF/time format); byte 2 low nibble
+    // is the TOC format (0 = full TOC). The allocation length (bytes 7-8,
+    // big-endian) bounds the descriptor data.
+    const ALLOC_LEN: u16 = 512; // ~60 tracks + lead-out fits comfortably
+    let cdb: [u8; 12] = [
+        0x43, // READ TOC
+        0x02, // TIME/MSF flag set -> MSF (time) address format
+        0x00, // format = full TOC
+        0x00, // reserved
+        0x00, // reserved
+        0x00, // reserved
+        0x00, // starting track/session (0 = first track)
+        (ALLOC_LEN >> 8) as u8,
+        (ALLOC_LEN & 0xff) as u8,
+        0x00, // control
+        0x00, // (extended CDB padding)
+        0x00, // (extended CDB padding)
+    ];
+    let data = sgio(&f, device, &cdb, ALLOC_LEN as usize, "READ TOC")?;
     if std::env::var_os("JACK_TOC_DEBUG").is_some() {
         let len = u16::from_be_bytes([data[0], data[1]]) as usize;
         let total = (2 + len).min(data.len());
@@ -1172,7 +1256,7 @@ TOTAL  103945 [23:05.70]    (audio only)
             let sectors = 300u64;
             std::fs::write(&device, vec![0u8; (sectors * 2352) as usize]).unwrap();
 
-            let toc = read_device_toc(device.to_str().unwrap()).unwrap();
+            let toc = read_device_toc(device.to_str().unwrap(), TocEffort::default()).unwrap();
             assert_eq!(
                 toc.entries.len(),
                 1,
@@ -1198,7 +1282,7 @@ TOTAL  103945 [23:05.70]    (audio only)
             // so the + button creates a new tab instead of deduping
             let other = dir.join("disc2.bin");
             std::fs::write(&other, vec![0u8; (400 * 2352) as usize]).unwrap();
-            let other_toc = read_device_toc(other.to_str().unwrap()).unwrap();
+            let other_toc = read_device_toc(other.to_str().unwrap(), TocEffort::default()).unwrap();
             let other_ids = crate::discid::from_toc(&other_toc);
             assert_ne!(
                 ids.musicbrainz, other_ids.musicbrainz,
@@ -1227,7 +1311,7 @@ FILE "disc.bin" 02:30:00 02:30:00
             )
             .unwrap();
 
-            let toc = read_device_toc(device.to_str().unwrap()).unwrap();
+            let toc = read_device_toc(device.to_str().unwrap(), TocEffort::default()).unwrap();
             assert_eq!(
                 toc.entries.len(),
                 2,
