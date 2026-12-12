@@ -646,8 +646,10 @@ fn read_cd_cdb(lba: u64, len: u32) -> [u8; 12] {
 /// real catalog is found (a disc may legitimately lack one).
 fn read_mcn(f: &std::fs::File, device: &str) -> Result<Option<String>, TocError> {
     const MCN_SCAN_LIMIT: u32 = 5000; // cdrdao's MAX_MCN_SCAN_LENGTH
-    const CHUNK: u32 = 300; // sectors per READ CD command
     const PQ_BLOCK: usize = 2352 + 16; // audio + PQ subchannel bytes / sector
+    // ~64 KiB transfer per command (SG_IO-safe; cdrdao's Linux cap on
+    // subchannel scans) — 64 KiB / 2368 B ≈ 27 sectors.
+    const CHUNK: u32 = (64 * 1024 / PQ_BLOCK) as u32;
     let mut scanned = 0u32;
     while scanned < MCN_SCAN_LIMIT {
         let n = CHUNK.min(MCN_SCAN_LIMIT - scanned);
@@ -940,10 +942,143 @@ fn decode_latin1(data: &[u8]) -> String {
 /// silence region before its audio start) via a backward Q-subchannel scan,
 /// populating `TocEntry.pregap` and re-tiling the track regions.
 ///
-/// Best-effort: a drive without subchannel reads pushes to `warnings` and
-/// leaves the base TOC intact. *(Scaffolded in the plumbing commit;
-/// implemented in the pregaps slice.)*
-fn read_pregaps(_f: &std::fs::File, _device: &str, _toc: &mut Toc, _warnings: &mut Vec<String>) {}
+/// For each track (in order) a backward READ CD (0xBE/PQ) scan from the
+/// track's audio start finds where the run of QMODE1DATA frames flagging the
+/// track with index 0 (the pre-gap marker) ends; the frame below it is the
+/// pre-gap's first block. The scan is unbounded down to the previous track's
+/// region start (track 1: the program-area start, rebased block 0). Detected
+/// pre-gaps re-tile the regions: the previous track's audio length shrinks by
+/// the pre-gap (`length_{i-1} -= pregap_i`), keeping the regions contiguous.
+/// Best-effort: a failing read warns and leaves the TOC intact; a disc
+/// without index-0 markers keeps the base model's pre-gaps.
+fn read_pregaps(f: &std::fs::File, device: &str, toc: &mut Toc, warnings: &mut Vec<String>) {
+    // SG_IO passthrough is safest with small transfers; cdrdao caps its Linux
+    // subchannel scans at 64 KiB per command. The READ CD PQ block is
+    // 2352 + 16 = 2368 bytes, so ~27 sectors fit — keep chunks at or below.
+    const CHUNK: u32 = 27;
+    // The scan works in the TOC's rebased block coordinates (block 0 = the
+    // program-area start), which is what READ CD's PQ subchannel reports.
+    // current tiling: the previous track's region start (rebased blocks)
+    let mut prev_region_start: u64 = 0;
+    for idx in 0..toc.entries.len() {
+        let start = toc.entries[idx].start; // rebased audio start
+        // scan backward from the audio start down to the previous track's
+        // region start (track 1: the program-area start, rebased block 0)
+        let hi = start;
+        let lo = prev_region_start;
+        let pregap_start = match scan_pregap_start(f, device, hi, lo, toc.entries[idx].number, CHUNK)
+        {
+            Ok(p) => Some(p),
+            Err(e) => {
+                warnings.push(format!(
+                    "pregap scan for track {}: {e}",
+                    toc.entries[idx].number
+                ));
+                None
+            }
+        };
+        if let Some(p) = pregap_start {
+            let pregap = start.saturating_sub(p);
+            if pregap > 0 {
+                apply_pregap(toc, idx, pregap);
+            }
+        }
+        // the next track's scan is bounded by this track's region start
+        prev_region_start = start.saturating_sub(toc.entries[idx].pregap);
+    }
+    // re-tiling moves pre-gaps between regions without changing coverage, so
+    // end_pos is unchanged — recompute anyway to keep the invariant explicit
+    toc.end_pos = toc.entries.iter().map(|e| e.region_length()).sum();
+}
+
+/// Apply a detected pre-gap to track `idx`: set its pregap and shrink the
+/// previous track's audio length by the same amount, re-tiling the regions so
+/// they stay contiguous (the pre-gap is moved out of the previous track's
+/// audio into this track's region head).
+fn apply_pregap(toc: &mut Toc, idx: usize, pregap: u64) {
+    toc.entries[idx].pregap = pregap;
+    if idx > 0 {
+        toc.entries[idx - 1].length = toc.entries[idx - 1].length.saturating_sub(pregap);
+    }
+}
+
+/// Scan backward (rebased blocks) from `hi` (exclusive) down to `lo`
+/// (inclusive) for the start of the pre-gap: the run of QMODE1DATA frames
+/// flagging `track` with index 0 ends at the first frame below the audio
+/// start that does *not*, so the pre-gap begins one block above it. Reads
+/// `chunk` sectors per READ CD (0xBE/PQ) command, processing each chunk's Q
+/// blocks from its end toward its start. Returns the pre-gap start (the first
+/// block of the index-0 run; `hi` if the range holds no pre-gap, i.e. a
+/// zero-length one). All coordinates are the TOC's rebased blocks.
+fn scan_pregap_start(
+    f: &std::fs::File,
+    device: &str,
+    hi: u64,
+    lo: u64,
+    track: u32,
+    chunk: u32,
+) -> Result<u64, TocError> {
+    const PQ_BLOCK: usize = 2352 + 16; // audio + PQ subchannel bytes / sector
+    let mut cur_hi = hi;
+    while cur_hi > lo {
+        let n = chunk.min((cur_hi - lo) as u32);
+        let chunk_lo = cur_hi - u64::from(n);
+        let cdb = read_cd_cdb(chunk_lo, n);
+        let data = sgio(f, device, &cdb, (n as usize) * PQ_BLOCK, "READ CD (pregap scan)")?;
+        // process the chunk's sectors from the end toward its start
+        for pos in (chunk_lo..cur_hi).rev() {
+            let i = (pos - chunk_lo) as usize;
+            let off = i * PQ_BLOCK + 2352; // skip the audio, point at the PQ block
+            let mut block = [0u8; 16];
+            block.copy_from_slice(&data[off..off + 16]);
+            if std::env::var("JACK_PREGAP_DEBUG").is_ok() {
+                eprintln!(
+                    "PREGAP pos={pos} mode={} track={} index={}",
+                    block[0] & 0x0f,
+                    bcd2int(block[1]),
+                    bcd2int(block[2])
+                );
+            }
+            // only MODE1DATA (mode 1) frames carry track/index; the Q channel
+            // interleaves catalog (mode 2), ISRC (mode 3) and TOC (mode 5)
+            // frames, which must not break the index-0 pre-gap run
+            if block[0] & 0x0f != 1 {
+                continue;
+            }
+            if !is_qmode1data_pregap(&block, track) {
+                // MODE1DATA but not this track's index-0: the pre-gap run
+                // ends here, so the pre-gap starts one block above
+                return Ok(pos + 1);
+            }
+            // MODE1DATA, track==i, index==0: the pre-gap run continues
+        }
+        cur_hi = chunk_lo;
+    }
+    // the whole range is pre-gap: it starts at the lower bound
+    Ok(lo)
+}
+
+/// Whether a 16-byte PQ block is a QMODE1DATA frame flagging `track` with
+/// index 0 (the pre-gap marker): mode nibble 1, track number and index BCD
+/// in bytes 1 and 2 (cdrdao's `PQSubChannel16` layout).
+fn is_qmode1data_pregap(block: &[u8; 16], track: u32) -> bool {
+    block[0] & 0x0f == 1
+        && bcd2int(block[1]) as u32 == track
+        && bcd2int(block[2]) == 0
+}
+
+/// Decode a BCD byte (two decimal digits per nibble) to its value, as
+/// cdrdao's `SubChannel::bcd2int`: high nibble = tens, low = ones. A nibble
+/// above 9 is not BCD; the byte is then returned as-is (matching cdrdao).
+fn bcd2int(d: u8) -> u8 {
+    let lo = d & 0x0f;
+    let hi = d >> 4;
+    if lo <= 9 && hi <= 9 {
+        hi * 10 + lo
+    } else {
+        d
+    }
+}
 
 /// Infer a TOC for a regular-file device. A raw CDDA file carries no
 /// embedded TOC. When a cdrdao sidecar (same base name, `.toc`) sits next
@@ -2429,6 +2564,75 @@ FILE "disc.bin" 02:30:00 02:30:00
             // track 2 carries no CD-TEXT
             assert_eq!(back.entries[1].cdtext, CdText::default());
         });
+    }
+
+    #[test]
+    fn bcd2int_decodes_bcd_bytes() {
+        // cdrdao's SubChannel::bcd2int: high nibble = tens, low = ones
+        assert_eq!(bcd2int(0x00), 0);
+        assert_eq!(bcd2int(0x01), 1);
+        assert_eq!(bcd2int(0x12), 12);
+        assert_eq!(bcd2int(0x99), 99);
+        // a nibble above 9 is not BCD: the byte is returned as-is
+        assert_eq!(bcd2int(0xFF), 0xFF);
+        assert_eq!(bcd2int(0xA0), 0xA0); // high nibble A (> 9)
+        assert_eq!(bcd2int(0x0A), 0x0A); // low nibble A (> 9)
+    }
+
+    #[test]
+    fn is_qmode1data_pregap_flags_track_and_index() {
+        // QMODE1DATA (mode nibble 1), track 2 (BCD 0x02), index 0 (BCD 0x00)
+        let block = [0x01, 0x02, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(is_qmode1data_pregap(&block, 2));
+        // wrong track number
+        assert!(!is_qmode1data_pregap(&block, 3));
+        // index 1, not the index-0 pre-gap marker
+        let idx1 = [0x01, 0x02, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(!is_qmode1data_pregap(&idx1, 2));
+        // mode 2 (catalog), not MODE1DATA
+        let mode2 = [0x02, 0x02, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(!is_qmode1data_pregap(&mode2, 2));
+    }
+
+    #[test]
+    fn apply_pregap_retiles_regions() {
+        // two tracks tiling contiguously: track 1 (pregap 0, length 1000),
+        // track 2 (pregap 0, length 2000). Applying a 162-block pre-gap to
+        // track 2 sets its pregap and shrinks track 1's audio by the same
+        // amount, keeping the regions contiguous and coverage unchanged.
+        let entry = |number, start, length, pregap| TocEntry {
+            number,
+            track_type: TrackType::Audio,
+            copy: false,
+            preemphasis: false,
+            channels: 2,
+            media: Media::Cd,
+            image_name: None,
+            image_offset: 0,
+            start,
+            length,
+            pregap,
+            mcn: None,
+            isrc: None,
+            cdtext: CdText::default(),
+        };
+        let mut toc = Toc {
+            entries: vec![entry(1, 0, 1000, 0), entry(2, 1000, 2000, 0)],
+            end_pos: 3000,
+            cdtext: CdText::default(),
+        };
+        apply_pregap(&mut toc, 1, 162);
+        // track 2 gets the pre-gap; track 1's audio shrinks by the same amount
+        assert_eq!(toc.entries[1].pregap, 162);
+        assert_eq!(toc.entries[0].length, 838); // 1000 - 162
+        // regions stay contiguous: track 1 [0, 838), track 2 [838, 3000)
+        assert_eq!(toc.entries[0].region_start(), 0);
+        assert_eq!(toc.entries[1].region_start(), 838); // start 1000 - pregap 162
+        assert_eq!(toc.entries[0].region_length(), 838);
+        assert_eq!(toc.entries[1].region_length(), 2162); // 162 + 2000
+        // coverage is unchanged by re-tiling (the pre-gap moves regions)
+        let end_pos: u64 = toc.entries.iter().map(|e| e.region_length()).sum();
+        assert_eq!(end_pos, 3000);
     }
 
     #[test]
