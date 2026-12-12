@@ -366,12 +366,140 @@ fn read_device_extras(device: &str, toc: &mut Toc, effort: TocEffort) -> Vec<Str
 /// `catalog-isrc` level: read the disc's Media Catalog Number (CATALOG/UPC)
 /// and per-track ISRC codes, populating `TocEntry.mcn`/`.isrc`.
 ///
-/// Planned: a bounded Q-subchannel scan (READ CD 0xBE/PQ) near the disc start
-/// for the MCN (QMODE2) plus per-track INDEX positions (QMODE1DATA), and one
-/// READ SUB-CHANNEL (0x42, page 3) per track for a reliable ISRC. Best-effort:
-/// failures push to `warnings` and leave the base TOC intact. *(Scaffolded in
-/// the plumbing commit; implemented in the catalog-isrc slice.)*
-fn read_catalog_isrc(_f: &std::fs::File, _device: &str, _toc: &mut Toc, _warnings: &mut Vec<String>) {
+/// The MCN comes from a bounded Q-subchannel scan (READ CD 0xBE/PQ) near the
+/// disc start (cdrdao's `readCatalogScan`); each track's ISRC from one READ
+/// SUB-CHANNEL (0x42, page 3) — cdrdao's `readIsrc`. Both are cheap (no audio
+/// decode, no CD-TEXT read). Best-effort: a failing read pushes to `warnings`
+/// and leaves the base TOC intact; a disc that simply lacks an MCN/ISRC is not
+/// an error.
+fn read_catalog_isrc(f: &std::fs::File, device: &str, toc: &mut Toc, warnings: &mut Vec<String>) {
+    // CATALOG (MCN): disc-level, stored on every entry (the parser round-trips
+    // a single CATALOG statement onto all tracks).
+    match read_mcn(f, device) {
+        Ok(Some(mcn)) => {
+            for e in toc.entries.iter_mut() {
+                e.mcn = Some(mcn.clone());
+            }
+        }
+        Ok(None) => {} // no real MCN on this disc; not an error
+        Err(e) => warnings.push(format!("CATALOG (MCN) scan: {e}")),
+    }
+    // ISRC: per audio track (data tracks carry none).
+    for e in toc.entries.iter_mut() {
+        if e.track_type != TrackType::Audio {
+            continue;
+        }
+        match read_isrc(f, device, e.number) {
+            Ok(Some(isrc)) => e.isrc = Some(isrc),
+            Ok(None) => {} // track carries no ISRC; not an error
+            Err(err) => warnings.push(format!("ISRC for track {}: {err}", e.number)),
+        }
+    }
+}
+
+/// Decode a 13-digit Media Catalog Number (MCN/UPC) from a QMODE2 PQ block.
+/// The digits are packed two-per-byte as nibbles in `block[1..8]` (cdrdao's
+/// `SubChannel::decodeCatalogNumber`): high then low nibble of each byte, the
+/// 13th digit in the high nibble of `block[7]` (the last nibble is padding).
+/// Returns `None` if the block is not a catalog frame (mode nibble != 2) or a
+/// nibble is not a decimal digit.
+fn decode_q_catalog(block: &[u8; 16]) -> Option<String> {
+    if block[0] & 0x0f != 2 {
+        return None; // not a QMODE2 (catalog) frame
+    }
+    let mut digits = String::with_capacity(13);
+    for &b in &block[1..8] {
+        digits.push(char::from(b'0' + ((b >> 4) & 0x0f)));
+        if digits.len() < 13 {
+            digits.push(char::from(b'0' + (b & 0x0f)));
+        }
+    }
+    digits.truncate(13); // 7 bytes = 14 nibbles; only 13 are catalog digits
+    if digits.chars().all(|c| c.is_ascii_digit()) {
+        Some(digits)
+    } else {
+        None
+    }
+}
+
+/// Decode the ISRC from a READ SUB-CHANNEL (page 3) response: when byte 8
+/// flags an ISRC (`data[8] & 0x80`), bytes 9..21 hold the 12-character code
+/// (cdrdao's `GenericMMC::readIsrc`). Returns `None` if no ISRC is flagged or
+/// the code is not 12 printable ASCII characters.
+fn decode_isrc(data: &[u8]) -> Option<String> {
+    if data.len() < 21 || data[8] & 0x80 == 0 {
+        return None;
+    }
+    let isrc: String = data[9..21].iter().map(|&b| b as char).collect();
+    if isrc.len() == 12 && isrc.chars().all(|c| c.is_ascii_graphic()) {
+        Some(isrc)
+    } else {
+        None
+    }
+}
+
+/// Build a 12-byte MMC READ CD (0xBE) CDB: read `len` sectors starting at
+/// logical block `lba`, with PQ subchannel data (byte 10 = 0x02). Mirrors
+/// cdrdao's `GenericMMC::readSubChannels` (SUBCHAN_NONE → PQ).
+fn read_cd_cdb(lba: u64, len: u32) -> [u8; 12] {
+    let mut cdb = [0u8; 12];
+    cdb[0] = 0xbe; // READ CD
+    cdb[2] = (lba >> 24) as u8;
+    cdb[3] = (lba >> 16) as u8;
+    cdb[4] = (lba >> 8) as u8;
+    cdb[5] = lba as u8;
+    cdb[6] = (len >> 16) as u8;
+    cdb[7] = (len >> 8) as u8;
+    cdb[8] = len as u8;
+    cdb[9] = 0xf8; // ECC/CD-DA selection + sync pattern (cdrdao's default)
+    cdb[10] = 0x02; // PQ subchannel data
+    cdb
+}
+
+/// Read the disc's Media Catalog Number (MCN/UPC) via a bounded Q-subchannel
+/// scan near the disc start (cdrdao's `readCatalogScan`): READ CD (0xBE) in PQ
+/// mode from LBA 0, up to `MCN_SCAN_LIMIT` sectors in chunks, decoding the
+/// first valid non-zero QMODE2 catalog frame. Best effort: `Ok(None)` if no
+/// real catalog is found (a disc may legitimately lack one).
+fn read_mcn(f: &std::fs::File, device: &str) -> Result<Option<String>, TocError> {
+    const MCN_SCAN_LIMIT: u32 = 5000; // cdrdao's MAX_MCN_SCAN_LENGTH
+    const CHUNK: u32 = 300; // sectors per READ CD command
+    const PQ_BLOCK: usize = 2352 + 16; // audio + PQ subchannel bytes / sector
+    let mut scanned = 0u32;
+    while scanned < MCN_SCAN_LIMIT {
+        let n = CHUNK.min(MCN_SCAN_LIMIT - scanned);
+        let cdb = read_cd_cdb(scanned as u64, n);
+        let data = sgio(f, device, &cdb, (n as usize) * PQ_BLOCK, "READ CD (MCN scan)")?;
+        for i in 0..n as usize {
+            let off = i * PQ_BLOCK + 2352; // skip the audio, point at the PQ block
+            let mut block = [0u8; 16];
+            block.copy_from_slice(&data[off..off + 16]);
+            if let Some(mcn) = decode_q_catalog(&block) {
+                // skip an all-zero placeholder (no real MCN)
+                if !mcn.trim_start_matches('0').is_empty() {
+                    return Ok(Some(mcn));
+                }
+            }
+        }
+        scanned += n;
+    }
+    Ok(None)
+}
+
+/// Read one track's ISRC via MMC READ SUB-CHANNEL (0x42), page 3 (cdrdao's
+/// `GenericMMC::readIsrc`): the track number goes in byte 6, allocation length
+/// 24 in byte 8. Best effort: `Ok(None)` if the track carries no real ISRC —
+/// an all-zero code is the drive's "none" placeholder (as for the MCN), so it
+/// is filtered rather than emitted.
+fn read_isrc(f: &std::fs::File, device: &str, track: u32) -> Result<Option<String>, TocError> {
+    let mut cdb = [0u8; 12];
+    cdb[0] = 0x42; // READ SUB-CHANNEL
+    cdb[2] = 1 << 6; // relate to the track number in byte 6
+    cdb[3] = 0x03; // page 3 = ISRC
+    cdb[6] = track as u8;
+    cdb[8] = 24; // allocation length
+    let data = sgio(f, device, &cdb, 24, "READ SUB-CHANNEL (ISRC)")?;
+    Ok(decode_isrc(&data).filter(|isrc| !isrc.trim_start_matches('0').is_empty()))
 }
 
 /// `cd-text` level: read the disc's CD-TEXT (album- and per-track TITLE /
@@ -1486,5 +1614,78 @@ FILE "disc.bin" 02:30:00 02:30:00
             assert_eq!(back.entries[1].length, 23613);
             assert_eq!(back.end_pos, 41185);
         });
+    }
+
+    #[test]
+    fn decode_q_catalog_extracts_13_digits() {
+        // QMODE2 block carrying the catalog "0075021012345": digits packed two
+        // per byte as nibbles in block[1..8] (high then low), 13th in block[7]
+        // high nibble.
+        let block = [
+            0x02, // mode nibble = 2 (QMODE2)
+            0x00, // 0,0
+            0x75, // 7,5
+            0x02, // 0,2
+            0x10, // 1,0
+            0x12, // 1,2
+            0x34, // 3,4
+            0x50, // 5,(pad)
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        assert_eq!(decode_q_catalog(&block).as_deref(), Some("0075021012345"));
+    }
+
+    #[test]
+    fn decode_q_catalog_rejects_non_catalog_and_bad_digits() {
+        // mode nibble != 2 (e.g. QMODE1DATA) is not a catalog frame
+        let mut block = [0x02, 0x00, 0x75, 0x02, 0x10, 0x12, 0x34, 0x50, 0, 0, 0, 0, 0, 0, 0, 0];
+        block[0] = 0x01; // QMODE1DATA
+        assert_eq!(decode_q_catalog(&block), None);
+        // a nibble above 9 is not a decimal digit -> reject
+        let mut block = [0x02, 0x00, 0x75, 0x02, 0x10, 0x12, 0x34, 0x50, 0, 0, 0, 0, 0, 0, 0, 0];
+        block[2] = 0xFF; // high nibble 15 -> not a digit
+        assert_eq!(decode_q_catalog(&block), None);
+    }
+
+    #[test]
+    fn decode_isrc_extracts_12_chars() {
+        // READ SUB-CHANNEL (page 3) response: byte 8 flags the ISRC, bytes
+        // 9..21 carry the 12-character code.
+        let mut data = vec![0u8; 24];
+        data[8] = 0x80; // ISRC present
+        data[9..21].copy_from_slice(b"GBADD0511401");
+        assert_eq!(decode_isrc(&data).as_deref(), Some("GBADD0511401"));
+    }
+
+    #[test]
+    fn decode_isrc_rejects_missing_or_bad() {
+        // no ISRC flag -> None
+        let mut data = vec![0u8; 24];
+        data[9..21].copy_from_slice(b"GBADD0511401");
+        assert_eq!(decode_isrc(&data), None);
+        // flag set but a non-printable byte in the code -> None
+        let mut data = vec![0u8; 24];
+        data[8] = 0x80;
+        data[9..21].copy_from_slice(b"GABADD051140"); // 13 chars worth, but only 12 slots
+        data[20] = 0x01; // non-printable
+        assert_eq!(decode_isrc(&data), None);
+    }
+
+    #[test]
+    fn read_cd_cdb_builds_pq_read_cd() {
+        // READ CD (0xBE) at LBA 182, 300 sectors, PQ subchannel (byte 10 = 0x02)
+        let cdb = read_cd_cdb(182, 300);
+        assert_eq!(cdb[0], 0xbe);
+        assert_eq!(((cdb[2] as u32) << 24) | ((cdb[3] as u32) << 16) | ((cdb[4] as u32) << 8) | cdb[5] as u32, 182);
+        assert_eq!(((cdb[6] as u32) << 16) | ((cdb[7] as u32) << 8) | cdb[8] as u32, 300);
+        assert_eq!(cdb[9], 0xf8);
+        assert_eq!(cdb[10], 0x02);
     }
 }
