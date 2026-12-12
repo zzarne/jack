@@ -107,8 +107,8 @@ impl std::str::FromStr for RipperMode {
 /// given on the command line", so rc files and defaults can fill them.
 #[derive(Parser, Clone, Debug)]
 #[command(
-    name = "jack",
-    bin_name = "jack",
+    name = "jack-rs",
+    bin_name = "jack-rs",
     version,
     about = "Extract audio from a CD and encode it using 3rd-party software"
 )]
@@ -1390,15 +1390,15 @@ quality: 7
 
     #[test]
     fn from_image_cli_shapes() {
-        let cli = Cli::parse_from(["jack", "-F"]);
+        let cli = Cli::parse_from(["jack-rs", "-F"]);
         let (opts, _) = Options::from_parts(&cli, &[], &[]);
         assert_eq!(opts.from_image, Some(None)); // image mode, inferred
 
-        let cli = Cli::parse_from(["jack", "-F", "/some/img.bin"]);
+        let cli = Cli::parse_from(["jack-rs", "-F", "/some/img.bin"]);
         let (opts, _) = Options::from_parts(&cli, &[], &[]);
         assert_eq!(opts.from_image, Some(Some("/some/img.bin".into())));
 
-        let cli = Cli::parse_from(["jack"]);
+        let cli = Cli::parse_from(["jack-rs"]);
         let (opts, _) = Options::from_parts(&cli, &[], &[]);
         assert_eq!(opts.from_image, None); // device mode
     }
@@ -1435,12 +1435,12 @@ quality: 7
     #[test]
     fn refresh_metadata_flag_and_not_persisted() {
         // the --refresh-metadata flag forces a fresh initial query
-        let cli = Cli::parse_from(["jack", "--refresh-metadata"]);
+        let cli = Cli::parse_from(["jack-rs", "--refresh-metadata"]);
         let (opts, warnings) = Options::from_parts(&cli, &[], &[]);
         assert!(warnings.is_empty());
         assert!(opts.refresh_metadata);
         // default is off
-        let cli = Cli::parse_from(["jack"]);
+        let cli = Cli::parse_from(["jack-rs"]);
         let (opts, _) = Options::from_parts(&cli, &[], &[]);
         assert!(!opts.refresh_metadata);
         // not persisted: `--save` (rc_entries) omits it (a transient startup
@@ -1468,12 +1468,12 @@ quality: 7
     #[test]
     fn start_now_flag_and_not_persisted() {
         // --start-now begins the first rip immediately with --serve
-        let cli = Cli::parse_from(["jack", "--start-now"]);
+        let cli = Cli::parse_from(["jack-rs", "--start-now"]);
         let (opts, warnings) = Options::from_parts(&cli, &[], &[]);
         assert!(warnings.is_empty());
         assert!(opts.start_now);
         // default is off (serve boots idle)
-        let cli = Cli::parse_from(["jack"]);
+        let cli = Cli::parse_from(["jack-rs"]);
         let (opts, _) = Options::from_parts(&cli, &[], &[]);
         assert!(!opts.start_now);
         // transient: `--save` (rc_entries) omits it

@@ -8,7 +8,7 @@ repository = "https://github.com/jack-cli-cd-ripper/jack"
 readme = "README.md"
 
 [[bin]]
-name = "jack"
+name = "jack-rs"
 path = "src/main.rs"
 
 [dependencies]
