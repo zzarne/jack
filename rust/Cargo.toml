@@ -11,6 +11,13 @@ readme = "README.md"
 name = "jack-rs"
 path = "src/main.rs"
 
+[features]
+default = ["system-paranoia"]
+# In-process libparanoia DAE backend: links the system libcdda_interface +
+# libcdda_paranoia (auto-detected by build.rs). Without it the lib backend is
+# compiled out and device reads use the external cdparanoia binary.
+system-paranoia = []
+
 [dependencies]
 libc = "0.2"
 anyhow = "1"

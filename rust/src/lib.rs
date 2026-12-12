@@ -11,7 +11,9 @@
 //! See README.md for the full design.
 
 pub mod albumart;
+#[cfg(system_paranoia)]
 pub mod cdda;
+#[cfg(system_paranoia)]
 pub mod cdda_sys;
 pub mod cdtime;
 pub mod config;

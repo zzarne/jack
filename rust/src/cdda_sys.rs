@@ -1,9 +1,11 @@
 //! Raw FFI bindings to Xiph's libparanoia — the `libcdda_interface` +
 //! `libcdda_paranoia` libraries behind the `cdparanoia` binary (cdparanoia
 //! III 10.2). These are hand-written (no bindgen) mirrors of the public
-//! headers `interface/cdda_interface.h` and `paranoia/cdda_paranoia.h`; the
-//! C sources are vendored under `vendor/cdparanoia/` and compiled by
-//! `build.rs`.
+//! headers `cdda_interface.h` and `cdda_paranoia.h`; the system libraries are
+//! auto-detected and linked by `build.rs` under the `system-paranoia`
+//! feature. The file-backed test drive (`cdda_identify_test`) is supplied by
+//! `native/cdda_test_shim.c`, since the system libs are built without
+//! `CDDA_TEST` and do not export it.
 //!
 //! This module is the *unsafe* layer: opaque drive/paranoia handles, raw
 //! pointers, and C calling conventions. Prefer the safe wrappers in
@@ -54,8 +56,10 @@ unsafe extern "C" {
         messagedest: c_int,
         message: *mut *mut c_char,
     ) -> *mut cdrom_drive;
-    /// File-backed drive (requires `CDDA_TEST`): treats `filename` as a CD
-    /// image so the stack can be exercised without real hardware.
+    /// File-backed drive: treats `filename` as a CD image so the stack can be
+    /// exercised without real hardware. Provided by `native/cdda_test_shim.c`
+    /// (the system libs are built without `CDDA_TEST`, so they do not export
+    /// it).
     pub fn cdda_identify_test(
         filename: *const c_char,
         messagedest: c_int,
@@ -88,7 +92,7 @@ unsafe extern "C" {
     /// Allocated string of accumulated messages (caller frees), or null.
     pub fn cdda_messages(d: *mut cdrom_drive) -> *mut c_char;
 
-    pub fn cdda_tracks(d: *mut cdrom_drive) -> c_int;
+    pub fn cdda_tracks(d: *mut cdrom_drive) -> c_long;
     pub fn cdda_track_firstsector(d: *mut cdrom_drive, track: c_int) -> c_long;
     pub fn cdda_track_lastsector(d: *mut cdrom_drive, track: c_int) -> c_long;
     pub fn cdda_sector_gettrack(d: *mut cdrom_drive, sector: c_long) -> c_int;

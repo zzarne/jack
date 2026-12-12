@@ -28,6 +28,7 @@ use tokio::sync::{Semaphore, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::albumart::AlbumArt;
+#[cfg(system_paranoia)]
 use crate::cdda::CddaDrive;
 use crate::cdtime::CDTime;
 use crate::config::{MetadataServer, Options, RipperMode};
@@ -447,7 +448,9 @@ pub fn wav_from_pcm(pcm: &[u8]) -> Vec<u8> {
 /// Read one track from a CD device into a standard WAV using the in-process
 /// libparanoia backend (no external binary): identify + open the drive, then
 /// delegate to [`read_track_to_wav`]. The library counterpart of the image
-/// reader.
+/// reader. Only available with the `system-paranoia` feature; without it,
+/// device reads use the external ripper binary.
+#[cfg(system_paranoia)]
 pub fn read_device_track_to_wav(
     device: &Path,
     entry: &TocEntry,
@@ -468,7 +471,9 @@ pub fn read_device_track_to_wav(
 /// Read `entry`'s region from an already-opened `drive` with full paranoia
 /// error correction and write it as a standard WAV; returns the PCM byte
 /// count. libparanoia returns samples normalized to the host endianness, so
-/// they serialize directly as little-endian WAV PCM.
+/// they serialize directly as little-endian WAV PCM. Available with the
+/// `system-paranoia` feature.
+#[cfg(system_paranoia)]
 pub fn read_track_to_wav(
     drive: &mut CddaDrive,
     entry: &TocEntry,
@@ -1574,6 +1579,9 @@ async fn do_dae(
                     .map(|_| ())
             }
             None => match &opts.ripper_mode {
+                // With the lib backend available, read the disc in-process and
+                // fall back to the external ripper on an I/O error.
+                #[cfg(system_paranoia)]
                 RipperMode::Lib => {
                     let device = PathBuf::from(&opts.device);
                     let entry = entry.clone();
@@ -1594,6 +1602,9 @@ async fn do_dae(
                         Err(e) => Err(e),
                     }
                 }
+                // Without the lib backend, Lib mode uses the external ripper.
+                #[cfg(not(system_paranoia))]
+                RipperMode::Lib => rip_with_binary(opts, item, &temp_wav).await,
                 RipperMode::Binary => rip_with_binary(opts, item, &temp_wav).await,
             },
         }
@@ -2198,6 +2209,7 @@ mod tests {
         assert_eq!(wav.len(), 44 + 4);
     }
 
+    #[cfg(system_paranoia)]
     #[test]
     fn read_device_track_to_wav_from_fake_device() {
         let dir = std::env::temp_dir().join("jackrs-pipeline-dev");
