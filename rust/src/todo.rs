@@ -101,6 +101,9 @@ fn parse_track_num(spec: &str, s: &str) -> Result<u32, TodoError> {
 pub enum DaeStatus {
     #[default]
     Pending,
+    /// Track is queued for a ripper slot — waiting to start reading (the
+    /// `rippers` setting bounds how many tracks read the device concurrently).
+    Queued,
     Reading,
     Done,
     Failed,

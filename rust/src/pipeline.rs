@@ -1057,14 +1057,17 @@ impl<'a> Pipeline<'a> {
                 // abort so a hard stop cancels the read promptly (the ripper
                 // child is kill_on_drop, so it is killed when the race is lost)
                 if report.dae != DaeStatus::Done {
-                    // in-progress: the track is being ripped (or is queued
-                    // for a ripper slot) — emit before the work so the UI
-                    // leaves `pending` while the rip runs
-                    report.dae = DaeStatus::Reading;
+                    // in-progress: the track is queued for a ripper slot —
+                    // emit before the work so the UI leaves `pending` while
+                    // it waits for (and then holds) a ripper
+                    report.dae = DaeStatus::Queued;
                     emit(report.dae, report.enc);
+                    let enc_now = report.enc;
                     let dae_result = tokio::select! {
                         r = async {
                             let _dae = dae_sem.acquire().await.expect("dae semaphore");
+                            // acquired a ripper slot — now actively reading
+                            emit(DaeStatus::Reading, enc_now);
                             let _ =
                                 progress::append(&progress_path, &ev(What::DaE, "reading"));
                             if otf {
@@ -2216,22 +2219,28 @@ mod tests {
                     .iter()
                     .position(|s| s.tracks.iter().any(|t| t.number == number && pred(t)))
             };
+            let dae_queued =
+                first(|t| t.dae == DaeStatus::Queued).expect("dae queued emitted");
             let reading =
                 first(|t| t.dae == DaeStatus::Reading).expect("reading emitted while ripping");
             let dae_done = first(|t| t.dae == DaeStatus::Done).expect("dae done emitted");
-            let queued = first(|t| t.enc == EncStatus::Queued).expect("queued emitted");
+            let enc_queued = first(|t| t.enc == EncStatus::Queued).expect("enc queued emitted");
             let encoding = first(|t| t.enc == EncStatus::Encoding).expect("encoding emitted");
+            assert!(
+                dae_queued < reading,
+                "track {number}: dae queued precedes reading"
+            );
             assert!(
                 reading < dae_done,
                 "track {number}: reading precedes dae done"
             );
             assert!(
-                dae_done < queued,
-                "track {number}: dae done precedes queued"
+                dae_done < enc_queued,
+                "track {number}: dae done precedes enc queued"
             );
             assert!(
-                queued < encoding,
-                "track {number}: queued precedes encoding"
+                enc_queued < encoding,
+                "track {number}: enc queued precedes encoding"
             );
         }
         // the last snapshot is the final emit of the last-finishing track:

@@ -504,6 +504,7 @@ fn print_report(report: &Report) {
 fn fmt_dae(s: DaeStatus) -> &'static str {
     match s {
         DaeStatus::Pending => "pending",
+        DaeStatus::Queued => "queued",
         DaeStatus::Reading => "reading",
         DaeStatus::Done => "done",
         DaeStatus::Failed => "FAILED",
@@ -587,6 +588,22 @@ mod tests {
             errors: 0,
             aborted: false,
         }
+    }
+
+    #[test]
+    fn status_labels() {
+        assert_eq!(fmt_dae(DaeStatus::Pending), "pending");
+        assert_eq!(fmt_dae(DaeStatus::Queued), "queued");
+        assert_eq!(fmt_dae(DaeStatus::Reading), "reading");
+        assert_eq!(fmt_dae(DaeStatus::Done), "done");
+        assert_eq!(fmt_dae(DaeStatus::Failed), "FAILED");
+        assert_eq!(fmt_dae(DaeStatus::Aborted), "ABORTED");
+        assert_eq!(fmt_enc(EncStatus::Pending), "pending");
+        assert_eq!(fmt_enc(EncStatus::Queued), "queued");
+        assert_eq!(fmt_enc(EncStatus::Encoding), "encoding");
+        assert_eq!(fmt_enc(EncStatus::Done), "done");
+        assert_eq!(fmt_enc(EncStatus::Failed), "FAILED");
+        assert_eq!(fmt_enc(EncStatus::Aborted), "ABORTED");
     }
 
     #[test]
