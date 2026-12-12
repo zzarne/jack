@@ -1316,14 +1316,14 @@ impl<'a> Pipeline<'a> {
                 } else if otf && report.dae == DaeStatus::Done && report.enc != EncStatus::Done {
                     report.enc = EncStatus::Done;
                 }
-                // Finalize: rename to the templated name + write tags. Skipped
-                // on abort (the track is incomplete; a later run finalizes it).
-                // Non-fatal: a naming/tagging failure is logged as an `err`
-                // progress event. finalize_track is a no-op when there are no
-                // artifacts (e.g. DAE failed), so this is safe to call always.
+                // Finalize: rename to the templated name + write tags. Gated on
+                // stage success — a failed or aborted DAE/ENC stage is *not*
+                // finalized (the track is left in its working state for a later
+                // run to retry); abort is checked first. Non-fatal: a
+                // naming/tagging failure is logged as an `err` progress event.
                 // The shared art state is read here so a runtime art refresh
                 // (before this track finalizes) is embedded.
-                if !*abort_rx.borrow() {
+                if !*abort_rx.borrow() && should_finalize(report.dae, report.enc, opts.only_dae) {
                     let art = art_shared.lock().unwrap().clone();
                     match finalize_track(
                         &item,
@@ -1713,6 +1713,16 @@ async fn cleanup_wav(
     db_mark_deleted(db, workdir, disc_id, track, wav).await;
     crate::fsafety::remove(wav)?;
     Ok(())
+}
+
+/// Whether a track's processing succeeded enough to finalize (rename to the
+/// templated name + tag): a failed or aborted DAE/ENC stage is *not* finalized
+/// (the track is left in its working state for a later run to retry). `only_dae`
+/// skips the ENC stage, so the WAV alone is the artifact there.
+fn should_finalize(dae: DaeStatus, enc: EncStatus, only_dae: bool) -> bool {
+    let dae_ok = matches!(dae, DaeStatus::Done);
+    let enc_ok = matches!(enc, EncStatus::Done) || only_dae;
+    dae_ok && enc_ok
 }
 
 /// Post-encode finalize: move the track's artifacts from the working name
@@ -2903,7 +2913,7 @@ mod tests {
             .await
             .unwrap();
         // both tracks complete
-        let mut wavs = find_wavs(&dir);
+        let wavs = find_wavs(&dir);
         assert_eq!(wavs.len(), 2, "both tracks ripped");
         // mark the completed track modified (append a sentinel; still a valid
         // size) and the other incomplete (delete it)
@@ -2929,5 +2939,52 @@ mod tests {
         // both tracks are present again (the deleted one was re-ripped)
         assert_eq!(find_wavs(&dir).len(), 2, "both tracks present after retry");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn should_finalize_gates_on_stage_success() {
+        // invariant: never finalize a failed or aborted processing stage. A
+        // track finalizes only when its DAE succeeded and its ENC stage either
+        // succeeded or was skipped (only_dae).
+        assert!(should_finalize(
+            DaeStatus::Done,
+            EncStatus::Done,
+            false
+        ));
+        // only_dae skips the ENC stage: a done DAE is enough
+        assert!(should_finalize(
+            DaeStatus::Done,
+            EncStatus::Pending,
+            true
+        ));
+        // a failed DAE is not finalized (even if the encode "succeeded")
+        assert!(!should_finalize(
+            DaeStatus::Failed,
+            EncStatus::Done,
+            false
+        ));
+        // a failed ENC is not finalized (DAE done)
+        assert!(!should_finalize(
+            DaeStatus::Done,
+            EncStatus::Failed,
+            false
+        ));
+        // an aborted stage is not finalized
+        assert!(!should_finalize(
+            DaeStatus::Aborted,
+            EncStatus::Aborted,
+            false
+        ));
+        assert!(!should_finalize(
+            DaeStatus::Done,
+            EncStatus::Aborted,
+            false
+        ));
+        // a still-pending DAE is not finalized
+        assert!(!should_finalize(
+            DaeStatus::Pending,
+            EncStatus::Pending,
+            false
+        ));
     }
 }

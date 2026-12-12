@@ -254,8 +254,9 @@ impl Db {
 
     /// Move an artifact to a new path (used at finalize, when the working name
     /// is renamed to its templated home). A no-op if no artifact matches the
-    /// old path. If another row already occupies the target path (same disc +
-    /// track — e.g. a previous rip's file at the templated name), that row is
+    /// old path — a stale DB entry (no old row) must not disturb the rows at
+    /// either path. If another row already occupies the target path (same disc
+    /// + track — e.g. a previous rip's file at the templated name), that row is
     /// replaced: the newest artifact at a path wins.
     pub fn rename_artifact(
         &self,
@@ -264,21 +265,38 @@ impl Db {
         old_path: &str,
         new_path: &str,
     ) -> Result<(), DbError> {
+        if old_path == new_path {
+            return Ok(()); // already at the target: nothing to rename
+        }
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction().map_err(|e| self.sqlite_err(e))?;
-        // replace any existing row at the target path (same disc + track),
-        // so the rename can't violate UNIQUE(disc, track, path)
-        tx.execute(
-            "DELETE FROM artifacts WHERE disc_id = ?1 AND track_number = ?2 AND path = ?3",
-            params![disc_id, track as i64, new_path],
-        )
-        .map_err(|e| self.sqlite_err(e))?;
-        tx.execute(
-            "UPDATE artifacts SET path = ?4, last_changed = ?5
-             WHERE disc_id = ?1 AND track_number = ?2 AND path = ?3",
-            params![disc_id, track as i64, old_path, new_path, Db::now_rfc3339()],
-        )
-        .map_err(|e| self.sqlite_err(e))?;
+        // Only rename when a row exists at old_path: a stale DB entry (no old
+        // row) must not delete the row at the target path.
+        let old_exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM artifacts
+                     WHERE disc_id = ?1 AND track_number = ?2 AND path = ?3
+                 )",
+                params![disc_id, track as i64, old_path],
+                |row| row.get::<_, i64>(0).map(|v| v != 0),
+            )
+            .map_err(|e| self.sqlite_err(e))?;
+        if old_exists {
+            // replace any existing row at the target path (same disc + track),
+            // so the rename can't violate UNIQUE(disc, track, path)
+            tx.execute(
+                "DELETE FROM artifacts WHERE disc_id = ?1 AND track_number = ?2 AND path = ?3",
+                params![disc_id, track as i64, new_path],
+            )
+            .map_err(|e| self.sqlite_err(e))?;
+            tx.execute(
+                "UPDATE artifacts SET path = ?4, last_changed = ?5
+                 WHERE disc_id = ?1 AND track_number = ?2 AND path = ?3",
+                params![disc_id, track as i64, old_path, new_path, Db::now_rfc3339()],
+            )
+            .map_err(|e| self.sqlite_err(e))?;
+        }
         tx.commit().map_err(|e| self.sqlite_err(e))?;
         Ok(())
     }
@@ -602,6 +620,40 @@ mod tests {
         let rows = db.artifacts_for_disc("p1.D").unwrap();
         assert_eq!(rows.len(), 1, "the old row at the target is replaced");
         assert_eq!(rows[0].path, "/w/01.Title.flac");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_artifact_stale_entry_keeps_target_row() {
+        // checklist #9: a stale DB entry (no row at the old path) must not
+        // delete the row at the target path — the rename is a no-op.
+        let (db, dir) = temp_db("rename-stale");
+        db.record_artifact(&rec("p1.D", 1, "flac", "/w/01.Title.flac"))
+            .unwrap(); // an existing row at the target path
+        // rename from a path that has no row (a stale entry)
+        db.rename_artifact("p1.D", 1, "/w/track_01.flac", "/w/01.Title.flac")
+            .unwrap();
+        // the target row survives (the stale rename did not delete it)
+        let rows = db.artifacts_for_disc("p1.D").unwrap();
+        assert_eq!(rows.len(), 1, "the target row survives the stale rename");
+        assert_eq!(rows[0].path, "/w/01.Title.flac");
+        assert!(!rows[0].deleted);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_artifact_same_path_is_noop() {
+        // renaming to the same path leaves the row unchanged (no spurious
+        // delete + re-insert)
+        let (db, dir) = temp_db("rename-same");
+        db.record_artifact(&rec("p1.D", 1, "flac", "/w/track_01.flac"))
+            .unwrap();
+        db.rename_artifact("p1.D", 1, "/w/track_01.flac", "/w/track_01.flac")
+            .unwrap();
+        let rows = db.artifacts_for_disc("p1.D").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].path, "/w/track_01.flac");
+        assert!(!rows[0].deleted);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

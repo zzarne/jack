@@ -714,15 +714,38 @@ impl SessionManager {
             }
         });
         if let Some(r) = pick {
-            // remove the file (a missing file is fine — the DB mark is the point);
-            // the stored path is workdir-relative, so resolve it against the root
+            // The stored path is workdir-relative, so resolve it against the
+            // root. Verify artifact identity and containment *before* the
+            // database-driven delete: a stale entry pointing at a replaced
+            // file must not delete that replacement, and a path that escapes
+            // the workdir must not reach outside it.
             let file = self.resolve_artifact_path(&r.path);
-            match std::fs::remove_file(&file) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(SessionError::Db(format!("remove {}: {e}", r.path))),
+            let root = self.workdir();
+            let contained = crate::fsafety::assert_contained(&root, &file).is_ok();
+            if contained && file.is_file() {
+                // Identity: when a checksum is recorded, the file must match
+                // it; an entry recorded without one cannot be verified, so it
+                // is deleted on containment alone. A mismatch means the file
+                // was replaced — leave it alone (never delete the replacement).
+                let identity_ok = match &r.checksum {
+                    Some(expected) => {
+                        crate::db::sha256_file(&file).map_or(false, |got| got == *expected)
+                    }
+                    None => true,
+                };
+                if identity_ok {
+                    match std::fs::remove_file(&file) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            return Err(SessionError::Db(format!("remove {}: {e}", r.path)))
+                        }
+                    }
+                }
             }
-            // the DB mark uses the stored (relative) path, matching the row
+            // else: the path escapes the workdir or there is no file to remove —
+            // nothing is deleted. The DB mark is always safe (a flag only) and
+            // uses the stored (relative) path, matching the row.
             self.db
                 .mark_deleted(disc_id, track, &r.path)
                 .map_err(|e| SessionError::Db(e.to_string()))?;
@@ -1552,5 +1575,116 @@ mod tests {
             end_pos: 2000,
             cdtext: crate::toc::CdText::default(),
         }
+    }
+
+    // ---- Slice 3: DB-driven deletion verifies identity + containment ----
+
+    #[tokio::test]
+    async fn delete_artifact_removes_matching_file() {
+        // happy path: the file matches the recorded checksum → it is removed
+        // and the DB row marked deleted.
+        let (session, wd) = session("delete-ok");
+        let tab = session.add_tab(sample_toc()).unwrap();
+        let disc_id = tab.disc_id.clone();
+        // create the artifact file with known content + record its checksum
+        let file = wd.join("track_01.wav");
+        std::fs::write(&file, b"RIFF-WAVE-CONTENT").unwrap();
+        let checksum = crate::db::sha256_file(&file).unwrap();
+        session
+            .db()
+            .record_artifact(&crate::db::ArtifactRecord {
+                disc_id: disc_id.clone(),
+                track_number: 1,
+                artifact: "wav".into(),
+                path: "track_01.wav".into(),
+                checksum: Some(checksum),
+                encoder: None,
+                settings: None,
+                selected: None,
+                parent_path: None,
+            })
+            .unwrap();
+        session.delete_artifact(&disc_id, 1, "dae").unwrap();
+        // the file is removed and the DB row marked deleted
+        assert!(!file.exists(), "the matching file was deleted");
+        let rows = session.db().track_artifacts(&disc_id, 1).unwrap();
+        assert!(rows.iter().any(|r| r.deleted), "DB row marked deleted");
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
+    async fn delete_artifact_stale_leaves_replacement() {
+        // checklist #9: a stale DB entry (recorded checksum does not match the
+        // file) must not delete the replacement file; the DB row is still
+        // marked deleted.
+        let (session, wd) = session("delete-stale");
+        let tab = session.add_tab(sample_toc()).unwrap();
+        let disc_id = tab.disc_id.clone();
+        // the file was replaced with different content
+        let file = wd.join("track_01.wav");
+        std::fs::write(&file, b"REPLACEMENT-CONTENT").unwrap();
+        // record a stale checksum (of content that is no longer there)
+        session
+            .db()
+            .record_artifact(&crate::db::ArtifactRecord {
+                disc_id: disc_id.clone(),
+                track_number: 1,
+                artifact: "wav".into(),
+                path: "track_01.wav".into(),
+                checksum: Some("0".repeat(64)), // wrong: does not match the file
+                encoder: None,
+                settings: None,
+                selected: None,
+                parent_path: None,
+            })
+            .unwrap();
+        session.delete_artifact(&disc_id, 1, "dae").unwrap();
+        // the replacement file is left alone
+        assert!(file.is_file(), "the replacement file is left alone");
+        assert_eq!(std::fs::read(&file).unwrap(), b"REPLACEMENT-CONTENT");
+        // the DB row is still marked deleted
+        let rows = session.db().track_artifacts(&disc_id, 1).unwrap();
+        assert!(rows.iter().any(|r| r.deleted), "DB row marked deleted");
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
+    async fn delete_artifact_containment_escape() {
+        // invariant: a DB path that escapes the workdir must not reach outside
+        // it — the outside file is left alone, the DB row is marked deleted.
+        let wd = temp_workdir("delete-containment");
+        let base = wd.join("project");
+        let work = base.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        // a sentinel outside the workdir (but inside the project root)
+        let outside = base.join("outside.wav");
+        std::fs::write(&outside, b"OUTSIDE-SENTINEL").unwrap();
+        let mut opts = Options::default();
+        opts.workdir = work.clone();
+        opts.search = vec![work.display().to_string()];
+        let db = Arc::new(Db::open(&work.join("jack.db")).unwrap());
+        let session = SessionManager::new(opts, work.join("jack4rc"), db.clone());
+        let tab = session.add_tab(sample_toc()).unwrap();
+        let disc_id = tab.disc_id.clone();
+        // record an artifact whose path escapes the workdir
+        db.record_artifact(&crate::db::ArtifactRecord {
+            disc_id: disc_id.clone(),
+            track_number: 1,
+            artifact: "wav".into(),
+            path: "../outside.wav".into(), // escapes work/ → base/outside.wav
+            checksum: None,
+            encoder: None,
+            settings: None,
+            selected: None,
+            parent_path: None,
+        })
+        .unwrap();
+        session.delete_artifact(&disc_id, 1, "dae").unwrap();
+        // the outside file is not deleted (the path escaped the workdir)
+        assert!(outside.is_file(), "the escaped file is left alone");
+        // the DB row is marked deleted
+        let rows = db.track_artifacts(&disc_id, 1).unwrap();
+        assert!(rows.iter().any(|r| r.deleted), "DB row marked deleted");
+        let _ = std::fs::remove_dir_all(&wd);
     }
 }
