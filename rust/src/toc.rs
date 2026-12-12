@@ -524,10 +524,12 @@ fn read_device_toc_sgio(device: &str) -> Result<Toc, TocError> {
 /// directly — no logical-block-size conversion needed.
 ///
 /// The drive reports absolute positions (track 1 sits after the lead-in), so
-/// we rebasing so the first track starts at block 0, matching the model's
-/// relative convention (see [`crate::discid`], which adds the 150-sector
-/// lead-in back). Each track's length runs to the next track's start (or the
-/// lead-out), with no pregap (device mode, like the cdparanoia parser).
+/// we rebase from the CD-standard lead-in (block 150 = MSF 00:02:00) rather
+/// than the raw track-1 address, matching the model's relative convention (see
+/// [`crate::discid`], which adds the 150-sector lead-in back). Track 1's pregap
+/// is the gap between that lead-in and its reported audio start; later tracks
+/// run to the next track's start (or the lead-out) with no pregap (device
+/// mode, like the cdparanoia parser).
 fn parse_mmc_toc(data: &[u8]) -> Result<Toc, TocError> {
     let mut tracks: Vec<(u32, u64)> = Vec::new();
     let mut lead_out: Option<u64> = None;
@@ -553,13 +555,20 @@ fn parse_mmc_toc(data: &[u8]) -> Result<Toc, TocError> {
     if tracks.is_empty() {
         return Err(TocError::NoTracks);
     }
-    // Rebase so the first track starts at block 0: the drive reports absolute
-    // MSF (lead-in included); the model is relative to the first track.
-    let origin = tracks[0].1;
+    // Rebase from the CD-standard lead-in (block 150 = MSF 00:02:00), NOT the
+    // drive's raw track-1 address: the drive reports track 1's AUDIO start,
+    // which sits after the lead-in pregap. cdparanoia models this the same way
+    // (interface/toc.c): the pre-gap of the first track starts at LBA 0 and the
+    // track's audio at its reported start sector. So track 1's pregap is the
+    // gap between the lead-in and its audio start; later tracks carry no pregap
+    // in device mode. A drive that anchors track 1 at MSF 00:00:00 (before the
+    // 150-block lead-in) falls back to that address as the origin.
+    let origin = u64::from(crate::discid::MSF_OFFSET).min(tracks[0].1);
     let lead_out = lead_out.unwrap_or_else(|| tracks.last().map(|(_, s)| s + 1).unwrap_or(0));
     let mut entries = Vec::with_capacity(tracks.len());
     for (idx, &(number, start)) in tracks.iter().enumerate() {
         let start = start.saturating_sub(origin);
+        let pregap = if idx == 0 { start } else { 0 };
         let next = tracks
             .get(idx + 1)
             .map_or(lead_out, |&(_, s)| s)
@@ -575,7 +584,7 @@ fn parse_mmc_toc(data: &[u8]) -> Result<Toc, TocError> {
             image_offset: 0,
             start,
             length: next.saturating_sub(start),
-            pregap: 0,
+            pregap,
             mcn: None,
             isrc: None,
         });
@@ -1194,11 +1203,11 @@ FILE "disc.bin" 02:30:00 02:30:00
         // (data length, first track, last track) then 8-byte descriptors
         // [reserved, ADR|control, number, reserved, 0, M, S, F] with binary
         // minute/second/frame; a number of 0xAA marks the lead-out. Track 1
-        // sits at the CD-standard 00:02:00 (frame 150); the parser rebases so
-        // the first track starts at block 0.
+        // sits at MSF 00:02:32 — a 32-block pregap after the CD-standard
+        // 150-block lead-in (MSF 00:02:00); the parser rebases from the lead-in.
         let mut data = vec![0x00, 0x20, 0x01, 0x03];
-        // t1 @ MSF 00:02:00 = 150
-        data.extend_from_slice(&[0x00, 0x10, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00]);
+        // t1 @ MSF 00:02:32 = 182 (150 lead-in + 32 pregap)
+        data.extend_from_slice(&[0x00, 0x10, 0x01, 0x00, 0x00, 0x00, 0x02, 0x20]);
         // t2 @ MSF 02:02:00 = 9150
         data.extend_from_slice(&[0x00, 0x10, 0x02, 0x00, 0x00, 0x02, 0x02, 0x00]);
         // t3 @ MSF 05:02:00 = 22650
@@ -1210,24 +1219,52 @@ FILE "disc.bin" 02:30:00 02:30:00
         assert_eq!(toc.entries.len(), 3);
         let numbers: Vec<u32> = toc.entries.iter().map(|e| e.number).collect();
         assert_eq!(numbers, vec![1, 2, 3]);
-        // rebased: first track (MSF 00:02:00 = frame 150) becomes block 0, so
-        // starts are 150 less than the raw MSF frames.
+        // rebased from the lead-in (block 150): track 1's audio starts at block
+        // 32 (after its 32-block pregap); later tracks start at raw MSF - 150.
         let starts: Vec<u64> = toc.entries.iter().map(|e| e.start).collect();
-        assert_eq!(starts, vec![0, 9000, 22500]);
-        // each track runs to the next (or the lead-out)
+        assert_eq!(starts, vec![32, 9000, 22500]);
+        // each track's audio runs to the next (or the lead-out)
         let lengths: Vec<u64> = toc.entries.iter().map(|e| e.length).collect();
-        assert_eq!(lengths, vec![9000, 13500, 9000]);
+        assert_eq!(lengths, vec![8968, 13500, 9000]);
+        // track 1 carries the lead-in pregap; later tracks have none (device mode)
+        let pregaps: Vec<u64> = toc.entries.iter().map(|e| e.pregap).collect();
+        assert_eq!(pregaps, vec![32, 0, 0]);
         // device-mode defaults, matching the cdparanoia parser
         for e in &toc.entries {
             assert_eq!(e.track_type, TrackType::Audio);
             assert_eq!(e.media, Media::Cd);
-            assert_eq!(e.pregap, 0);
             assert!(e.copy);
             assert!(!e.preemphasis);
             assert_eq!(e.channels, 2);
         }
         // end_pos is the (rebased) lead-out: MSF 07:02:00 = 31650 - 150
         assert_eq!(toc.end_pos, 31500);
+    }
+
+    #[test]
+    fn parse_mmc_toc_disc_id_regression() {
+        // Real MMC READ TOC response (MSF format) from a 3-track audio disc:
+        // track 1 at MSF 00:02:32 (32-block pregap after the 150-block lead-in),
+        // track 2 at 03:56:22, track 3 at 09:11:10, lead-out at 16:48:10. The
+        // computed disc ids must match this disc's ground-truth values.
+        let data = [
+            0x00u8, 0x22, 0x01, 0x03, // header: data len 34, tracks 1..3
+            0x00, 0x10, 0x01, 0x00, 0x00, 0x00, 0x02, 0x20, // t1 @ 00:02:32
+            0x00, 0x10, 0x02, 0x00, 0x00, 0x03, 0x38, 0x16, // t2 @ 03:56:22
+            0x00, 0x10, 0x03, 0x00, 0x00, 0x09, 0x0b, 0x0a, // t3 @ 09:11:10
+            0x00, 0x10, 0xAA, 0x00, 0x00, 0x10, 0x30, 0x0a, // lead-out @ 16:48:10
+        ];
+        let toc = parse_mmc_toc(&data).unwrap();
+        assert_eq!(toc.entries.len(), 3);
+        // Track 1 carries a 32-block pregap (lead-in 150 + pregap 32 = audio
+        // at block 182); its audio runs 03:53:65 to the next track.
+        assert_eq!(toc.entries[0].pregap, 32);
+        assert_eq!(toc.entries[0].start, 32);
+        assert_eq!(toc.entries[0].length, 17540);
+        // Disc ids match the ground-truth values for this disc.
+        let ids = crate::discid::from_toc(&toc);
+        assert_eq!(ids.musicbrainz, "ioaGJ9VSnzBZjKgccBHZf_MC1no-");
+        assert_eq!(ids.freedb, "1803ee03");
     }
 
     #[test]
