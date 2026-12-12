@@ -72,8 +72,43 @@ pub enum PipelineError {
         other: u32,
         path: String,
     },
+    #[error("destination '{path}' already exists and is not a jack artifact of this disc (track {track})")]
+    DestinationNotOwned { track: u32, path: String },
     #[error("aborted")]
     Aborted,
+}
+
+/// Failure-injection points for testing the write/publish paths (the safety
+/// rules require covering disk-full and failed-encoder conditions without
+/// depending on a real device or encoder). `None` → no injection (production).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum FsFailure {
+    /// No injected failure.
+    #[default]
+    None,
+    /// Simulate a disk-full / write error while publishing the encoded output
+    /// (the temp file is cleaned up; the final path is left untouched).
+    EncodePublish,
+    /// Simulate a disk-full / write error during WAV cleanup (the encoded
+    /// output is already published; the WAV is left in place).
+    WavCleanup,
+}
+
+impl From<crate::fsafety::FsafetyError> for PipelineError {
+    fn from(e: crate::fsafety::FsafetyError) -> Self {
+        match e {
+            crate::fsafety::FsafetyError::Io { path, source, .. } => {
+                PipelineError::Io { path, source }
+            }
+            crate::fsafety::FsafetyError::Escape { path, .. } => PipelineError::Io {
+                path,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "path escapes the workdir",
+                ),
+            },
+        }
+    }
 }
 
 /// Metadata for a track: the core fields (artist/album/title/genre/year) feed
@@ -242,6 +277,8 @@ pub fn encoder_spec(name: &str) -> Result<EncoderSpec, PipelineError> {
 }
 
 /// Substitute placeholders in a command template and build the argv vector.
+/// `out` is the encoder's output path (`%o`) — callers pass a unique temp
+/// path so the encode can be validated and then published atomically.
 pub fn build_command(
     template: &str,
     item: &TodoItem,
@@ -250,8 +287,8 @@ pub fn build_command(
     meta: &TrackMeta,
     workdir: &Path,
     otf: bool,
+    out: &Path,
 ) -> Vec<String> {
-    let out = item.encoded_path(workdir, spec.ext);
     let inp = if otf {
         "-".to_string()
     } else {
@@ -778,6 +815,8 @@ pub struct Pipeline<'a> {
     /// Provenance database (record artifacts per disc/track). `None` → the
     /// pipeline runs without recording (e.g. in tests).
     db: Option<Arc<Db>>,
+    /// Failure-injection point for testing the write/publish paths.
+    fs_failure: FsFailure,
 }
 
 impl<'a> Pipeline<'a> {
@@ -792,6 +831,7 @@ impl<'a> Pipeline<'a> {
             status_tx,
             control_rx: Mutex::new(None),
             db: None,
+            fs_failure: FsFailure::None,
         }
     }
 
@@ -837,6 +877,13 @@ impl<'a> Pipeline<'a> {
     /// the pipeline runs without recording (provenance is best-effort).
     pub fn with_db(mut self, db: Arc<Db>) -> Self {
         self.db = Some(db);
+        self
+    }
+
+    /// Set a failure-injection point (for testing the write/publish paths —
+    /// see [`FsFailure`]). Production leaves it at [`FsFailure::None`].
+    pub fn with_fs_failure(mut self, failure: FsFailure) -> Self {
+        self.fs_failure = failure;
         self
     }
 
@@ -912,7 +959,9 @@ impl<'a> Pipeline<'a> {
                 let templated =
                     self.workdir
                         .join(naming::track_rel_path(&rules, &meta, item.number, ext));
-                if todo::is_encoded_complete(&working) || todo::is_encoded_complete(&templated) {
+                if todo::is_encoded_complete(&working, ext)
+                    || todo::is_encoded_complete(&templated, ext)
+                {
                     item.dae = DaeStatus::Done;
                     item.enc = EncStatus::Done;
                 } else if let Some(e) = self.toc.entries.iter().find(|e| e.number == item.number) {
@@ -1040,6 +1089,7 @@ impl<'a> Pipeline<'a> {
             let art_shared = self.art_shared.clone();
             let source_path = source_path.clone();
             let db = db.clone();
+            let fs_failure = self.fs_failure;
             let abort_rx = abort.subscribe();
             let (track_sem, dae_sem, enc_sem) =
                 (track_sem.clone(), dae_sem.clone(), enc_sem.clone());
@@ -1124,7 +1174,7 @@ impl<'a> Pipeline<'a> {
                             let _ =
                                 progress::append(&progress_path, &ev(What::DaE, "reading"));
                             if otf {
-                                do_otf(&item, &spec, &opts, &workdir, &meta).await
+                                do_otf(&item, &spec, &opts, &workdir, &meta, fs_failure).await
                             } else {
                                 do_dae(&item, &entry, image.as_deref(), &opts, &workdir).await
                             }
@@ -1208,7 +1258,7 @@ impl<'a> Pipeline<'a> {
                             while loadavg().map_or(false, |l| l >= opts.max_load) {
                                 tokio::time::sleep(Duration::from_secs(1)).await;
                             }
-                            do_enc(&item, &spec, &opts, &workdir, &meta).await
+                            do_enc(&item, &spec, &opts, &workdir, &meta, fs_failure).await
                         } => r,
                         _ = wait_abort(abort_rx.clone()) => Err(PipelineError::Aborted),
                     };
@@ -1238,10 +1288,16 @@ impl<'a> Pipeline<'a> {
                                 wav.to_string_lossy().as_ref(),
                             )
                             .await;
-                            if !opts.keep_wavs {
-                                db_mark_deleted(&db, &opts.workdir, &disc_id, item.number, &wav)
-                                    .await;
-                                let _ = tokio::fs::remove_file(&wav).await;
+                            // WAV cleanup (error-surfacing): a failure here is
+                            // non-fatal — the encoded output is already
+                            // published — so it is logged as an `err` event
+                            // rather than failing the track.
+                            if let Err(e) =
+                                cleanup_wav(&workdir, &wav, &opts, &db, &disc_id, item.number, fs_failure)
+                                    .await
+                            {
+                                let _ =
+                                    progress::append(&progress_path, &ev(What::Error, &e.to_string()));
                             }
                         }
                         Err(PipelineError::Aborted) => {
@@ -1278,6 +1334,8 @@ impl<'a> Pipeline<'a> {
                         total,
                         art.as_ref(),
                         &progress_path,
+                        &db,
+                        &disc_id,
                     )
                     .await
                     {
@@ -1439,6 +1497,34 @@ async fn db_mark_deleted(
     .await;
 }
 
+/// Whether `dst_rel` (workdir-relative) is recorded in the provenance DB as a
+/// live (non-deleted) jack artifact of this disc. Used by the finalize
+/// ownership pre-check: jack may overwrite destinations it created and
+/// tracks. With no DB, ownership cannot be verified, so the destination is
+/// treated as owned (overwrite allowed); a DB read failure is likewise not
+/// allowed to block the rename (the rename itself surfaces real FS errors).
+async fn destination_is_owned(
+    db: &Option<Arc<Db>>,
+    disc_id: &str,
+    dst_rel: &str,
+) -> bool {
+    let Some(db) = db.clone() else {
+        // no DB: ownership cannot be verified — allow the overwrite
+        return true;
+    };
+    let disc_id = disc_id.to_string();
+    let dst_rel = dst_rel.to_string();
+    tokio::task::spawn_blocking(move || {
+        match db.artifacts_for_disc(&disc_id) {
+            Ok(rows) => rows.iter().any(|r| !r.deleted && r.path == dst_rel),
+            // DB unreadable: don't block the rename on a provenance check
+            Err(_) => true,
+        }
+    })
+    .await
+    .unwrap_or(true)
+}
+
 /// Move an artifact to its final path in the provenance DB (best-effort), used
 /// at finalize when the working name is renamed to its templated home.
 async fn db_rename_artifact(
@@ -1522,53 +1608,122 @@ async fn rip_with_binary(
     Ok(())
 }
 
-/// ENC stage: run the encoder on the track's WAV, then clean up the WAV
-/// unless `keep_wavs`.
+/// ENC stage: encode the track's WAV into a unique temp file, validate the
+/// complete output, then publish it atomically to the working name. Encoding
+/// into a temp file means a failure never leaves a partial file at the
+/// working name; the WAV is left in place for the run loop to clean up once
+/// the publish succeeds (a source is never deleted before its replacement is
+/// validated and published).
 async fn do_enc(
     item: &TodoItem,
     spec: &EncoderSpec,
     opts: &Options,
     workdir: &Path,
     meta: &TrackMeta,
+    fs_failure: FsFailure,
 ) -> Result<(), PipelineError> {
+    let ext = spec.ext.trim_start_matches('.');
+    // encode into a unique temp file (write-then-publish) so a failed or
+    // partial encode never touches the working name
+    let temp_out = crate::fsafety::temp_path(workdir, &format!("{}.{}", item.name, ext));
     let template = if opts.vbr { spec.vbr_cmd } else { spec.cbr_cmd };
     let args = apply_nice(
-        build_command(template, item, spec, opts, meta, workdir, false),
+        build_command(template, item, spec, opts, meta, workdir, false, &temp_out),
         opts.nice,
     );
-    // when overwriting, remove any existing output so the encoder recreates it
-    if opts.overwrite {
-        let out_path = item.encoded_path(workdir, spec.ext);
-        let _ = tokio::fs::remove_file(&out_path).await;
-    }
     let out = run_command(&args).await?;
     if !out.status.success() {
+        // clean up the temp output, then surface the encoder failure
+        let _ = crate::fsafety::remove(&temp_out);
         return Err(PipelineError::EncoderFailed {
             track: item.number,
             status: out.status.to_string(),
         });
     }
-    let out_path = item.encoded_path(workdir, spec.ext);
-    if !todo::is_encoded_complete(&out_path) {
+    // validate + publish atomically (temp -> working name)
+    publish_encoded(
+        &temp_out,
+        &item.encoded_path(workdir, spec.ext),
+        ext,
+        item.number,
+        fs_failure,
+    )
+}
+
+/// Validate a temp encoded output and publish it atomically to `final_out`.
+/// On validation failure or an injected disk-full, the temp file is removed
+/// and the final path is left untouched (errors are surfaced, never ignored).
+fn publish_encoded(
+    temp_out: &Path,
+    final_out: &Path,
+    ext: &str,
+    track: u32,
+    fs_failure: FsFailure,
+) -> Result<(), PipelineError> {
+    if !todo::is_encoded_complete(temp_out, ext) {
+        let _ = crate::fsafety::remove(temp_out);
         return Err(PipelineError::EncoderFailed {
-            track: item.number,
-            status: "output missing or empty".to_string(),
+            track,
+            status: "encoded output missing or invalid".to_string(),
         });
     }
-    if !opts.keep_wavs {
-        let _ = tokio::fs::remove_file(item.wav_path(workdir)).await;
+    if fs_failure == FsFailure::EncodePublish {
+        // injected disk-full at publish: clean up the temp, leave final alone
+        let _ = crate::fsafety::remove(temp_out);
+        return Err(PipelineError::Io {
+            path: final_out.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "injected disk-full at publish",
+            ),
+        });
     }
+    crate::fsafety::publish(temp_out, final_out)?;
+    Ok(())
+}
+
+/// Clean up a track's WAV after a successful encode: mark it deleted in the
+/// provenance DB (best-effort) and remove the file (error-surfacing, never
+/// swallowed). Skipped when `keep_wavs` is set. With
+/// [`FsFailure::WavCleanup`] the removal is simulated to fail (disk-full): the
+/// WAV is left in place and the error is returned rather than ignored, so the
+/// caller can log it without losing the already-published encoded output.
+async fn cleanup_wav(
+    workdir: &Path,
+    wav: &Path,
+    opts: &Options,
+    db: &Option<Arc<Db>>,
+    disc_id: &str,
+    track: u32,
+    fs_failure: FsFailure,
+) -> Result<(), PipelineError> {
+    if opts.keep_wavs {
+        return Ok(());
+    }
+    if fs_failure == FsFailure::WavCleanup {
+        // injected disk-full during cleanup: the WAV is left in place
+        return Err(PipelineError::Io {
+            path: wav.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "injected disk-full during WAV cleanup",
+            ),
+        });
+    }
+    db_mark_deleted(db, workdir, disc_id, track, wav).await;
+    crate::fsafety::remove(wav)?;
     Ok(())
 }
 
 /// Post-encode finalize: move the track's artifacts from the working name
 /// (`track_%02d`, flat in the workdir) to their templated relative path
 /// (`<dir parts>/<stem>.<ext>`), creating subdirectories as needed, and write
-/// metadata tags. Renaming overwrites an existing destination (a re-rip
-/// replaces the previous run's file at the templated path — newest wins); a
-/// `ren` progress event (`old-->new-relative-path`) is emitted per rename.
-/// WAVs are renamed too when present (keep_wavs or only_dae) but are not
-/// tagged.
+/// metadata tags. Before any move, both destinations (the encoded file and
+/// the WAV) are ownership-checked: jack may overwrite a destination it
+/// created and tracks in the provenance DB; an unrelated file at a colliding
+/// name is a hard error, so nothing is half-renamed. A `ren` progress event
+/// (`old-->new-relative-path`) is emitted per rename. WAVs are renamed too
+/// when present (keep_wavs or only_dae) but are not tagged.
 async fn finalize_track(
     item: &TodoItem,
     spec: &EncoderSpec,
@@ -1578,6 +1733,8 @@ async fn finalize_track(
     total: u32,
     art: Option<&AlbumArt>,
     progress_path: &Path,
+    db: &Option<Arc<Db>>,
+    disc_id: &str,
 ) -> Result<PathBuf, PipelineError> {
     // cover art is embedded only when `embed_albumart` is set
     let embed_art = if opts.embed_albumart { art } else { None };
@@ -1593,6 +1750,24 @@ async fn finalize_track(
     let wav_rel = naming::track_rel_path(&rules, meta, item.number, "wav");
     let working_rel = format!("{}.{}", item.name, ext);
 
+    // Ownership pre-check: both destinations are verified before any move, so
+    // a rejection leaves the working artifacts untouched (no half-finalized
+    // state). With a provenance DB, an existing destination must be a jack
+    // artifact of this disc — an unrelated file at a colliding name is a hard
+    // error rather than a silent replace. Without a DB, ownership cannot be
+    // verified, so overwrite is allowed.
+    if db.is_some() {
+        for dst_rel in [&rel, &wav_rel] {
+            let dst = workdir.join(dst_rel);
+            if dst.exists() && !destination_is_owned(db, disc_id, dst_rel).await {
+                return Err(PipelineError::DestinationNotOwned {
+                    track: item.number,
+                    path: dst_rel.clone(),
+                });
+            }
+        }
+    }
+
     // ensure the destination subdirectory exists (idempotent; a no-op for a
     // flat layout where the parent is the workdir itself)
     if let Some(parent) = workdir.join(&rel).parent() {
@@ -1607,9 +1782,9 @@ async fn finalize_track(
     let mut renamed = false;
 
     // Rename the encoded file (if it exists) to the templated relative path.
-    // The rename overwrites any existing destination (a re-rip replaces the
-    // previous run's file at the templated path), so no orphan working-named
-    // file is left behind.
+    // The rename overwrites any existing destination that passed the
+    // ownership pre-check (a re-rip replaces the previous run's file at the
+    // templated path), so no orphan working-named file is left behind.
     let encoded_src = item.encoded_path(workdir, spec.ext);
     let mut target = encoded_src.clone();
     if encoded_src.exists() && rel != working_rel {
@@ -1625,10 +1800,16 @@ async fn finalize_track(
     }
 
     // Rename the WAV too when it exists as an artifact (keep_wavs / only_dae).
+    // Errors surface like the encoded-file rename (never swallowed).
     let wav_src = item.wav_path(workdir);
     let wav_dst = workdir.join(&wav_rel);
     if wav_src.exists() && wav_rel != format!("{}.wav", item.name) {
-        let _ = tokio::fs::rename(&wav_src, &wav_dst).await;
+        tokio::fs::rename(&wav_src, &wav_dst)
+            .await
+            .map_err(|e| PipelineError::Io {
+                path: wav_dst.clone(),
+                source: e,
+            })?;
         renamed = true;
     }
 
@@ -1655,14 +1836,19 @@ async fn finalize_track(
 }
 
 /// OTF stage (device mode): pipe the ripper's stdout into the encoder's
-/// stdin, so no intermediate WAV is written.
+/// stdin, so no intermediate WAV is written. The encoder writes into a
+/// unique temp file, which is validated and then published atomically.
 async fn do_otf(
     item: &TodoItem,
     spec: &EncoderSpec,
     opts: &Options,
     workdir: &Path,
     meta: &TrackMeta,
+    fs_failure: FsFailure,
 ) -> Result<(), PipelineError> {
+    let ext = spec.ext.trim_start_matches('.');
+    // encode into a unique temp file (write-then-publish)
+    let temp_out = crate::fsafety::temp_path(workdir, &format!("{}.{}", item.name, ext));
     let rip_args = apply_nice(rip_command(opts, item, workdir, true), opts.nice);
     let enc_template = if opts.vbr {
         spec.vbr_otf_cmd
@@ -1670,7 +1856,7 @@ async fn do_otf(
         spec.otf_cmd
     };
     let enc_args = apply_nice(
-        build_command(enc_template, item, spec, opts, meta, workdir, true),
+        build_command(enc_template, item, spec, opts, meta, workdir, true, &temp_out),
         opts.nice,
     );
 
@@ -1714,6 +1900,7 @@ async fn do_otf(
         .map_err(|e| PipelineError::Join(e.to_string()))?;
     copier.await.ok();
     if !rip_status.success() {
+        let _ = crate::fsafety::remove(&temp_out);
         return Err(PipelineError::RipperFailed {
             track: item.number,
             status: rip_status.to_string(),
@@ -1724,19 +1911,20 @@ async fn do_otf(
         .await
         .map_err(|e| PipelineError::Join(e.to_string()))?;
     if !enc_out.status.success() {
+        let _ = crate::fsafety::remove(&temp_out);
         return Err(PipelineError::EncoderFailed {
             track: item.number,
             status: enc_out.status.to_string(),
         });
     }
-    let out = item.encoded_path(workdir, spec.ext);
-    if !todo::is_encoded_complete(&out) {
-        return Err(PipelineError::EncoderFailed {
-            track: item.number,
-            status: "output missing or empty".to_string(),
-        });
-    }
-    Ok(())
+    // validate + publish atomically (temp -> working name)
+    publish_encoded(
+        &temp_out,
+        &item.encoded_path(workdir, spec.ext),
+        ext,
+        item.number,
+        fs_failure,
+    )
 }
 
 /// Run a command (argv[0] = program) capturing stdout/stderr; error on a
@@ -1798,6 +1986,7 @@ mod tests {
         let spec = encoder_spec("oggenc").unwrap();
         let item = item(3);
         let meta = TrackMeta::default();
+        let out = Path::new("/w/track_03.ogg").to_path_buf();
         let args = build_command(
             spec.vbr_cmd,
             &item,
@@ -1806,6 +1995,7 @@ mod tests {
             &meta,
             Path::new("/w"),
             false,
+            &out,
         );
         // "oggenc -o %o -q %q %i"
         assert_eq!(args[0], "oggenc");
@@ -1824,6 +2014,7 @@ mod tests {
             &meta,
             Path::new("/w"),
             true,
+            &out,
         );
         assert!(args.contains(&"-".to_string()));
     }
@@ -1833,6 +2024,7 @@ mod tests {
         let mut opts = Options::default();
         opts.vbr = false;
         let spec = encoder_spec("fdkaac").unwrap();
+        let out = Path::new("/w/track_01.m4a").to_path_buf();
         let args = build_command(
             spec.cbr_cmd,
             &item(1),
@@ -1841,6 +2033,7 @@ mod tests {
             &TrackMeta::default(),
             Path::new("/w"),
             false,
+            &out,
         );
         // bitrate 160 substituted for %r
         assert!(args.contains(&"160".to_string()));
@@ -1862,6 +2055,7 @@ mod tests {
             &meta,
             Path::new("/w"),
             false,
+            &Path::new("/w/track_02.ogg").to_path_buf(),
         );
         assert_eq!(args[1], "Song");
         assert_eq!(args[2], "Artist");
@@ -2319,6 +2513,421 @@ mod tests {
                 t.number
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- Slice 2: atomic publish, WAV cleanup, ownership pre-check ----
+
+    /// An exclusively-named temp dir (pid + nanos + counter) so destructive
+    /// tests never stomp on each other or on stale state.
+    fn temp_workdir(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "jackrs-{tag}-{}-{nanos}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A minimal image-mode TOC: one audio track per `(start, length)` pair,
+    /// numbered 1..=n.
+    fn test_toc(tracks: &[(u64, u64)]) -> Toc {
+        let entries: Vec<TocEntry> = tracks
+            .iter()
+            .enumerate()
+            .map(|(i, &(start, length))| TocEntry {
+                number: (i + 1) as u32,
+                track_type: TrackType::Audio,
+                copy: true,
+                preemphasis: false,
+                channels: 2,
+                media: Media::Image,
+                image_name: Some("data.bin".into()),
+                image_offset: start,
+                start,
+                length,
+                pregap: 0,
+                mcn: None,
+                isrc: None,
+                cdtext: CdText::default(),
+            })
+            .collect();
+        let end_pos = tracks
+            .iter()
+            .map(|&(start, length)| start + length)
+            .max()
+            .unwrap_or(0);
+        Toc {
+            entries,
+            end_pos,
+            cdtext: CdText::default(),
+        }
+    }
+
+    /// A deterministic raw-CDDA image of `blocks` 2352-byte blocks.
+    fn write_test_image(dir: &Path, blocks: u64) {
+        let raw: Vec<u8> = (0..blocks * 2352).map(|i| ((i * 37) % 256) as u8).collect();
+        std::fs::write(dir.join("data.bin"), raw).unwrap();
+    }
+
+    /// Image-mode, only_dae options rooted at `dir` (no encoder binary needed).
+    fn test_opts(dir: &Path) -> Options {
+        let mut opts = Options::default();
+        opts.encoder_name = "flac".into();
+        opts.only_dae = true;
+        opts.from_image = Some(Some(dir.join("data.bin")));
+        opts.workdir = dir.to_path_buf();
+        opts
+    }
+
+    /// Every `*.wav` under `dir` (recursive), sorted.
+    fn find_wavs(dir: &Path) -> Vec<PathBuf> {
+        let mut wavs = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            if let Ok(rd) = std::fs::read_dir(&d) {
+                for e in rd.filter_map(|e| e.ok()) {
+                    let p = e.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if p.extension().map_or(false, |x| x == "wav") {
+                        wavs.push(p);
+                    }
+                }
+            }
+        }
+        wavs.sort();
+        wavs
+    }
+
+    #[test]
+    fn publish_encoded_publishes_valid_temp() {
+        // happy path: a valid temp encoded file is atomically published to the
+        // final path; the temp file is consumed by the rename.
+        let dir = temp_workdir("publish-ok");
+        let temp = crate::fsafety::temp_path(&dir, "track_01.flac");
+        std::fs::write(&temp, b"fLaC\x00\x00\x00\x22").unwrap();
+        let final_out = dir.join("track_01.flac");
+        publish_encoded(&temp, &final_out, "flac", 1, FsFailure::None).unwrap();
+        assert!(final_out.is_file(), "published to the final path");
+        assert_eq!(
+            std::fs::read(&final_out).unwrap(),
+            b"fLaC\x00\x00\x00\x22"
+        );
+        assert!(!temp.exists(), "temp file consumed by the rename");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn publish_encoded_diskfull_leaves_final_untouched() {
+        // disk-full injected at publish: the final path keeps its prior valid
+        // content (the sentinel is not clobbered) and the temp is cleaned up.
+        let dir = temp_workdir("publish-diskfull");
+        let final_out = dir.join("track_01.flac");
+        std::fs::write(&final_out, b"fLaC-SENTINEL").unwrap();
+        let temp = crate::fsafety::temp_path(&dir, "track_01.flac");
+        std::fs::write(&temp, b"fLaC-new-content").unwrap();
+        let err =
+            publish_encoded(&temp, &final_out, "flac", 1, FsFailure::EncodePublish).unwrap_err();
+        assert!(
+            matches!(err, PipelineError::Io { .. }),
+            "disk-full surfaces as an Io error"
+        );
+        assert_eq!(
+            std::fs::read(&final_out).unwrap(),
+            b"fLaC-SENTINEL",
+            "the sentinel is untouched (publish did not happen)"
+        );
+        assert!(!temp.exists(), "temp cleaned up after the injected failure");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn publish_encoded_invalid_temp_does_not_replace_valid() {
+        // #6: a failed / partial encode (no format magic) cannot replace a
+        // valid FLAC at the final path; the invalid temp is removed and the
+        // valid final file is left untouched.
+        let dir = temp_workdir("publish-invalid");
+        let final_out = dir.join("track_01.flac");
+        std::fs::write(&final_out, b"fLaC-VALID").unwrap();
+        let temp = crate::fsafety::temp_path(&dir, "track_01.flac");
+        std::fs::write(&temp, b"junk-no-magic").unwrap();
+        let err = publish_encoded(&temp, &final_out, "flac", 1, FsFailure::None).unwrap_err();
+        assert!(
+            matches!(err, PipelineError::EncoderFailed { track: 1, .. }),
+            "invalid output surfaces as an encoder failure"
+        );
+        assert_eq!(
+            std::fs::read(&final_out).unwrap(),
+            b"fLaC-VALID",
+            "the valid FLAC is not replaced"
+        );
+        assert!(!temp.exists(), "the invalid temp is removed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cleanup_wav_removes_on_success() {
+        // after a successful encode the WAV is removed (keep_wavs unset).
+        let dir = temp_workdir("cleanup-ok");
+        let wav = dir.join("track_01.wav");
+        std::fs::write(&wav, b"RIFF\x00\x00\x00\x00WAVE").unwrap();
+        let opts = Options::default();
+        cleanup_wav(&dir, &wav, &opts, &None, "disc-X", 1, FsFailure::None)
+            .await
+            .unwrap();
+        assert!(!wav.exists(), "WAV removed after cleanup");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cleanup_wav_diskfull_leaves_wav() {
+        // disk-full injected during cleanup: the WAV is left in place and the
+        // error is surfaced (never swallowed).
+        let dir = temp_workdir("cleanup-diskfull");
+        let wav = dir.join("track_01.wav");
+        std::fs::write(&wav, b"RIFF\x00\x00\x00\x00WAVE").unwrap();
+        let opts = Options::default();
+        let err = cleanup_wav(&dir, &wav, &opts, &None, "disc-X", 1, FsFailure::WavCleanup)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, PipelineError::Io { .. }),
+            "the cleanup failure is surfaced"
+        );
+        assert!(wav.exists(), "WAV left in place after the injected failure");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cleanup_wav_keep_wavs_skips() {
+        // keep_wavs set: the WAV is kept (no removal, no error).
+        let dir = temp_workdir("cleanup-keep");
+        let wav = dir.join("track_01.wav");
+        std::fs::write(&wav, b"RIFF\x00\x00\x00\x00WAVE").unwrap();
+        let mut opts = Options::default();
+        opts.keep_wavs = true;
+        cleanup_wav(&dir, &wav, &opts, &None, "disc-X", 1, FsFailure::None)
+            .await
+            .unwrap();
+        assert!(wav.exists(), "WAV kept when keep_wavs is set");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn destination_is_owned_is_per_disc() {
+        // #2: ownership is tracked per disc id. Disc A owns the path it
+        // recorded; disc B (a different disc with the same artist/album) does
+        // not — so B's finalize would not silently replace A's file.
+        let dir = temp_workdir("owned-per-disc");
+        let db = Arc::new(Db::open(&dir.join("jack.db")).unwrap());
+        db.record_artifact(&crate::db::ArtifactRecord {
+            disc_id: "disc-A".into(),
+            track_number: 1,
+            artifact: "flac".into(),
+            path: "Shared - Album - 01 - Song.flac".into(),
+            checksum: None,
+            encoder: None,
+            settings: None,
+            selected: None,
+            parent_path: None,
+        })
+        .unwrap();
+        let db_opt = Some(db);
+        assert!(
+            destination_is_owned(&db_opt, "disc-A", "Shared - Album - 01 - Song.flac").await,
+            "disc A owns the path it recorded"
+        );
+        assert!(
+            !destination_is_owned(&db_opt, "disc-B", "Shared - Album - 01 - Song.flac").await,
+            "disc B does not own disc A's path"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn destination_is_owned_no_db_allows() {
+        // without a DB, ownership cannot be verified, so the destination is
+        // treated as owned (overwrite allowed).
+        assert!(destination_is_owned(&None, "disc-A", "anything.flac").await);
+    }
+
+    #[tokio::test]
+    async fn finalize_rejects_unowned_destination() {
+        // the finalize ownership pre-check: an existing destination that is
+        // *not* a jack artifact of this disc is a hard error (no silent
+        // replace), and the check happens before any move — the working
+        // artifact and the unrelated file are both left untouched.
+        let dir = temp_workdir("finalize-unowned");
+        let db = Arc::new(Db::open(&dir.join("jack.db")).unwrap());
+        let opts = Options::default();
+        // the working artifact (what the encode produced)
+        let item = TodoItem::new(1);
+        let working = item.encoded_path(&dir, ".flac");
+        std::fs::write(&working, b"fLaC-WORKING").unwrap();
+        // an unrelated file at the templated destination (not recorded in the
+        // DB for this disc)
+        let meta = TrackMeta {
+            artist: "Artist".into(),
+            album: "Album".into(),
+            title: "Song".into(),
+            ..Default::default()
+        };
+        // replicate finalize's rule resolution (artifacts_with_tracks default)
+        let mut rules = opts.naming_rules();
+        if opts.artifacts_with_tracks {
+            rules.dir_template = String::new();
+        }
+        let rel = naming::track_rel_path(&rules, &meta, 1, "flac");
+        let dst = dir.join(&rel);
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&dst, b"UNRELATED-FILE").unwrap();
+        // finalize with a DB that has no artifact at `rel` for this disc
+        let spec = encoder_spec("flac").unwrap();
+        let progress = dir.join("jack.progress");
+        let err = finalize_track(
+            &item,
+            &spec,
+            &opts,
+            &dir,
+            &meta,
+            1,
+            None,
+            &progress,
+            &Some(db),
+            "disc-X",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, PipelineError::DestinationNotOwned { track: 1, .. }),
+            "an unowned destination is a hard error"
+        );
+        // nothing moved: both the working artifact and the unrelated file keep
+        // their content
+        assert_eq!(std::fs::read(&working).unwrap(), b"fLaC-WORKING");
+        assert_eq!(std::fs::read(&dst).unwrap(), b"UNRELATED-FILE");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn two_discs_same_artist_album_coexist() {
+        // #2: two different discs with identical artist and album names do not
+        // overwrite each other. Both finalize into the same (flat) workdir, but
+        // their distinct track titles give distinct paths, so all four WAVs
+        // coexist.
+        let dir = temp_workdir("two-discs");
+        let db = Arc::new(Db::open(&dir.join("jack.db")).unwrap());
+        write_test_image(&dir, 1000);
+        let release = |titles: &[&str]| crate::metadata::Release {
+            artist: "Shared".into(),
+            album: "Album".into(),
+            tracks: titles
+                .iter()
+                .enumerate()
+                .map(|(i, t)| crate::metadata::TrackInfo {
+                    number: (i + 1) as u32,
+                    title: t.to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        // disc A: 2 tracks "Alpha"/"Beta"
+        let toc_a = test_toc(&[(0, 150), (150, 150)]);
+        let opts_a = test_opts(&dir);
+        Pipeline::new(&toc_a, &opts_a, &dir)
+            .with_release(release(&["Alpha", "Beta"]))
+            .with_db(db.clone())
+            .run()
+            .await
+            .unwrap();
+        // disc B: 2 tracks "Gamma"/"Delta" (a different disc id, same
+        // artist/album)
+        let toc_b = test_toc(&[(0, 200), (200, 200)]);
+        let opts_b = test_opts(&dir);
+        Pipeline::new(&toc_b, &opts_b, &dir)
+            .with_release(release(&["Gamma", "Delta"]))
+            .with_db(db.clone())
+            .run()
+            .await
+            .unwrap();
+        // all four WAVs coexist (2 per disc), nothing overwritten
+        let wavs = find_wavs(&dir);
+        assert_eq!(wavs.len(), 4, "both discs' WAVs coexist");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn retry_preserves_completed_tracks() {
+        // #10: a retry after failure preserves successfully completed tracks.
+        // Run the rip (both tracks complete), then simulate a failure that
+        // left one track incomplete (delete its WAV) while marking the other
+        // completed-but-modified; re-running re-rips only the incomplete track
+        // and leaves the completed one (the modification) untouched.
+        let dir = temp_workdir("retry");
+        let toc = test_toc(&[(0, 150), (150, 150)]);
+        write_test_image(&dir, 1000);
+        let opts = test_opts(&dir);
+        let release = || crate::metadata::Release {
+            artist: "Artist".into(),
+            album: "Album".into(),
+            tracks: vec![
+                crate::metadata::TrackInfo {
+                    number: 1,
+                    title: "First".into(),
+                    ..Default::default()
+                },
+                crate::metadata::TrackInfo {
+                    number: 2,
+                    title: "Second".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let db = Arc::new(Db::open(&dir.join("jack.db")).unwrap());
+        Pipeline::new(&toc, &opts, &dir)
+            .with_release(release())
+            .with_db(db.clone())
+            .run()
+            .await
+            .unwrap();
+        // both tracks complete
+        let mut wavs = find_wavs(&dir);
+        assert_eq!(wavs.len(), 2, "both tracks ripped");
+        // mark the completed track modified (append a sentinel; still a valid
+        // size) and the other incomplete (delete it)
+        let preserved = wavs[0].clone();
+        let mut bytes = std::fs::read(&preserved).unwrap();
+        bytes.extend_from_slice(b"SENTINEL-PRESERVED");
+        std::fs::write(&preserved, bytes).unwrap();
+        std::fs::remove_file(&wavs[1]).unwrap();
+        // retry: the incomplete track is re-ripped; the modified completed
+        // track is preserved (not re-ripped)
+        Pipeline::new(&toc, &opts, &dir)
+            .with_release(release())
+            .with_db(db.clone())
+            .run()
+            .await
+            .unwrap();
+        // the modified track keeps its sentinel (proving it was not re-ripped)
+        let after = std::fs::read(&preserved).unwrap();
+        assert!(
+            after.ends_with(b"SENTINEL-PRESERVED"),
+            "the completed track is preserved across the retry"
+        );
+        // both tracks are present again (the deleted one was re-ripped)
+        assert_eq!(find_wavs(&dir).len(), 2, "both tracks present after retry");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

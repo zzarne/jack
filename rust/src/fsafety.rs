@@ -196,6 +196,14 @@ pub fn unique_dir(root: &Path, base: &str) -> Result<PathBuf, FsafetyError> {
     })
 }
 
+/// A unique temporary sibling path for `name` under `dir`: a hidden,
+/// nonce-suffixed file path (`.name.<nonce>.part`). Used by the atomic
+/// write-then-publish pattern — the caller writes to this path, then
+/// publishes (renames) it to its final home. The file is *not* created here.
+pub fn temp_path(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!(".{name}.{}.part", nonce()))
+}
+
 /// Atomically publish `temp` to `dest` by renaming within the same
 /// filesystem. Surfaces errors (never silently ignores); the caller is
 /// responsible for `temp` and `dest` being on the same filesystem so the

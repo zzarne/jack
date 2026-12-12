@@ -215,11 +215,47 @@ pub fn is_wav_complete(path: &Path, pregap: u64, length: u64) -> bool {
         .unwrap_or(false)
 }
 
-/// Resume check: an encoded file exists and is non-empty. (A precise size
-/// sanity check depends on the encoder/bitrate; existence is enough here to
-/// skip re-encoding.)
-pub fn is_encoded_complete(path: &Path) -> bool {
-    path.metadata().map(|m| m.len() > 0).unwrap_or(false)
+/// Resume/validation check: an encoded file exists and looks like a valid
+/// encoded audio file for `ext` — non-empty and carrying the format's magic
+/// header, so a one-byte or header-less file is rejected. Unknown formats fall
+/// back to a non-empty (and at least 4-byte) check.
+pub fn is_encoded_complete(path: &Path, ext: &str) -> bool {
+    let Ok(meta) = path.metadata() else {
+        return false;
+    };
+    // no encoded-audio format is a single digit; require a plausible header
+    if meta.len() < 4 {
+        return false;
+    }
+    let head = read_head(path, 12).unwrap_or_default();
+    match ext.trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "flac" => head.starts_with(b"fLaC"),
+        "ogg" => head.starts_with(b"OggS"),
+        "mp3" => {
+            head.starts_with(b"ID3")
+                || (head.len() >= 2 && head[0] == 0xFF && (head[1] & 0xE0) == 0xE0)
+        }
+        "mp4" | "m4a" | "aac" => head.len() >= 8 && &head[4..8] == b"ftyp",
+        // unknown format: non-empty (and >= 4 bytes) is enough
+        _ => meta.len() > 0,
+    }
+}
+
+/// Read up to the first `n` bytes of a file (for magic-header checks).
+fn read_head(path: &Path, n: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = vec![0u8; n];
+    let mut filled = 0;
+    while filled < n {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(k) => filled += k,
+            Err(_) => return None,
+        }
+    }
+    buf.truncate(filled);
+    Some(buf)
 }
 
 #[cfg(test)]
@@ -339,9 +375,39 @@ mod tests {
         assert!(!is_wav_complete(&wav, 0, 100));
         std::fs::write(&wav, vec![0u8; (44 + 100 * 2352) as usize]).unwrap();
         assert!(is_wav_complete(&wav, 0, 100));
-        assert!(!is_encoded_complete(&dir.join("track_01.flac")));
-        std::fs::write(dir.join("track_01.flac"), b"x").unwrap();
-        assert!(is_encoded_complete(&dir.join("track_01.flac")));
+        // encoded completeness is format-aware: a missing or header-less file
+        // is incomplete, a file carrying the FLAC magic is complete
+        let flac = dir.join("track_01.flac");
+        assert!(!is_encoded_complete(&flac, "flac")); // missing
+        std::fs::write(&flac, b"x").unwrap();
+        assert!(!is_encoded_complete(&flac, "flac")); // one byte: no magic (#7)
+        std::fs::write(&flac, b"fLaC....").unwrap();
+        assert!(is_encoded_complete(&flac, "flac")); // valid FLAC header
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encoded_complete_checks_format_magic() {
+        // checklist #7 family: each format is validated by its magic header,
+        // and a header-less file is rejected regardless of format
+        let dir = std::env::temp_dir().join("jackrs-todo-magic");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("t");
+        // ogg
+        std::fs::write(&p, b"OggS........").unwrap();
+        assert!(is_encoded_complete(&p, "ogg"));
+        // mp3 with an ID3 tag
+        std::fs::write(&p, b"ID3....").unwrap();
+        assert!(is_encoded_complete(&p, "mp3"));
+        // mp4 / m4a / aac: "ftyp" at bytes 4..8
+        std::fs::write(&p, b"....ftyp....").unwrap();
+        assert!(is_encoded_complete(&p, "mp4"));
+        // a header-less file is rejected for every known format
+        std::fs::write(&p, b"junkjunk....").unwrap();
+        for ext in ["flac", "ogg", "mp3", "mp4"] {
+            assert!(!is_encoded_complete(&p, ext), "{ext}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
