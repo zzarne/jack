@@ -28,6 +28,7 @@ use tokio::sync::{Semaphore, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::albumart::AlbumArt;
+use crate::cdda::CddaDrive;
 use crate::cdtime::CDTime;
 use crate::config::{MetadataServer, Options, RipperMode};
 use crate::db::{ArtifactRecord, Db};
@@ -49,6 +50,8 @@ pub enum PipelineError {
         path: PathBuf,
         source: std::io::Error,
     },
+    #[error("CD read failed on '{device}': {message}")]
+    Cdda { device: PathBuf, message: String },
     #[error("image format '{0}' not supported (need .wav, .bin, .raw, .cdr)")]
     BadImage(String),
     #[error("no image file: pass --from-image or a TOC with FILE statements")]
@@ -397,42 +400,59 @@ pub fn wav_from_pcm(pcm: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Read one track from a CD device (block device) into a standard WAV using
-/// the in-process library backend: seek to the track's start block, read its
-/// CDDA sectors (2352 bytes/block, big-endian 16-bit stereo), byte-swap to
-/// little-endian, and write the WAV via [`wav_from_pcm`]. The library
-/// counterpart of the image reader — no external binary.
+/// Read one track from a CD device into a standard WAV using the in-process
+/// libparanoia backend (no external binary): identify + open the drive, then
+/// delegate to [`read_track_to_wav`]. The library counterpart of the image
+/// reader.
 pub fn read_device_track_to_wav(
     device: &Path,
     entry: &TocEntry,
     wav: &Path,
 ) -> Result<u64, PipelineError> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::options()
-        .read(true)
-        .open(device)
-        .map_err(|source| PipelineError::Io {
-            path: device.to_path_buf(),
-            source,
-        })?;
-    // each CDDA block is 2352 bytes of audio (44.1 kHz / 16-bit / stereo for
-    // 1/75 s); seek to the track's start block and read its whole region
-    let pcm_bytes = entry.region_length() * todo::CDDA_BLOCKSIZE;
-    let offset = entry.region_start() * todo::CDDA_BLOCKSIZE;
-    f.seek(SeekFrom::Start(offset))
-        .map_err(|source| PipelineError::Io {
-            path: device.to_path_buf(),
-            source,
-        })?;
-    let mut pcm = vec![0u8; pcm_bytes as usize];
-    f.read_exact(&mut pcm).map_err(|source| PipelineError::Io {
-        path: device.to_path_buf(),
-        source,
+    let device_str = device.to_string_lossy();
+    let mut drive = CddaDrive::identify(&device_str, false).map_err(|e| PipelineError::Cdda {
+        device: device.to_path_buf(),
+        message: e.to_string(),
     })?;
-    // raw CDDA is big-endian; WAV PCM is little-endian → swap
-    for pair in pcm.chunks_exact_mut(2) {
-        pair.swap(0, 1);
-    }
+    drive.open().map_err(|e| PipelineError::Cdda {
+        device: device.to_path_buf(),
+        message: e.to_string(),
+    })?;
+    read_track_to_wav(&mut drive, entry, wav)
+}
+
+/// Read `entry`'s region from an already-opened `drive` with full paranoia
+/// error correction and write it as a standard WAV; returns the PCM byte
+/// count. libparanoia returns samples normalized to the host endianness, so
+/// they serialize directly as little-endian WAV PCM.
+pub fn read_track_to_wav(
+    drive: &mut CddaDrive,
+    entry: &TocEntry,
+    wav: &Path,
+) -> Result<u64, PipelineError> {
+    use crate::cdda::{CddaParanoia, ParanoiaMode};
+
+    let device_path = drive.device().to_path_buf();
+    let cdda_err = |message: String| PipelineError::Cdda {
+        device: device_path.clone(),
+        message,
+    };
+
+    // run full paranoia correction over the track's region
+    // (start block → length blocks)
+    let mut paranoia = CddaParanoia::init(drive).map_err(|e| cdda_err(e.to_string()))?;
+    paranoia.modeset(ParanoiaMode::FULL);
+    let samples = paranoia
+        .read_track(
+            entry.region_start() as i64,
+            entry.region_length() as i64,
+            &mut |_| {},
+        )
+        .map_err(|e| cdda_err(e.to_string()))?;
+
+    // libparanoia hands back host-endian i16 samples; little-endian bytes are
+    // standard WAV PCM.
+    let pcm: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
     let out = wav_from_pcm(&pcm);
     std::fs::write(wav, out).map_err(|source| PipelineError::Io {
         path: wav.to_path_buf(),
@@ -1439,10 +1459,9 @@ async fn do_dae(
                 .map_err(|e| PipelineError::Join(e.to_string()))?;
                 match lib {
                     Ok(_) => Ok(()),
-                    // some drives (virtual / audio-only) reject plain block
-                    // reads and need SCSI/MMC-style reads — fall back to the
-                    // external ripper, which handles those
-                    Err(PipelineError::Io { .. }) => rip_with_binary(opts, item, workdir).await,
+                    // libparanoia could not read the disc in-process — fall
+                    // back to the external ripper (cdparanoia) as a safety net
+                    Err(PipelineError::Cdda { .. }) => rip_with_binary(opts, item, workdir).await,
                     Err(e) => Err(e),
                 }
             }
@@ -1946,7 +1965,12 @@ mod tests {
         std::fs::write(&device, &dev).unwrap();
 
         let wav = dir.join("track.wav");
-        let written = read_device_track_to_wav(&device, &entry, &wav).unwrap();
+        // exercise the read+encode path through libparanoia's file-backed
+        // test interface (no real hardware needed)
+        let mut drive =
+            crate::cdda::CddaDrive::identify_test(&device.to_string_lossy()).unwrap();
+        drive.open().unwrap();
+        let written = read_track_to_wav(&mut drive, &entry, &wav).unwrap();
         assert_eq!(written, region_blocks * 2352);
         let data = std::fs::read(&wav).unwrap();
         assert_eq!(&data[0..4], b"RIFF");

@@ -11,6 +11,8 @@
 //! See README.md for the full design.
 
 pub mod albumart;
+pub mod cdda;
+pub mod cdda_sys;
 pub mod cdtime;
 pub mod config;
 pub mod db;
