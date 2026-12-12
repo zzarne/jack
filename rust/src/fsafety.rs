@@ -1,0 +1,407 @@
+//! Filesystem-safety primitives.
+//!
+//! Centralises jack's filesystem mutations so the safety invariants (see
+//! `SAFETY-RULES.md`) hold in one place: metadata-derived paths stay inside
+//! the authorised workdir, scratch/temp paths are exclusively created,
+//! publishes are atomic, and destructive operations surface their errors
+//! instead of being silently swallowed. The other modules call into this one
+//! rather than touching `std::fs` directly for these operations.
+
+use std::path::{Component, Path, PathBuf};
+
+use thiserror::Error;
+
+/// Errors from filesystem-safety operations.
+#[derive(Debug, Error)]
+pub enum FsafetyError {
+    /// A metadata/template-derived path escaped the authorised root.
+    #[error("path '{path}' escapes the root '{root}'")]
+    Escape { path: PathBuf, root: PathBuf },
+    /// An I/O error on a filesystem mutation.
+    #[error("cannot {op} '{path}': {source}")]
+    Io {
+        op: &'static str,
+        path: PathBuf,
+        source: std::io::Error,
+    },
+}
+
+/// Maximum length (in bytes) of a single path component (the common
+/// 255-byte limit on ext4/btrfs/xfs and most filesystems).
+const MAX_COMPONENT_BYTES: usize = 255;
+
+/// Normalise `s` into a single safe path component, enforcing the structural
+/// invariants a user naming table does not guarantee: no path separators, no
+/// `.`/`..` traversal, no control characters, no leading/trailing dots,
+/// dashes or spaces, and a bounded length. Separators and control characters
+/// fold to `-`; an empty or fully-stripped result falls back to `fallback`.
+///
+/// This is a safety net applied *after* the user's [`crate::naming`]
+/// substitution table, so the user's character choices are preserved and only
+/// the structural hazards are corrected.
+pub fn safe_component(s: &str, fallback: &str) -> String {
+    let mut out = String::with_capacity(s.len().min(MAX_COMPONENT_BYTES + 8));
+    for c in s.chars() {
+        // Path separators and control characters are never safe inside a
+        // single component; fold them to '-' so the rest of the name lives.
+        if c == '/' || c == '\\' || c.is_control() {
+            out.push('-');
+        } else {
+            out.push(c);
+        }
+    }
+    // Trim surrounding whitespace, then strip leading/trailing dots, dashes
+    // and spaces: avoids "." / ".." traversal, hidden or trailing-dot names,
+    // and the dangling '-' a leading separator would leave.
+    let out = out
+        .trim()
+        .trim_start_matches(|c| c == '.' || c == '-' || c == ' ')
+        .trim_end_matches(|c| c == '.' || c == '-' || c == ' ')
+        .trim();
+    if out.is_empty() {
+        return fallback.to_string();
+    }
+    // Enforce the component length limit on a char boundary.
+    let mut end = out.len().min(MAX_COMPONENT_BYTES);
+    while end > 0 && !out.is_char_boundary(end) {
+        end -= 1;
+    }
+    out[..end].to_string()
+}
+
+/// Lexically normalise a path (process `.`/`..` components) without touching
+/// the filesystem. Used as a fallback when canonicalisation is impossible.
+fn normalize(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            Component::Prefix(pre) => out.push(pre.as_os_str()),
+            Component::RootDir => out.push(std::path::MAIN_SEPARATOR_STR),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(c) => out.push(c),
+        }
+    }
+    out
+}
+
+/// Resolve symlinks in the deepest *existing* ancestor of `candidate`, then
+/// re-append the (still non-existent) tail lexically. This lets the
+/// containment check see through symlinked directories without requiring the
+/// whole path to exist yet.
+fn resolve_existing(candidate: &Path) -> PathBuf {
+    let mut existing = candidate.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if existing.exists() {
+            break;
+        }
+        if let Some(name) = existing.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if !existing.pop() {
+            break; // walked off the front without finding an existing ancestor
+        }
+    }
+    let base = existing.canonicalize().unwrap_or(existing);
+    let mut out = base;
+    for name in tail.iter().rev() {
+        out.push(name);
+    }
+    out
+}
+
+/// Resolve `p` to an absolute, symlink-aware path: normalise lexically first
+/// (process `.` / `..` so traversal in the input is accounted for), then
+/// canonicalise existing paths (resolving symlinks and making absolute);
+/// non-existent paths get their deepest existing ancestor canonicalised with
+/// the tail re-appended.
+fn absolute(p: &Path) -> PathBuf {
+    let normalized = normalize(p);
+    if normalized.exists() {
+        normalized.canonicalize().unwrap_or(normalized)
+    } else {
+        resolve_existing(&normalized)
+    }
+}
+
+/// Assert `candidate` stays within `root` (it may equal `root`). Symlinks are
+/// resolved for the existing portion of both paths, so a symlinked directory
+/// that redirects writes outside `root` is rejected rather than followed.
+pub fn assert_contained(root: &Path, candidate: &Path) -> Result<(), FsafetyError> {
+    let root_real = absolute(root);
+    let cand_real = absolute(candidate);
+    if cand_real.starts_with(&root_real) || cand_real == root_real {
+        Ok(())
+    } else {
+        Err(FsafetyError::Escape {
+            path: cand_real,
+            root: root_real,
+        })
+    }
+}
+
+/// A short, unique suffix for exclusive directory creation (time XOR pid,
+/// hex). Collisions are handled by the retry loop in [`unique_dir`].
+fn nonce() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id() as u128;
+    let mixed = (nanos ^ (pid << 32)) & 0x0000_0000_00FF_FFFF;
+    format!("{mixed:06x}")
+}
+
+/// Create a uniquely-named directory under `root`: `root/<base>` if free,
+/// otherwise `root/<base>-<nonce>`, retrying exclusively until one succeeds.
+/// `root` is created if missing. Guarantees the invariant that every rip gets
+/// an exclusively-created scratch directory (no clobbering of a same-named
+/// existing directory).
+pub fn unique_dir(root: &Path, base: &str) -> Result<PathBuf, FsafetyError> {
+    std::fs::create_dir_all(root).map_err(|source| FsafetyError::Io {
+        op: "create_dir_all",
+        path: root.to_path_buf(),
+        source,
+    })?;
+    for attempt in 0..8 {
+        let name = if attempt == 0 {
+            base.to_string()
+        } else {
+            format!("{}-{}", base, nonce())
+        };
+        let path = root.join(name);
+        match std::fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(FsafetyError::Io {
+                    op: "create_dir",
+                    path,
+                    source: e,
+                })
+            }
+        }
+    }
+    Err(FsafetyError::Io {
+        op: "create_dir",
+        path: root.to_path_buf(),
+        source: std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not create a unique directory after 8 attempts",
+        ),
+    })
+}
+
+/// Atomically publish `temp` to `dest` by renaming within the same
+/// filesystem. Surfaces errors (never silently ignores); the caller is
+/// responsible for `temp` and `dest` being on the same filesystem so the
+/// rename is atomic.
+pub fn publish(temp: &Path, dest: &Path) -> Result<(), FsafetyError> {
+    std::fs::rename(temp, dest).map_err(|source| FsafetyError::Io {
+        op: "rename",
+        path: dest.to_path_buf(),
+        source,
+    })
+}
+
+/// Remove a file, symlink, or empty directory at `path`, surfacing real errors
+/// (never silently swallowing them). Idempotent: a missing path is success.
+/// Symlinks are removed as links (their targets are untouched). A non-empty
+/// directory is *not* recursively deleted — the caller decides how to handle
+/// one (merge or replace) so unrelated contents are never lost by surprise.
+pub fn remove(path: &Path) -> Result<(), FsafetyError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            let result = if meta.file_type().is_dir() {
+                std::fs::remove_dir(path)
+            } else {
+                std::fs::remove_file(path)
+            };
+            result.map_err(|source| FsafetyError::Io {
+                op: "remove",
+                path: path.to_path_buf(),
+                source,
+            })
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(FsafetyError::Io {
+            op: "remove",
+            path: path.to_path_buf(),
+            source: e,
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_home(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("jackrs-fsafety-{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn safe_component_folds_separators_and_traversal() {
+        assert_eq!(safe_component("Front 242", "album"), "Front 242");
+        assert_eq!(safe_component("a/b", "album"), "a-b");
+        assert_eq!(safe_component("a\\b", "album"), "a-b");
+        // ".." and "." collapse to the fallback
+        assert_eq!(safe_component("..", "album"), "album");
+        assert_eq!(safe_component(".", "album"), "album");
+        assert_eq!(safe_component("", "album"), "album");
+        // leading separator folds, then the dangling dash is trimmed
+        assert_eq!(safe_component("/abs/path", "album"), "abs-path");
+        // surrounding whitespace trimmed
+        assert_eq!(safe_component("  spaced  ", "album"), "spaced");
+        // control characters fold to '-'
+        assert_eq!(safe_component("a\u{1}b", "album"), "a-b");
+    }
+
+    #[test]
+    fn safe_component_bounds_length_on_char_boundary() {
+        // 300 ASCII chars -> truncated to 255 bytes
+        let long = "x".repeat(300);
+        let got = safe_component(&long, "album");
+        assert_eq!(got.len(), 255);
+        // a multi-byte char is not cut in half
+        let wide = "é".repeat(200); // 2 bytes each -> 400 bytes
+        let got = safe_component(&wide, "album");
+        assert!(got.len() <= 255);
+        assert!(got.chars().all(|c| c == 'é'));
+    }
+
+    #[test]
+    fn safe_component_preserves_internal_structure() {
+        // internal dashes/spaces/dots are kept; only structural hazards fixed
+        assert_eq!(safe_component("AC-DC", "album"), "AC-DC");
+        assert_eq!(safe_component("Album (Deluxe)", "album"), "Album (Deluxe)");
+        assert_eq!(safe_component("a..b", "album"), "a..b"); // not traversal
+    }
+
+    #[test]
+    fn assert_contained_accepts_inside() {
+        let home = temp_home("contained");
+        assert!(assert_contained(&home, &home.join("Album")).is_ok());
+        assert!(assert_contained(&home, &home.join("Album").join("Disc 1")).is_ok());
+        assert!(assert_contained(&home, &home).is_ok()); // equal is allowed
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn assert_contained_rejects_escape() {
+        let home = temp_home("escape");
+        // ".." traversal beyond the root
+        let escape = home.join("Album").join("..").join("..").join("elsewhere");
+        assert!(assert_contained(&home, &escape).is_err());
+        // a plain sibling outside the root
+        let sibling = PathBuf::from("/tmp/jackrs-fsafety-escape-outside");
+        assert!(assert_contained(&home, &sibling).is_err());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn assert_contained_sees_through_symlink() {
+        let home = temp_home("symlink");
+        let outside = temp_home("symlink-outside");
+        // home/Album -> outside (a symlinked album dir)
+        std::fs::create_dir_all(home.join("sub")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, home.join("Album")).unwrap();
+        // The symlink resolves outside the root -> rejected.
+        assert!(assert_contained(&home, &home.join("Album")).is_err());
+        // A real (non-symlink) subdirectory is fine.
+        assert!(assert_contained(&home, &home.join("sub")).is_ok());
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn unique_dir_creates_base_then_nonce_on_collision() {
+        let home = temp_home("uniq");
+        let a = unique_dir(&home, "jack-abc").unwrap();
+        assert_eq!(a, home.join("jack-abc"));
+        // second call with the same base collides -> a nonce-suffixed sibling
+        let b = unique_dir(&home, "jack-abc").unwrap();
+        assert_ne!(b, a);
+        assert_eq!(b.parent(), Some(home.as_path()));
+        assert!(b
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("jack-abc-"));
+        assert!(a.is_dir() && b.is_dir());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn unique_dir_creates_missing_root() {
+        let home = temp_home("uniq-root");
+        let root = home.join("deep").join("root"); // does not exist yet
+        let dir = unique_dir(&root, "jack-xyz").unwrap();
+        assert_eq!(dir, root.join("jack-xyz"));
+        assert!(dir.is_dir());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn publish_renames_atomically() {
+        let home = temp_home("publish");
+        let temp = home.join("track.flac.part");
+        let dest = home.join("track.flac");
+        std::fs::write(&temp, b"audio").unwrap();
+        publish(&temp, &dest).unwrap();
+        assert!(dest.is_file());
+        assert!(!temp.exists());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"audio");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn remove_handles_files_dirs_symlinks_and_missing() {
+        let home = temp_home("remove");
+        // file
+        let f = home.join("f.txt");
+        std::fs::write(&f, b"x").unwrap();
+        remove(&f).unwrap();
+        assert!(!f.exists());
+        // idempotent on missing
+        remove(&f).unwrap();
+        // empty dir
+        let d = home.join("d");
+        std::fs::create_dir(&d).unwrap();
+        remove(&d).unwrap();
+        assert!(!d.exists());
+        // symlink is removed as a link, target untouched
+        let target = home.join("target.txt");
+        std::fs::write(&target, b"keep").unwrap();
+        #[cfg(unix)]
+        {
+            let link = home.join("link.txt");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            remove(&link).unwrap();
+            assert!(!link.exists());
+            assert!(target.exists()); // target survived
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn remove_surfaces_nonempty_dir() {
+        let home = temp_home("remove-nonempty");
+        let d = home.join("full");
+        std::fs::create_dir(&d).unwrap();
+        std::fs::write(d.join("inner.txt"), b"x").unwrap();
+        // remove() does not recurse: a non-empty dir is left in place and the
+        // caller decides how to handle it.
+        assert!(remove(&d).is_err());
+        assert!(d.join("inner.txt").exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}

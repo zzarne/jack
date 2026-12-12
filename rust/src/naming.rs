@@ -241,10 +241,14 @@ pub fn file_stem(template: &str, meta: &TrackMeta, number: u32, rules: &NamingRu
         &track_stem(template, meta, number, &rules.append_year),
         rules,
     );
-    if stem.chars().all(|c| !c.is_alphanumeric()) {
+    // Structural safety net: a safe single file-name component (folds
+    // separators/control chars, handles "." / ".." traversal, bounded length).
+    // The fallback preserves the working-name convention.
+    let safe = crate::fsafety::safe_component(&stem, &format!("track_{number:02}"));
+    if safe.chars().all(|c| !c.is_alphanumeric()) {
         format!("track_{number:02}")
     } else {
-        stem
+        safe
     }
 }
 
@@ -284,6 +288,12 @@ pub fn dir_parts(
             }
         }
     }
+    // Structural safety net: each component must be a safe single path
+    // element (no separators, no "." / ".." traversal, bounded length), so
+    // metadata cannot steer the album directory outside the workdir.
+    parts
+        .iter_mut()
+        .for_each(|p| *p = crate::fsafety::safe_component(p, "album"));
     parts
 }
 
@@ -306,6 +316,27 @@ pub fn track_rel_path(rules: &NamingRules, meta: &TrackMeta, number: u32, ext: &
     path.push('.');
     path.push_str(ext);
     path
+}
+
+/// Detect name collisions: two tracks rendering to the same destination path
+/// would silently overwrite one another, so the caller should surface an error.
+/// Returns the first colliding pair — the two track numbers plus the shared
+/// relative path — or `None` when every track maps to a distinct path. The
+/// extension is the encoded file's (the WAV shares the same directory + stem,
+/// so a stem collision is detected regardless of extension).
+pub fn find_name_collision(
+    rules: &NamingRules,
+    tracks: &[(u32, TrackMeta)],
+    ext: &str,
+) -> Option<(u32, u32, String)> {
+    let mut seen: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    for &(number, ref meta) in tracks {
+        let rel = track_rel_path(rules, meta, number, ext);
+        if let Some(prev) = seen.insert(rel.clone(), number) {
+            return Some((prev, number, rel));
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -531,10 +562,11 @@ mod tests {
             year: String::new(),
             ..Default::default()
         };
-        // "/" and ":" become "-", "?" becomes "-", trimmed
+        // "/" and ":" become "-", "?" becomes "-", and the trailing dash a
+        // replaced character leaves is trimmed by the structural safety net
         assert_eq!(
             file_stem("%a - %l - %n - %t", &m, 2, &NamingRules::default()),
-            "AC-DC - Rock- Best - 02 - Song-"
+            "AC-DC - Rock- Best - 02 - Song"
         );
     }
 
@@ -697,5 +729,68 @@ mod tests {
         };
         let rel = track_rel_path(&rules, &m, 2, "flac");
         assert_eq!(rel, "track_02.flac");
+    }
+
+    #[test]
+    fn dir_parts_traversal_metadata_stays_inside() {
+        // Metadata containing ".." or path separators must not escape the
+        // workdir: every component is normalised into a safe single path
+        // element (no traversal levels, no separators, no empties).
+        let m = TrackMeta {
+            artist: "Artist..Name".into(), // internal dots are fine
+            album: "../Album".into(),      // a leading ".." must not leak
+            ..Default::default()
+        };
+        let parts = dir_parts("%a/%l", &m, 1, &NamingRules::default());
+        assert!(parts
+            .iter()
+            .all(|p| p != ".." && p != "." && !p.contains('/') && !p.is_empty()));
+        // the leading ".." and the folded separator normalise to clean names
+        assert_eq!(
+            parts,
+            vec!["Artist..Name".to_string(), "Album".to_string()]
+        );
+    }
+
+    #[test]
+    fn find_name_collision_detects_duplicate_paths() {
+        // a title-only template makes identical titles collide
+        let rules = NamingRules {
+            rename_fmt: "%t".into(),
+            dir_template: String::new(),
+            ..NamingRules::default()
+        };
+        let same = || TrackMeta {
+            title: "Same Title".into(),
+            ..Default::default()
+        };
+        let tracks = vec![(1, same()), (2, same())];
+        assert_eq!(
+            find_name_collision(&rules, &tracks, "flac"),
+            Some((1, 2, "Same Title.flac".to_string()))
+        );
+    }
+
+    #[test]
+    fn find_name_collision_none_when_distinct() {
+        // distinct track numbers + titles map to distinct paths
+        let rules = NamingRules::default();
+        let tracks = vec![
+            (
+                1,
+                TrackMeta {
+                    title: "Song A".into(),
+                    ..Default::default()
+                },
+            ),
+            (
+                2,
+                TrackMeta {
+                    title: "Song B".into(),
+                    ..Default::default()
+                },
+            ),
+        ];
+        assert!(find_name_collision(&rules, &tracks, "flac").is_none());
     }
 }

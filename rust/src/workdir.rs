@@ -29,6 +29,8 @@ pub enum WorkdirError {
         path: PathBuf,
         source: std::io::Error,
     },
+    #[error("filesystem safety: {0}")]
+    Fsafety(#[from] crate::fsafety::FsafetyError),
 }
 
 fn describe(paths: &[PathBuf]) -> String {
@@ -123,14 +125,18 @@ fn create(toc: &Toc, opts: &Options) -> Result<Workdir, WorkdirError> {
     let base = &opts.workdir;
     let path = if opts.create_dirs {
         let id = discid::from_toc(toc).musicbrainz;
-        base.join(format!("jack-{id}"))
+        // Exclusively-created unique scratch dir (a nonce is appended on
+        // collision) so concurrent / re-rips of the same disc cannot clobber
+        // each other. `unique_dir` also creates `base` if missing.
+        crate::fsafety::unique_dir(base, &format!("jack-{id}"))?
     } else {
+        // use the workdir itself as the album dir: create it if missing
+        std::fs::create_dir_all(base).map_err(|source| WorkdirError::Io {
+            path: base.clone(),
+            source,
+        })?;
         base.clone()
     };
-    std::fs::create_dir_all(&path).map_err(|source| WorkdirError::Io {
-        path: path.clone(),
-        source,
-    })?;
     let toc_path = path.join(TOC_FILE);
     if !toc_path.exists() {
         std::fs::write(&toc_path, toc.to_cdrdao()).map_err(|source| WorkdirError::Io {
@@ -181,6 +187,9 @@ pub fn rename_to_template(
         // would be nonsensical)
         return Ok(scratch.to_path_buf());
     }
+    // The metadata-derived target must stay inside the workdir root (no
+    // ".." escape, no symlink redirection outside it).
+    crate::fsafety::assert_contained(root, &target)?;
     let io = |path: PathBuf, source: std::io::Error| WorkdirError::Io { path, source };
     if !target.exists() {
         if let Some(parent) = target.parent() {
@@ -188,23 +197,52 @@ pub fn rename_to_template(
         }
         std::fs::rename(scratch, &target).map_err(|source| io(target.clone(), source))?;
     } else {
-        // merge the scratch entries into the existing target
+        // Merge the scratch entries into the existing target, preserving
+        // unrelated entries; a same-named directory collision merges
+        // recursively rather than being deleted wholesale. Errors surface.
         std::fs::create_dir_all(&target).map_err(|source| io(target.clone(), source))?;
         let entries =
             std::fs::read_dir(scratch).map_err(|source| io(scratch.to_path_buf(), source))?;
         for entry in entries {
             let entry = entry.map_err(|source| io(scratch.to_path_buf(), source))?;
-            let dest = target.join(entry.file_name());
-            if dest.is_dir() {
-                let _ = std::fs::remove_dir_all(&dest);
-            } else if dest.exists() {
-                let _ = std::fs::remove_file(&dest);
-            }
-            std::fs::rename(entry.path(), &dest).map_err(|source| io(dest.clone(), source))?;
+            merge_entry(&entry.path(), &target.join(entry.file_name()))?;
         }
-        let _ = std::fs::remove_dir(scratch);
+        // remove the now-empty scratch dir, surfacing errors
+        crate::fsafety::remove(scratch)?;
     }
     Ok(target)
+}
+
+/// Merge a scratch entry into the album directory, preserving unrelated
+/// entries: a missing destination is a plain rename; two directories merge
+/// recursively; any other collision replaces the destination (the re-rip
+/// "newest wins" rule). Errors surface, never get swallowed.
+fn merge_entry(src: &Path, dest: &Path) -> Result<(), WorkdirError> {
+    let io = |path: PathBuf, source: std::io::Error| WorkdirError::Io { path, source };
+    if !dest.exists() {
+        return std::fs::rename(src, dest).map_err(|source| io(dest.to_path_buf(), source));
+    }
+    if src.is_dir() && dest.is_dir() {
+        // merge recursively: move src's entries into dest (preserving
+        // unrelated dest entries), then remove the now-empty src dir
+        let entries = std::fs::read_dir(src).map_err(|source| io(src.to_path_buf(), source))?;
+        for entry in entries {
+            let entry = entry.map_err(|source| io(src.to_path_buf(), source))?;
+            merge_entry(&entry.path(), &dest.join(entry.file_name()))?;
+        }
+        crate::fsafety::remove(src)?;
+        Ok(())
+    } else {
+        // file or type-mismatch collision: replace dest with src. A non-empty
+        // directory destination is removed recursively (it is being replaced);
+        // any other destination is removed as a single entry.
+        if dest.is_dir() {
+            std::fs::remove_dir_all(dest).map_err(|source| io(dest.to_path_buf(), source))?;
+        } else {
+            crate::fsafety::remove(dest)?;
+        }
+        std::fs::rename(src, dest).map_err(|source| io(dest.to_path_buf(), source))
+    }
 }
 
 #[cfg(test)]
@@ -430,5 +468,63 @@ mod tests {
         assert!(target.join(TOC_FILE).is_file()); // moved in
         assert!(!scratch.exists());
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn rename_to_template_merges_directories_recursively() {
+        // checklist #1: an existing album directory with unrelated files
+        // survives a naming collision — a same-named subdirectory merges
+        // (unrelated sub-entries kept, new ones added) instead of being
+        // deleted wholesale
+        let home = temp_home("renametpl-merge-dir");
+        let root = home.join("lib");
+        let scratch = root.join("jack-scratch");
+        std::fs::create_dir_all(scratch.join("sub")).unwrap();
+        std::fs::write(scratch.join("sub").join("new.txt"), "new").unwrap();
+        std::fs::write(scratch.join(TOC_FILE), "toc").unwrap();
+        // a pre-existing target with a "sub" dir holding unrelated content
+        let target = root.join("Front 242").join("Headhunter 2000");
+        std::fs::create_dir_all(target.join("sub")).unwrap();
+        std::fs::write(target.join("sub").join("old.txt"), "old").unwrap();
+        let release = crate::metadata::Release {
+            artist: "Front 242".into(),
+            album: "Headhunter 2000".into(),
+            ..Default::default()
+        };
+        let opts = Options::default();
+        let got = rename_to_template(&root, &scratch, &opts, &release).unwrap();
+        assert_eq!(got, target);
+        // unrelated sub-entry kept, new sub-entry merged in
+        assert!(target.join("sub").join("old.txt").is_file());
+        assert!(target.join("sub").join("new.txt").is_file());
+        assert!(target.join(TOC_FILE).is_file());
+        assert!(!scratch.exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn rename_to_template_rejects_symlink_escape() {
+        // checklist #4: a symlinked album directory that redirects writes
+        // outside the workdir is rejected by the containment check
+        let home = temp_home("renametpl-symlink");
+        let root = home.join("lib");
+        std::fs::create_dir_all(&root).unwrap();
+        let outside = temp_home("renametpl-symlink-outside");
+        // root/Artist is a symlink pointing outside the workdir root
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, root.join("Artist")).unwrap();
+        let scratch = root.join("jack-scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let release = crate::metadata::Release {
+            artist: "Artist".into(),
+            album: "Album".into(),
+            ..Default::default()
+        };
+        let opts = Options::default();
+        // target = root/Artist/Album resolves through the symlink to outside
+        // the root, so the containment check rejects it
+        assert!(rename_to_template(&root, &scratch, &opts, &release).is_err());
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

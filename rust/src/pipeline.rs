@@ -66,6 +66,12 @@ pub enum PipelineError {
     Join(String),
     #[error("tagging error: {0}")]
     Tag(String),
+    #[error("tracks {track} and {other} render to the same name '{path}'")]
+    NameCollision {
+        track: u32,
+        other: u32,
+        path: String,
+    },
     #[error("aborted")]
     Aborted,
 }
@@ -862,6 +868,33 @@ impl<'a> Pipeline<'a> {
         // the MusicBrainz disc id the metadata is queried with; tagged as
         // MUSICBRAINZ_DISCID on every file
         let disc_id = discid::from_toc(self.toc).musicbrainz;
+        // Detect name collisions before ripping: two tracks that render to
+        // the same destination path would silently overwrite one another, so
+        // surface an error rather than losing a track.
+        {
+            let ext = spec.ext.trim_start_matches('.');
+            let mut rules = self.opts.naming_rules();
+            if self.opts.artifacts_with_tracks {
+                // the album dir carries the template: tracks are placed flat
+                rules.dir_template = String::new();
+            }
+            let tracks: Vec<(u32, TrackMeta)> = items
+                .iter()
+                .map(|item| {
+                    (
+                        item.number,
+                        track_meta(self.release.as_ref(), item.number, &disc_id),
+                    )
+                })
+                .collect();
+            if let Some((a, b, rel)) = naming::find_name_collision(&rules, &tracks, ext) {
+                return Err(PipelineError::NameCollision {
+                    track: b,
+                    other: a,
+                    path: rel,
+                });
+            }
+        }
         // resume: skip tracks whose artifacts already exist (unless overwriting).
         // Check both the pre-metadata working name and the templated name, since
         // a previous run may have renamed the files.

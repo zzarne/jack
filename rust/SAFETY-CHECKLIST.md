@@ -1,0 +1,10 @@
+- [ ] Existing album directory containing unrelated files survives a naming collision.
+- [ ] Two different discs with identical artist and album names do not overwrite each other.
+- [ ] Metadata containing '..' cannot escape the workdir.
+- [ ] Symlinked album directories cannot redirect writes.
+- [ ] Two tracks rendering to the same filename produce an error.
+- [ ] A failed encoder cannot replace a valid FLAC.
+- [ ] A one-byte FLAC is not considered complete.
+- [ ] Abort followed immediately by restart cannot produce concurrent writes.
+- [ ] A stale database entry cannot delete a replacement file.
+- [ ] Retry after failure preserves successfully completed tracks.
