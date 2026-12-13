@@ -30,6 +30,12 @@ use jack_rs::{
 async fn main() -> Result<()> {
     let cli = config::Cli::parse();
 
+    // startup banner: build provenance at a glance (which revision/build is
+    // running — no guessing). Printed first; `--quiet` suppresses it.
+    if !cli.quiet {
+        print_banner();
+    }
+
     // config layers: defaults < global rc < user rc < CLI (see config.rs)
     let paths = config::rc_paths_from_env();
     let (global, user, mut warnings) = config::load_rc_layers(&paths);
@@ -61,6 +67,31 @@ async fn main() -> Result<()> {
     } else {
         terminal_mode(opts).await
     }
+}
+
+/// Print the startup banner: build provenance so it is obvious at a glance
+/// which build is running (version, build type, git revision + dirty flag +
+/// branch, build timestamp, target, enabled features). The values are
+/// captured at compile time by `build.rs`; each degrades to a placeholder
+/// rather than failing, so the banner never breaks a run. Suppressed by
+/// `--quiet`.
+fn print_banner() {
+    let rev = option_env!("JACK_GIT_REVISION").unwrap_or("unknown");
+    let dirty = option_env!("JACK_GIT_DIRTY").unwrap_or("unknown");
+    let branch = option_env!("JACK_GIT_BRANCH").unwrap_or("unknown");
+    let ts = option_env!("JACK_BUILD_TIMESTAMP").unwrap_or("unknown");
+    let profile = option_env!("JACK_BUILD_PROFILE").unwrap_or("unknown");
+    let target = option_env!("JACK_BUILD_TARGET").unwrap_or("unknown");
+    let features = option_env!("JACK_FEATURES").unwrap_or("none");
+    // append the dirty suffix only when the tree was not clean at build time
+    let rev = if dirty == "dirty" {
+        format!("{rev}-dirty")
+    } else {
+        rev.to_string()
+    };
+    println!("jack-rs v{} ({profile} build)", env!("CARGO_PKG_VERSION"));
+    println!("  git {rev} on {branch} · built {ts}");
+    println!("  {target} · features: {features}");
 }
 
 /// Serve mode: a multi-rip web session. The session owns the global config

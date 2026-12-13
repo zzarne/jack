@@ -349,6 +349,11 @@ pub struct Cli {
     pub start_now: Option<bool>,
 
     // -- misc --
+    /// Suppress the startup build banner (version / git / build metadata)
+    /// [default: false]. Transient: not written to the rc by `--save`.
+    #[arg(short = 'q', long)]
+    pub quiet: bool,
+
     /// Show debug information [default: false]
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     pub debug: Option<bool>,

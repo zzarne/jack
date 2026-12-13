@@ -23,6 +23,45 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=native/cdda_test_shim.c");
 
+    // --- build provenance metadata (startup banner) -----------------------
+    // Captured at *build* time so the binary can identify itself without
+    // guessing which revision/build it is. Emitted before the feature gate so
+    // it is always available regardless of features. Every value degrades to
+    // "unknown" rather than failing the build (best-effort: git may be absent
+    // or the tree may not be a repo).
+    //
+    // Re-run when HEAD moves (commit / branch switch) so the baked revision
+    // stays current; if `.git/HEAD` is absent (e.g. a linked worktree) cargo
+    // conservatively re-runs the script, which is cheap here.
+    println!("cargo:rerun-if-changed=.git/HEAD");
+    let rev = git(&["rev-parse", "--short=8", "HEAD"]).unwrap_or_else(|| "unknown".to_string());
+    // "dirty" = tracked sources differ from HEAD (modified/staged but not
+    // committed). Untracked working files are ignored so a clean commit does
+    // not read as dirty just because scratch docs sit beside the tree.
+    let dirty = match git(&["status", "--porcelain", "--untracked-files=no"]) {
+        Some(s) if !s.trim().is_empty() => "dirty",
+        Some(_) => "clean",
+        None => "unknown",
+    };
+    let branch =
+        git(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_else(|| "unknown".to_string());
+    println!("cargo:rustc-env=JACK_GIT_REVISION={rev}");
+    println!("cargo:rustc-env=JACK_GIT_DIRTY={dirty}");
+    println!("cargo:rustc-env=JACK_GIT_BRANCH={branch}");
+    println!(
+        "cargo:rustc-env=JACK_BUILD_TIMESTAMP={}",
+        utc_timestamp()
+    );
+    println!(
+        "cargo:rustc-env=JACK_BUILD_PROFILE={}",
+        env::var("PROFILE").unwrap_or_else(|_| "unknown".to_string())
+    );
+    println!(
+        "cargo:rustc-env=JACK_BUILD_TARGET={}",
+        env::var("TARGET").unwrap_or_else(|_| "unknown".to_string())
+    );
+    println!("cargo:rustc-env=JACK_FEATURES={}", feature_list());
+
     // Declare the custom cfg so `#[cfg(system_paranoia)]` does not warn.
     println!("cargo:rustc-check-cfg=cfg(system_paranoia)");
 
@@ -237,3 +276,63 @@ int main(void) {
     return 0;
 }
 "#;
+
+/// Run `git <args>`, returning trimmed stdout on success, or None on any
+/// failure (git missing, not a repo, …) — build metadata is best-effort and
+/// must never break the build.
+fn git(args: &[&str]) -> Option<String> {
+    let out = Command::new("git").args(args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// The enabled cargo features (from the `CARGO_FEATURE_*` env vars cargo sets
+/// for the build script), kebab-cased, sorted and comma-joined — or "none".
+/// Lets the banner state which backends are compiled in (e.g. system-paranoia).
+fn feature_list() -> String {
+    let mut feats: Vec<String> = env::vars()
+        .filter_map(|(k, _)| k.strip_prefix("CARGO_FEATURE_").map(str::to_string))
+        .map(|f| f.to_ascii_lowercase().replace('_', "-"))
+        .collect();
+    feats.sort();
+    feats.dedup();
+    if feats.is_empty() {
+        "none".to_string()
+    } else {
+        feats.join(",")
+    }
+}
+
+/// The current UTC time as RFC3339 (`YYYY-MM-DDTHH:MM:SSZ`), computed without
+/// external crates (the build script stays dependency-free).
+fn utc_timestamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (y, m, d) = days_to_ymd(secs / 86400);
+    let tod = secs % 86400;
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        tod / 3600,
+        (tod % 3600) / 60,
+        tod % 60
+    )
+}
+
+/// Civil calendar date (y, m, d) from days since 1970-01-01 — Howard Hinnant's
+/// `days_to_civil` algorithm (era-shifted so leap years fall at era ends).
+fn days_to_ymd(z: u64) -> (u64, u64, u64) {
+    let z = z + 719468; // 1970-01-01 shifted to the start of a March era
+    let era = z / 146097;
+    let doe = z % 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
