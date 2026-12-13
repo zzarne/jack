@@ -161,7 +161,7 @@ async fn close_tab(
     State(state): State<Arc<WebState>>,
     Path(disc): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    match state.session.close(&disc) {
+    match state.session.close(&disc).await {
         Ok(()) => Ok(Json(json!({ "ok": true }))),
         Err(e) => Err(not_found(e)),
     }
@@ -858,10 +858,12 @@ fn bad_request(msg: &str) -> (StatusCode, Json<Value>) {
 }
 
 /// Map a [`SessionError`] to a 409 (conflict) JSON error — the session errors
-/// are state conflicts (busy/preparing/unknown disc), not server faults.
+/// are state conflicts (busy/preparing/locked/unknown disc), not server faults.
 fn session_err(e: SessionError) -> (StatusCode, Json<Value>) {
     let code = match e {
-        SessionError::Busy | SessionError::Preparing => StatusCode::CONFLICT,
+        SessionError::Busy | SessionError::Preparing | SessionError::Locked(_) => {
+            StatusCode::CONFLICT
+        }
         SessionError::UnknownDisc(_) => StatusCode::NOT_FOUND,
         SessionError::Toc(_) => StatusCode::BAD_REQUEST,
         SessionError::Db(_) => StatusCode::INTERNAL_SERVER_ERROR,

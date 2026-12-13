@@ -22,6 +22,7 @@ pub mod discid;
 pub mod fsafety;
 pub mod genre;
 pub mod library;
+pub mod lock;
 pub mod metadata;
 pub mod naming;
 pub mod pipeline;

@@ -133,6 +133,8 @@ pub enum SessionError {
     UnknownDisc(String),
     #[error("provenance database error: {0}")]
     Db(String),
+    #[error("locked by another Jack instance: {0}")]
+    Locked(String),
 }
 
 /// Errors from settings edits.
@@ -512,14 +514,14 @@ impl SessionManager {
     /// running. Sets the tab Running and spawns the rip task.
     pub fn start(&self, disc_id: &str) -> Result<Arc<RipTab>, SessionError> {
         let tab = self.find(disc_id)?;
-        let state = {
+        {
             let s = *tab.state.lock().unwrap();
             match s {
                 RipState::Running => return Err(SessionError::Busy),
                 RipState::Filling => return Err(SessionError::Preparing),
-                RipState::Ready | RipState::Finished | RipState::Failed => s,
+                RipState::Ready | RipState::Finished | RipState::Failed => {}
             }
-        };
+        }
         // one active rip at a time (sequential): no other tab may be active
         {
             let tabs = self.tabs.lock().unwrap();
@@ -535,17 +537,54 @@ impl SessionManager {
         let (control_tx, control_rx) = mpsc::unbounded_channel::<Control>();
         *tab.control_tx.lock().unwrap() = Some(control_tx);
         // clone what the rip task needs; the tab keeps its own copies for
-        // display / re-rip. A re-rip (from Finished/Failed) overwrites the
-        // previous output — a fresh cycle — instead of resuming past it.
+        // display / re-rip. A re-rip (from Finished/Failed) *resumes* by
+        // default: completed tracks are kept, incomplete ones are re-ripped
+        // (no implicit overwrite — the user can still set `overwrite`
+        // explicitly in the rc file or via the settings API).
         let toc = tab.toc.clone();
-        let mut opts = tab.opts.lock().unwrap().clone();
-        if matches!(state, RipState::Finished | RipState::Failed) {
-            opts.overwrite = true;
-        }
+        let opts = tab.opts.lock().unwrap().clone();
         let query_result = tab.query_result.lock().unwrap().clone();
         let art_files = tab.art_files.lock().unwrap().clone();
         let art = tab.art.clone();
         let status_tx = tab.status_tx.clone();
+        // interprocess locks (WK): the namespace lock (workdir root) and the
+        // drive lock (device-named, also workdir root) are acquired here and
+        // *moved into the rip task* — held until the workers and cleanup
+        // finish, so a close-then-start or retry never races a previous run's
+        // locks. Contention → Locked (another Jack instance works in this
+        // namespace or on this drive). The lock files are created without
+        // truncation and never unlinked (see the `lock` module).
+        if let Err(e) = std::fs::create_dir_all(&opts.workdir) {
+            return Err(SessionError::Locked(format!(
+                "cannot create workdir '{}': {e}",
+                opts.workdir.display()
+            )));
+        }
+        let ns_lock =
+            crate::lock::FileLock::try_lock(&opts.workdir.join(crate::lock::NAMESPACE_LOCK))
+                .map_err(|e| {
+                    SessionError::Locked(format!(
+                        "namespace lock '{}': {e}",
+                        crate::lock::NAMESPACE_LOCK
+                    ))
+                })?
+                .ok_or_else(|| {
+                    SessionError::Locked(
+                        "another Jack instance holds this workdir's namespace lock".to_string(),
+                    )
+                })?;
+        let drive_lock = crate::lock::FileLock::try_lock(
+            &opts
+                .workdir
+                .join(crate::lock::drive_lock_name(&opts.device)),
+        )
+        .map_err(|e| SessionError::Locked(format!("drive lock '{}': {e}", opts.device)))?
+        .ok_or_else(|| {
+            SessionError::Locked(format!(
+                "another Jack instance is ripping '{}' (drive lock)",
+                opts.device
+            ))
+        })?;
         // mark Running synchronously so the UI sees it immediately
         *tab.state.lock().unwrap() = RipState::Running;
         let tab_for_task = tab.clone();
@@ -561,6 +600,8 @@ impl SessionManager {
                 status_tx,
                 control_rx,
                 db,
+                ns_lock,
+                drive_lock,
             )
             .await;
         });
@@ -568,18 +609,43 @@ impl SessionManager {
         Ok(tab)
     }
 
-    /// Close the tab for `disc_id`, cancelling any in-flight fill/rip task.
-    pub fn close(&self, disc_id: &str) -> Result<(), SessionError> {
-        let mut tabs = self.tabs.lock().unwrap();
-        let pos = tabs
-            .iter()
-            .position(|t| t.disc_id == disc_id)
-            .ok_or_else(|| SessionError::UnknownDisc(disc_id.to_string()))?;
-        let tab = tabs.remove(pos);
-        drop(tabs);
-        // cancel the background task (fill or rip) if any
-        if let Some(handle) = tab.handle.lock().unwrap().take() {
-            handle.abort();
+    /// Close the tab for `disc_id`, gracefully winding down any in-flight
+    /// fill/rip task. Returns only once the task has finished, so the
+    /// interprocess locks (namespace + drive) are released before the next
+    /// start — a close-then-start retry never races the previous run.
+    pub async fn close(&self, disc_id: &str) -> Result<(), SessionError> {
+        // signal the task through its control channel, then await it — with
+        // no lock guards held across the await (the future must stay Send for
+        // the web handlers). A filling tab has no control channel; the fill
+        // stage always completes on its own.
+        let (tx, handle) = {
+            let mut tabs = self.tabs.lock().unwrap();
+            let pos = tabs
+                .iter()
+                .position(|t| t.disc_id == disc_id)
+                .ok_or_else(|| SessionError::UnknownDisc(disc_id.to_string()))?;
+            let tab = tabs.remove(pos);
+            drop(tabs);
+            // take both the control channel and the task handle from the
+            // removed tab (the handle must be taken *before* any await so the
+            // task — and its locks — are joined before close() returns)
+            (
+                tab.control_tx.lock().unwrap().clone(),
+                tab.handle.lock().unwrap().take(),
+            )
+        };
+        if let Some(tx) = tx {
+            // the send only fails if the task already ended (receiver gone),
+            // which is exactly the state we want — not an error
+            let _ = tx.send(Control::Abort);
+        }
+        // await the task handle so the locks are released before close()
+        // returns. Join errors (e.g. a panicked task) are logged, never
+        // swallowed: the tab is gone either way, but the reason must not be.
+        if let Some(handle) = handle {
+            if let Err(e) = handle.await {
+                eprintln!(" *warning* rip task join on close: {e}");
+            }
         }
         Ok(())
     }
@@ -780,9 +846,7 @@ impl SessionManager {
                     match std::fs::remove_file(&file) {
                         Ok(()) => {}
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => {
-                            return Err(SessionError::Db(format!("remove {}: {e}", r.path)))
-                        }
+                        Err(e) => return Err(SessionError::Db(format!("remove {}: {e}", r.path))),
                     }
                 }
             }
@@ -990,6 +1054,11 @@ impl SessionManager {
 /// The rip task: finalize the workdir (scratch → album dir), save the
 /// alongside-the-tracks artifacts, then run the pipeline. Marks the tab
 /// Finished (or Failed on a fatal pipeline error) when done.
+///
+/// `ns_lock` / `drive_lock` are the interprocess locks acquired by
+/// [`SessionManager::start`]: they are *held for the lifetime of the rip*
+/// (dropped when this function returns, after the workers and cleanup
+/// finish), so the next start/close-then-start never races them.
 #[allow(clippy::too_many_arguments)]
 async fn run_rip(
     tab: Arc<RipTab>,
@@ -1001,13 +1070,30 @@ async fn run_rip(
     status_tx: broadcast::Sender<StatusSnapshot>,
     control_rx: mpsc::UnboundedReceiver<Control>,
     db: Arc<Db>,
+    ns_lock: crate::lock::FileLock,
+    drive_lock: crate::lock::FileLock,
 ) {
+    // hold the locks for the whole rip (documented intent: dropped only when
+    // run_rip returns, i.e. after the pipeline's workers and cleanup finish)
+    let _held_locks = (ns_lock, drive_lock);
     let ids = discid::from_toc(&toc);
     // finalize the workdir: a fresh scratch dir is renamed to the album dir
     // (`<root>/<dir_template>`) once the release is known
     let wd = match workdir::find_or_create(&toc, &opts) {
         Ok(wd) => wd,
-        Err(_) => {
+        Err(e) => {
+            // surface, never swallow: the reason goes to stderr *and* the
+            // tab's status snapshot (last_error) so the UI shows why the rip
+            // failed (SAFETY-RULES: don't report done on a failed setup).
+            eprintln!(" *warning* workdir: {e}");
+            let snap = StatusSnapshot {
+                workdir: opts.workdir.clone(),
+                disc_id: ids.musicbrainz.clone(),
+                release: None,
+                tracks: Vec::new(),
+                last_error: Some(e.to_string()),
+            };
+            let _ = status_tx.send(snap);
             *tab.state.lock().unwrap() = RipState::Failed;
             return;
         }
@@ -1015,10 +1101,26 @@ async fn run_rip(
     let release = query_result
         .as_ref()
         .and_then(|r| r.releases.first().cloned());
-    let out_dir = if wd.created && opts.artifacts_with_tracks {
+    // mirror the terminal mode's gate (main.rs): rename the scratch dir to
+    // the album template both for a freshly created workdir *and* for a
+    // found one still carrying the generic `jack-` scratch name, so a re-rip
+    // normalises the dir name (a user-chosen dir name is left alone). A
+    // failed rename falls back to the scratch name with the error logged
+    // (never silently swallowed).
+    let scratch_named = wd
+        .path
+        .file_name()
+        .map(|n| n.to_string_lossy().starts_with("jack-"))
+        .unwrap_or(false);
+    let out_dir = if opts.artifacts_with_tracks && (wd.created || scratch_named) {
         match &release {
-            Some(rel) => workdir::rename_to_template(&opts.workdir, &wd.path, &opts, rel)
-                .unwrap_or_else(|_| wd.path.clone()),
+            Some(rel) => match workdir::rename_to_template(&opts.workdir, &wd.path, &opts, rel) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!(" *warning* output dir: {e}");
+                    wd.path.clone()
+                }
+            },
             None => wd.path.clone(),
         }
     } else {
@@ -1130,13 +1232,17 @@ mod tests {
 
     fn sample_toc() -> Toc {
         // `cdparanoia -Q` table: per track "N. length begin" (the [MM:SS.cc]
-        // annotations are ignored by the parser)
+        // annotations are ignored by the parser). Track lengths are compact
+        // (3 audio tracks, ~2 min total) so the session harness's simulated
+        // CDDA image stays small — tests exercise the pipeline, not disc
+        // realism, and the real drive is never read (SAFETY-RULES: no
+        // real hardware in destructive/security regression tests).
         toc::parse_cdparanoia_toc(
             r#"cdparanoia III release 10.2 (September 11, 2008)
 
-  1. 19431 0
-  2. 15282 19431
-  3. 13428 34713
+  1. 4500 0
+  2. 3600 4500
+  3. 3000 8100
 "#,
         )
         .unwrap()
@@ -1151,6 +1257,15 @@ mod tests {
         let mut opts = Options::default();
         opts.workdir = wd.clone();
         opts.search = vec![wd.display().to_string()];
+        // Avoid real CD-ROM access in tests (SAFETY-RULES: no real hardware
+        // in regression tests): image-mode DAE from a deterministic simulated
+        // CDDA image sized to the sample TOC, WAV-only output (no encoder
+        // binary needed). The physical drive is never read or seeked.
+        let blocks = sample_toc().end_pos;
+        let raw: Vec<u8> = (0..blocks * 2352).map(|i| ((i * 37) % 256) as u8).collect();
+        std::fs::write(wd.join("data.bin"), &raw).unwrap();
+        opts.only_dae = true;
+        opts.from_image = Some(Some(wd.join("data.bin")));
         let rc = wd.join("jack4rc");
         let db = Arc::new(Db::open(&wd.join("jack.db")).unwrap());
         (SessionManager::new(opts, rc.clone(), db), wd)
@@ -1535,18 +1650,246 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn close_removes_the_tab_and_cancels() {
+    async fn close_removes_the_tab_and_winds_down() {
+        // graceful close: signals the task (Abort) and awaits it, so the
+        // tab is gone *and* the interprocess locks are released on return
         let (session, wd) = session("close");
         let tab = session.add_tab(sample_toc()).unwrap();
         let disc = tab.disc_id.clone();
         assert_eq!(session.list_tabs().len(), 1);
-        session.close(&disc).unwrap();
+        session.close(&disc).await.unwrap();
         assert_eq!(session.list_tabs().len(), 0);
         // closing an unknown disc errors
         assert!(matches!(
-            session.close(&disc).unwrap_err(),
+            session.close(&disc).await.unwrap_err(),
             SessionError::UnknownDisc(_)
         ));
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    /// All `*.wav` files under `dir` (recursive), sorted by path.
+    fn wav_paths(dir: &std::path::Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            if let Ok(rd) = std::fs::read_dir(&d) {
+                for e in rd.filter_map(|e| e.ok()) {
+                    let p = e.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if p.extension().map_or(false, |x| x == "wav") {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[tokio::test]
+    async fn retry_defaults_to_resume_not_overwrite() {
+        // a re-rip from Finished *resumes*: completed tracks are kept,
+        // incomplete ones are re-ripped — no implicit full overwrite (the
+        // assignment's retry/resume invariant). Image-mode + DAE-only: no
+        // encoder binary or drive required.
+        let wd = temp_workdir("retry-resume");
+        let mut opts = Options::default();
+        opts.workdir = wd.clone();
+        opts.search = vec![wd.display().to_string()];
+        opts.only_dae = true; // WAV output; no encoder binary required
+        // deterministic raw CDDA image: 300 blocks × 2352 bytes
+        let raw: Vec<u8> = (0..300u64 * 2352).map(|i| ((i * 37) % 256) as u8).collect();
+        std::fs::write(wd.join("data.bin"), &raw).unwrap();
+        opts.from_image = Some(Some(wd.join("data.bin")));
+        let rc = wd.join("jack4rc");
+        let db = Arc::new(Db::open(&wd.join("jack.db")).unwrap());
+        let session = SessionManager::new(opts, rc, db);
+        let toc = toc::parse_cdparanoia_toc(
+            r#"cdparanoia III release 10.2 (September 11, 2008)
+
+  1. 150 0
+  2. 150 150
+"#,
+        )
+        .unwrap();
+        let tab = session.add_tab(toc).unwrap();
+        let disc = tab.disc_id.clone();
+        // bypass the (network-dependent) fill stage: set the state directly so
+        // start() doesn't gate on Preparing. The orphaned fill task finishes
+        // (or is cancelled at test end) on its own — the rip task's handle is
+        // the reliable completion signal, not the tab state (which the
+        // background fill may overwrite).
+        *tab.state.lock().unwrap() = RipState::Ready;
+        // first rip: completes (DAE-only, from the image)
+        session.start(&disc).unwrap();
+        let handle = tab
+            .handle
+            .lock()
+            .unwrap()
+            .take()
+            .expect("start spawned the rip");
+        handle
+            .await
+            .expect("the first rip task completed without panicking");
+        // exactly two WAVs (one per track), published by the first run
+        let wavs = wav_paths(&wd);
+        assert_eq!(
+            wavs.len(),
+            2,
+            "the first rip published one WAV per track: {wavs:?}"
+        );
+        // sentinel: make the first track's WAV look incomplete (wrong size) —
+        // a retry must re-rip it while keeping the completed second track
+        let sentinel_path = wavs[0].clone();
+        let kept_content = std::fs::read(&wavs[1]).unwrap();
+        std::fs::write(&sentinel_path, b"SENTINEL-INCOMPLETE").unwrap();
+        // retry (from Finished): resumes — the sentinel track is re-ripped,
+        // the completed track is kept (no implicit overwrite)
+        session.start(&disc).unwrap();
+        let handle = tab
+            .handle
+            .lock()
+            .unwrap()
+            .take()
+            .expect("start spawned the retry");
+        handle
+            .await
+            .expect("the retry task completed without panicking");
+        let wavs2 = wav_paths(&wd);
+        assert_eq!(
+            wavs2.len(),
+            2,
+            "the retry kept one WAV per track (no orphans): {wavs2:?}"
+        );
+        // the sentinel track was re-ripped (complete size, not the sentinel)
+        let re_ripped = std::fs::read(&sentinel_path).unwrap();
+        assert_ne!(
+            re_ripped, b"SENTINEL-INCOMPLETE",
+            "the incomplete track was re-ripped"
+        );
+        assert!(
+            re_ripped.len() >= (44 + todo::expected_wav_bytes(0, 150)) as usize,
+            "the re-ripped track is complete: {} bytes",
+            re_ripped.len()
+        );
+        // the completed track was kept byte-identical (resume, not overwrite)
+        assert!(
+            wavs2.contains(&wavs[1]),
+            "the completed track's file was kept: {wavs2:?}"
+        );
+        assert_eq!(
+            std::fs::read(&wavs[1]).unwrap(),
+            kept_content,
+            "the completed track is byte-identical (resume, not overwrite)"
+        );
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
+    async fn start_locked_by_external_holder() {
+        // an external lock holder (another Jack instance) gates start():
+        // contention → Locked (not a silent overwrite / double rip); once the
+        // holder releases, start succeeds.
+        let (session, wd) = session("lock-external");
+        let _held = crate::lock::FileLock::try_lock(&wd.join(crate::lock::NAMESPACE_LOCK))
+            .unwrap()
+            .expect("the lock file is free");
+        let tab = session.add_tab(sample_toc()).unwrap();
+        *tab.state.lock().unwrap() = RipState::Ready; // bypass the fill stage
+        let err = session.start(&tab.disc_id).unwrap_err();
+        assert!(
+            matches!(err, SessionError::Locked(_)),
+            "a held namespace lock gates start: {err:?}"
+        );
+        // the drive lock is gated the same way
+        drop(_held);
+        let _held_drive = crate::lock::FileLock::try_lock(&wd.join(crate::lock::drive_lock_name(
+            &session.global.lock().unwrap().device,
+        )))
+        .unwrap()
+        .expect("the drive lock file is free");
+        let tab2 = session.add_tab(sample_toc()).unwrap(); // dedup: same disc → same tab
+        assert!(Arc::ptr_eq(&tab, &tab2));
+        *tab.state.lock().unwrap() = RipState::Ready;
+        let err = session.start(&tab.disc_id).unwrap_err();
+        assert!(
+            matches!(err, SessionError::Locked(_)),
+            "a held drive lock gates start: {err:?}"
+        );
+        // release → start succeeds (the task holds the locks from here on)
+        drop(_held_drive);
+        session.start(&tab.disc_id).unwrap();
+        session.close(&tab.disc_id).await.unwrap();
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
+    async fn start_locked_by_second_instance_same_workdir() {
+        // two SessionManagers (two Jack instances) sharing a workdir: the
+        // first start acquires the namespace + drive locks (synchronously,
+        // before the task runs); the second instance is locked out until the
+        // first closes (graceful: the task — and its locks — are done).
+        let wd = temp_workdir("lock-two-instance");
+        // simulated CDDA image sized to the sample TOC (image-mode DAE; the
+        // real drive is never read)
+        let blocks = sample_toc().end_pos;
+        let raw: Vec<u8> = (0..blocks * 2352).map(|i| ((i * 37) % 256) as u8).collect();
+        std::fs::write(wd.join("data.bin"), &raw).unwrap();
+        let mk = |name: &str| {
+            let mut opts = Options::default();
+            opts.workdir = wd.clone();
+            opts.search = vec![wd.display().to_string()];
+            opts.only_dae = true;
+            opts.from_image = Some(Some(wd.join("data.bin")));
+            let db = Arc::new(Db::open(&wd.join(format!("{name}.db"))).unwrap());
+            SessionManager::new(opts, wd.join(format!("{name}rc")), db)
+        };
+        let s1 = mk("inst1");
+        let s2 = mk("inst2");
+        let t1 = s1.add_tab(sample_toc()).unwrap();
+        let t2 = s2.add_tab(sample_toc()).unwrap();
+        *t1.state.lock().unwrap() = RipState::Ready;
+        *t2.state.lock().unwrap() = RipState::Ready;
+        // s1's start acquires the locks synchronously (the task has not run
+        // yet on the current-thread runtime — no race)
+        s1.start(&t1.disc_id).unwrap();
+        let err = s2.start(&t2.disc_id).unwrap_err();
+        assert!(
+            matches!(err, SessionError::Locked(_)),
+            "a second instance in the same workdir is locked out: {err:?}"
+        );
+        // close s1 (awaits the task → locks released), then s2 can start
+        s1.close(&t1.disc_id).await.unwrap();
+        s2.start(&t2.disc_id).unwrap();
+        s2.close(&t2.disc_id).await.unwrap();
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
+    async fn close_releases_locks_for_restart() {
+        // close() returns only once the rip task has finished, so the
+        // namespace + drive locks are free for a close-then-start restart;
+        // the lock *files* persist (no unlink/recreate race).
+        let (session, wd) = session("close-relock");
+        let tab = session.add_tab(sample_toc()).unwrap();
+        let disc = tab.disc_id.clone();
+        *tab.state.lock().unwrap() = RipState::Ready; // bypass the fill stage
+        session.start(&disc).unwrap();
+        // the lock files were created in the workdir root
+        assert!(wd.join(crate::lock::NAMESPACE_LOCK).exists());
+        // graceful close: awaits the rip task → locks released on return
+        session.close(&disc).await.unwrap();
+        // the lock files persist (kept, not unlinked) but are free …
+        assert!(
+            wd.join(crate::lock::NAMESPACE_LOCK).exists(),
+            "the lock file is kept after release"
+        );
+        // … so a re-add + start does not contend
+        let tab2 = session.add_tab(sample_toc()).unwrap(); // dedup: new tab (the old was closed)
+        *tab2.state.lock().unwrap() = RipState::Ready;
+        session.start(&tab2.disc_id).unwrap();
+        session.close(&tab2.disc_id).await.unwrap();
         let _ = std::fs::remove_dir_all(&wd);
     }
 

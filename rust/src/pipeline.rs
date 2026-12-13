@@ -73,9 +73,13 @@ pub enum PipelineError {
         other: u32,
         path: String,
     },
-    #[error("destination '{path}' already exists and is not a jack artifact of this disc (track {track})")]
+    #[error(
+        "destination '{path}' already exists and is not a jack artifact of this disc (track {track})"
+    )]
     DestinationNotOwned { track: u32, path: String },
-    #[error("destination '{path}' is occupied by a non-regular file (track {track}) — placement refused; the existing entry is preserved")]
+    #[error(
+        "destination '{path}' is occupied by a non-regular file (track {track}) — placement refused; the existing entry is preserved"
+    )]
     DestinationNotRegular { track: u32, path: String },
     #[error("aborted")]
     Aborted,
@@ -119,10 +123,7 @@ impl From<crate::fsafety::FsafetyError> for PipelineError {
             },
             crate::fsafety::FsafetyError::NotRegular { path } => PipelineError::Io {
                 path,
-                source: std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "not a regular file",
-                ),
+                source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"),
             },
         }
     }
@@ -932,6 +933,20 @@ impl<'a> Pipeline<'a> {
     /// Run the full pipeline. Per-track failures are captured in the report
     /// (marked `Failed`) rather than aborting the run.
     pub async fn run(&self) -> Result<Report, PipelineError> {
+        // staging GC: remove jack staging temps (the `.<name>.<nonce>.part[-n]`
+        // shape) left behind by crashed or interrupted runs before new work —
+        // best-effort: errors are logged (a leftover temp only wastes disk;
+        // nothing user-facing is at stake). Unrelated dotfiles are untouched.
+        if let Ok(entries) = std::fs::read_dir(&self.workdir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if is_staging_temp(&name)
+                    && let Err(e) = std::fs::remove_file(entry.path())
+                {
+                    eprintln!(" *warning* staging gc ({name}): {e}");
+                }
+            }
+        }
         let spec = encoder_spec(&self.opts.encoder_name)?;
         let mut items = todo::build_todo(self.toc, self.opts.tracks.as_deref())?;
         // the MusicBrainz disc id the metadata is queried with; tagged as
@@ -1036,6 +1051,12 @@ impl<'a> Pipeline<'a> {
         // state, and re-process finished tracks. Without a control channel the
         // pipeline runs unattended.
         let abort = AbortState::new();
+        // The control handler must not outlive the run: it gets a oneshot
+        // shutdown signal, and its JoinHandle is joined at the end of run()
+        // (a refresh re-tagging still in flight would otherwise write after
+        // the report is built).
+        let mut handler: Option<tokio::task::JoinHandle<()>> = None;
+        let (handler_shutdown_tx, mut handler_shutdown_rx) = oneshot::channel::<()>();
         if let Some(mut control_rx) = self.control_rx.lock().unwrap().take() {
             let handler_abort = abort.clone();
             let handler_shared = shared.clone();
@@ -1045,8 +1066,20 @@ impl<'a> Pipeline<'a> {
             let handler_opts = self.opts.clone();
             let handler_workdir = self.workdir.to_path_buf();
             let handler_art = self.art_shared.clone();
-            tokio::spawn(async move {
-                while let Some(cmd) = control_rx.recv().await {
+            handler = Some(tokio::spawn(async move {
+                loop {
+                    // wait for the next control command, or for run()'s
+                    // shutdown signal (the handler stops even if no command
+                    // ever arrives — e.g. an aborted rip with no controls)
+                    let cmd = tokio::select! {
+                        cmd = control_rx.recv() => cmd,
+                        // run() is finishing: stop even if no command ever
+                        // arrives — e.g. an aborted rip with no controls
+                        // (a oneshot Receiver is a Future; &mut keeps it
+                        // usable across loop iterations)
+                        _ = &mut handler_shutdown_rx => None,
+                    };
+                    let Some(cmd) = cmd else { break };
                     let (want_meta, want_art) = match cmd {
                         Control::Abort => {
                             handler_abort.abort();
@@ -1083,7 +1116,7 @@ impl<'a> Pipeline<'a> {
                     )
                     .await;
                 }
-            });
+            }));
         }
 
         // total track count, captured before `items` is consumed by the loop
@@ -1314,12 +1347,21 @@ impl<'a> Pipeline<'a> {
                             // non-fatal — the encoded output is already
                             // published — so it is logged as an `err` event
                             // rather than failing the track.
-                            if let Err(e) =
-                                cleanup_wav(&workdir, &wav, &opts, &db, &disc_id, item.number, fs_failure)
-                                    .await
+                            if let Err(e) = cleanup_wav(
+                                &workdir,
+                                &wav,
+                                &opts,
+                                &db,
+                                &disc_id,
+                                item.number,
+                                fs_failure,
+                            )
+                            .await
                             {
-                                let _ =
-                                    progress::append(&progress_path, &ev(What::Error, &e.to_string()));
+                                let _ = progress::append(
+                                    &progress_path,
+                                    &ev(What::Error, &e.to_string()),
+                                );
                             }
                         }
                         Err(PipelineError::Aborted) => {
@@ -1339,10 +1381,7 @@ impl<'a> Pipeline<'a> {
                                         &progress_path,
                                         &ev(
                                             What::Error,
-                                            &format!(
-                                                "abort cleanup of {}: {e}",
-                                                partial.display()
-                                            ),
+                                            &format!("abort cleanup of {}: {e}", partial.display()),
                                         ),
                                     );
                                 }
@@ -1456,6 +1495,15 @@ impl<'a> Pipeline<'a> {
             }
         }
         tracks.sort_by_key(|t| t.number);
+        // the control handler must not outlive the run: signal shutdown, then
+        // join it (a refresh re-tagging still in flight finishes before the
+        // report is returned). Join errors are logged, never swallowed.
+        let _ = handler_shutdown_tx.send(());
+        if let Some(h) = handler {
+            if let Err(e) = h.await {
+                eprintln!(" *warning* control handler join: {e}");
+            }
+        }
         let _ = progress::append(
             &progress_path,
             &ProgressEvent::new(TrackKey::All, What::AllDone, "all done"),
@@ -1501,7 +1549,10 @@ async fn db_record_artifact(
         let checksum = match crate::db::sha256_file(&abs) {
             Ok(h) => Some(h),
             Err(e) => {
-                eprintln!(" *warning* checksum unavailable for '{}': {e}", abs.display());
+                eprintln!(
+                    " *warning* checksum unavailable for '{}': {e}",
+                    abs.display()
+                );
                 None
             }
         };
@@ -1558,11 +1609,7 @@ async fn db_mark_deleted(
 /// join, ownership cannot be verified, so the destination is treated as
 /// unowned — the caller refuses the replacement and preserves the existing
 /// entry rather than overwriting on a guess.
-async fn destination_is_owned(
-    db: &Option<Arc<Db>>,
-    disc_id: &str,
-    dst_rel: &str,
-) -> bool {
+async fn destination_is_owned(db: &Option<Arc<Db>>, disc_id: &str, dst_rel: &str) -> bool {
     let Some(db) = db.clone() else {
         // no DB: ownership cannot be verified — fail closed
         return false;
@@ -1681,11 +1728,7 @@ async fn do_dae(
 /// Rip one track with the external ripper program (cdparanoia) into `out`: the
 /// binary backend, and the fallback when the in-process library read hits an
 /// I/O error (some drives reject plain block reads of an audio disc).
-async fn rip_with_binary(
-    opts: &Options,
-    item: &TodoItem,
-    out: &Path,
-) -> Result<(), PipelineError> {
+async fn rip_with_binary(opts: &Options, item: &TodoItem, out: &Path) -> Result<(), PipelineError> {
     let args = apply_nice(rip_command(opts, item, out, false), opts.nice);
     let rip = run_command(&args).await?;
     if !rip.status.success() {
@@ -1849,6 +1892,34 @@ fn should_finalize(dae: DaeStatus, enc: EncStatus, only_dae: bool) -> bool {
     dae_ok && enc_ok
 }
 
+/// Whether `name` is a jack *staging temp* file: the `.<name>.<nonce>.part[-n]`
+/// shape produced by [`crate::fsafety::temp_path`] (a leading dot, at least
+/// four dot-separated segments, and a trailing `part` or `part-<digits>`).
+///
+/// Used by the staging GC at the start of [`Pipeline::run`] to reclaim temps
+/// left behind by a crashed or interrupted run. The shape check is
+/// deliberately narrow so unrelated dotfiles (`.gitignore`, `.hidden.notes`)
+/// survive; the GC only ever removes files matching it, never anything a
+/// user or a previous successful run published.
+fn is_staging_temp(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('.') else {
+        return false;
+    };
+    let segments: Vec<&str> = rest.split('.').collect();
+    // `<name>.<nonce>.part` is the shortest matching shape (three segments);
+    // require at least that, so a bare `.part` or `.foo.part` is not reclaimed.
+    if segments.len() < 3 {
+        return false;
+    }
+    let last = segments[segments.len() - 1];
+    if last == "part" {
+        return true;
+    }
+    // the bounded-retry suffix of temp_path: `part-<attempt>`
+    last.strip_prefix("part-")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Post-encode finalize: move the track's artifacts from the working name
 /// (`track_%02d`, flat in the workdir) to their templated relative path
 /// (`<dir parts>/<stem>.<ext>`), creating subdirectories as needed, and write
@@ -1899,7 +1970,17 @@ async fn finalize_track(
         crate::fsafety::assert_contained(workdir, &dst)?;
         match std::fs::symlink_metadata(&dst) {
             Ok(m) if m.file_type().is_file() => {
-                if !destination_is_owned(db, disc_id, dst_rel).await {
+                // Ownership is checked against the provenance DB, which stores
+                // artifact paths relative to the *library root* (opts.workdir),
+                // not the output dir — so translate dst into that coordinate
+                // system before the lookup. Comparing the out_dir-relative name
+                // would miss every record whenever out_dir != opts.workdir
+                // (e.g. artifacts_with_tracks puts them in an album subdir),
+                // wrongly refusing a verified replacement (SAFETY-RULES: a
+                // matching path alone is insufficient — but a *coordinate
+                // mismatch* must not fake a miss either).
+                let db_rel = rel_path(&opts.workdir, &dst);
+                if !destination_is_owned(db, disc_id, &db_rel).await {
                     return Err(PipelineError::DestinationNotOwned {
                         track: item.number,
                         path: dst_rel.clone(),
@@ -1917,7 +1998,7 @@ async fn finalize_track(
                 return Err(PipelineError::Io {
                     path: dst,
                     source: e,
-                })
+                });
             }
         }
     }
@@ -2007,7 +2088,16 @@ async fn do_otf(
         spec.otf_cmd
     };
     let enc_args = apply_nice(
-        build_command(enc_template, item, spec, opts, meta, workdir, true, &temp_out),
+        build_command(
+            enc_template,
+            item,
+            spec,
+            opts,
+            meta,
+            workdir,
+            true,
+            &temp_out,
+        ),
         opts.nice,
     );
 
@@ -2343,8 +2433,7 @@ mod tests {
         let wav = dir.join("track.wav");
         // exercise the read+encode path through libparanoia's file-backed
         // test interface (no real hardware needed)
-        let mut drive =
-            crate::cdda::CddaDrive::identify_test(&device.to_string_lossy()).unwrap();
+        let mut drive = crate::cdda::CddaDrive::identify_test(&device.to_string_lossy()).unwrap();
         drive.open().unwrap();
         let written = read_track_to_wav(&mut drive, &entry, &wav).unwrap();
         assert_eq!(written, region_blocks * 2352);
@@ -2617,8 +2706,7 @@ mod tests {
                     .iter()
                     .position(|s| s.tracks.iter().any(|t| t.number == number && pred(t)))
             };
-            let dae_queued =
-                first(|t| t.dae == DaeStatus::Queued).expect("dae queued emitted");
+            let dae_queued = first(|t| t.dae == DaeStatus::Queued).expect("dae queued emitted");
             let reading =
                 first(|t| t.dae == DaeStatus::Reading).expect("reading emitted while ripping");
             let dae_done = first(|t| t.dae == DaeStatus::Done).expect("dae done emitted");
@@ -2744,10 +2832,7 @@ mod tests {
         let final_out = dir.join("track_01.flac");
         publish_encoded(&temp, &final_out, "flac", 1, FsFailure::None).unwrap();
         assert!(final_out.is_file(), "published to the final path");
-        assert_eq!(
-            std::fs::read(&final_out).unwrap(),
-            b"fLaC\x00\x00\x00\x22"
-        );
+        assert_eq!(std::fs::read(&final_out).unwrap(), b"fLaC\x00\x00\x00\x22");
         assert!(!temp.exists(), "temp file consumed by the rename");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2918,16 +3003,7 @@ mod tests {
         let spec = encoder_spec("flac").unwrap();
         let progress = dir.join("jack.progress");
         let err = finalize_track(
-            &item,
-            &spec,
-            &opts,
-            &dir,
-            &meta,
-            1,
-            None,
-            &progress,
-            &None,
-            "disc-X",
+            &item, &spec, &opts, &dir, &meta, 1, None, &progress, &None, "disc-X",
         )
         .await
         .unwrap_err();
@@ -2950,6 +3026,10 @@ mod tests {
         let dir = temp_workdir("finalize-hardlink");
         let db = Arc::new(Db::open(&dir.join("jack.db")).unwrap());
         let mut opts = Options::default();
+        // the library root: the ownership pre-check looks artifacts up by
+        // their library-root-relative path, so set it to the test dir (as the
+        // production pipeline does) and record the artifact accordingly
+        opts.workdir = dir.clone();
         opts.set_tag = false; // focus on placement, not tagging
         let item = TodoItem::new(1);
         let working = item.encoded_path(&dir, ".flac");
@@ -3249,40 +3329,20 @@ mod tests {
         // invariant: never finalize a failed or aborted processing stage. A
         // track finalizes only when its DAE succeeded and its ENC stage either
         // succeeded or was skipped (only_dae).
-        assert!(should_finalize(
-            DaeStatus::Done,
-            EncStatus::Done,
-            false
-        ));
+        assert!(should_finalize(DaeStatus::Done, EncStatus::Done, false));
         // only_dae skips the ENC stage: a done DAE is enough
-        assert!(should_finalize(
-            DaeStatus::Done,
-            EncStatus::Pending,
-            true
-        ));
+        assert!(should_finalize(DaeStatus::Done, EncStatus::Pending, true));
         // a failed DAE is not finalized (even if the encode "succeeded")
-        assert!(!should_finalize(
-            DaeStatus::Failed,
-            EncStatus::Done,
-            false
-        ));
+        assert!(!should_finalize(DaeStatus::Failed, EncStatus::Done, false));
         // a failed ENC is not finalized (DAE done)
-        assert!(!should_finalize(
-            DaeStatus::Done,
-            EncStatus::Failed,
-            false
-        ));
+        assert!(!should_finalize(DaeStatus::Done, EncStatus::Failed, false));
         // an aborted stage is not finalized
         assert!(!should_finalize(
             DaeStatus::Aborted,
             EncStatus::Aborted,
             false
         ));
-        assert!(!should_finalize(
-            DaeStatus::Done,
-            EncStatus::Aborted,
-            false
-        ));
+        assert!(!should_finalize(DaeStatus::Done, EncStatus::Aborted, false));
         // a still-pending DAE is not finalized
         assert!(!should_finalize(
             DaeStatus::Pending,
@@ -3327,6 +3387,83 @@ mod tests {
             .filter(|n| n.starts_with('.') && n.contains(".part"))
             .collect();
         assert!(orphans.is_empty(), "no orphan temp WAV files: {orphans:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staging_temp_shape_matches_temp_path() {
+        // the GC predicate recognises exactly the `temp_path` shape
+        // (`.<name>.<nonce>.part[-<attempt>]`) and nothing else
+        assert!(is_staging_temp(".track_01.abc123.part"));
+        assert!(is_staging_temp(".track_01.abc123.part-3"));
+        assert!(is_staging_temp(".track_01.abc123.part-16"));
+        // a nested (templated) temp name is recognised too
+        assert!(is_staging_temp(".01 - Song.abc123.part"));
+        // a real artifact is not a temp …
+        assert!(!is_staging_temp("track_01.flac"));
+        assert!(!is_staging_temp("01 - Song.wav"));
+        // … nor is an unrelated dotfile (too few segments, or wrong tail)
+        assert!(!is_staging_temp(".hidden.notes"));
+        assert!(!is_staging_temp(".part"));
+        assert!(!is_staging_temp(".a.b"));
+        assert!(!is_staging_temp(".track_01.abc123.wav"));
+        assert!(!is_staging_temp(".track_01.abc123.part-x"));
+    }
+
+    #[tokio::test]
+    async fn staging_gc_reclaims_leftover_temps_only() {
+        // a crashed run's staging temps are reclaimed at the start of the
+        // next run, while unrelated dotfiles and published artifacts survive
+        let dir = temp_workdir("staging-gc");
+        // leftovers from a "crashed" run (the temp_path shape)
+        std::fs::write(dir.join(".track_01.abc123.part"), b"leftover-daE").unwrap();
+        std::fs::write(dir.join(".track_02.def456.part-3"), b"leftover-enc").unwrap();
+        // unrelated entries that must survive the GC
+        std::fs::write(dir.join(".hidden.notes"), b"keep").unwrap();
+        std::fs::create_dir(dir.join(".track_03.xyz789.part")).unwrap();
+        write_test_image(&dir, 300);
+        let toc_entry = |number: u32, start: u64| TocEntry {
+            number,
+            track_type: TrackType::Audio,
+            copy: true,
+            preemphasis: false,
+            channels: 2,
+            media: Media::Image,
+            image_name: Some("data.bin".into()),
+            image_offset: start,
+            start,
+            length: 150,
+            pregap: 0,
+            mcn: None,
+            isrc: None,
+            cdtext: CdText::default(),
+        };
+        let toc = Toc {
+            entries: vec![toc_entry(1, 0), toc_entry(2, 150)],
+            end_pos: 300,
+            cdtext: CdText::default(),
+        };
+        let opts = test_opts(&dir);
+        let pipe = Pipeline::new(&toc, &opts, &dir);
+        let report = pipe.run().await.expect("the run completes");
+        assert_eq!(report.tracks.len(), 2, "both tracks processed");
+        // the leftover temps were reclaimed …
+        assert!(
+            !dir.join(".track_01.abc123.part").exists(),
+            "leftover temp reclaimed"
+        );
+        assert!(
+            !dir.join(".track_02.def456.part-3").exists(),
+            "leftover temp reclaimed"
+        );
+        // … while unrelated entries survive …
+        assert!(dir.join(".hidden.notes").exists(), "unrelated dotfile kept");
+        assert!(
+            dir.join(".track_03.xyz789.part").is_dir(),
+            "a directory at a temp-shaped name is kept (GC only removes files)"
+        );
+        // … and the run published its artifacts (2 WAVs, one per track)
+        assert_eq!(find_wavs(&dir).len(), 2, "one WAV per track published");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
