@@ -61,6 +61,8 @@ pub enum PipelineError {
     RipperFailed { track: u32, status: String },
     #[error("encoder failed for track {track}: {status}")]
     EncoderFailed { track: u32, status: String },
+    #[error("audio validation failed for track {track}: {detail}")]
+    ValidationFailed { track: u32, detail: String },
     #[error("todo error: {0}")]
     Todo(#[from] todo::TodoError),
     #[error("task join error: {0}")]
@@ -992,16 +994,25 @@ impl<'a> Pipeline<'a> {
             }
             for item in &mut items {
                 let meta = track_meta(self.release.as_ref(), item.number, &disc_id);
+                let entry = self.toc.entries.iter().find(|e| e.number == item.number);
+                // the DAE region length (pregap + audio) from the preserved
+                // TOC: the expected length the validator checks against
+                let expected_blocks = entry.map(|e| e.pregap + e.length).unwrap_or(0);
                 let working = item.encoded_path(self.workdir, spec.ext);
                 let templated =
                     self.workdir
                         .join(naming::track_rel_path(&rules, &meta, item.number, ext));
-                if todo::is_encoded_complete(&working, ext)
-                    || todo::is_encoded_complete(&templated, ext)
+                // resume gate: a previous run's artifact counts only if it
+                // validates as audio of the right format and expected length
+                // (structure + sample count / duration), not merely "exists
+                // and looks complete" — a truncated or wrong-length leftover
+                // is re-ripped instead of silently kept
+                if crate::audio::validate(&working, ext, expected_blocks).is_ok()
+                    || crate::audio::validate(&templated, ext, expected_blocks).is_ok()
                 {
                     item.dae = DaeStatus::Done;
                     item.enc = EncStatus::Done;
-                } else if let Some(e) = self.toc.entries.iter().find(|e| e.number == item.number) {
+                } else if let Some(e) = entry {
                     let wav = item.wav_path(self.workdir);
                     let wav_templated = self.workdir.join(naming::track_rel_path(
                         &rules,
@@ -1009,8 +1020,9 @@ impl<'a> Pipeline<'a> {
                         item.number,
                         "wav",
                     ));
-                    if todo::is_wav_complete(&wav, e.pregap, e.length)
-                        || todo::is_wav_complete(&wav_templated, e.pregap, e.length)
+                    if crate::audio::validate(&wav, "wav", e.pregap + e.length).is_ok()
+                        || crate::audio::validate(&wav_templated, "wav", e.pregap + e.length)
+                            .is_ok()
                     {
                         item.dae = DaeStatus::Done;
                     }
@@ -1229,7 +1241,16 @@ impl<'a> Pipeline<'a> {
                             let _ =
                                 progress::append(&progress_path, &ev(What::DaE, "reading"));
                             if otf {
-                                do_otf(&item, &spec, &opts, &workdir, &meta, fs_failure).await
+                                do_otf(
+                                    &item,
+                                    &spec,
+                                    &opts,
+                                    &workdir,
+                                    &meta,
+                                    entry.pregap + entry.length,
+                                    fs_failure,
+                                )
+                                .await
                             } else {
                                 do_dae(&item, &entry, image.as_deref(), &opts, &workdir).await
                             }
@@ -1313,7 +1334,16 @@ impl<'a> Pipeline<'a> {
                             while loadavg().map_or(false, |l| l >= opts.max_load) {
                                 tokio::time::sleep(Duration::from_secs(1)).await;
                             }
-                            do_enc(&item, &spec, &opts, &workdir, &meta, fs_failure).await
+                            do_enc(
+                                &item,
+                                &spec,
+                                &opts,
+                                &workdir,
+                                &meta,
+                                entry.pregap + entry.length,
+                                fs_failure,
+                            )
+                            .await
                         } => r,
                         _ = wait_abort(abort_rx.clone()) => Err(PipelineError::Aborted),
                     };
@@ -1350,6 +1380,9 @@ impl<'a> Pipeline<'a> {
                             if let Err(e) = cleanup_wav(
                                 &workdir,
                                 &wav,
+                                &enc_path,
+                                &spec.ext,
+                                entry.pregap + entry.length,
                                 &opts,
                                 &db,
                                 &disc_id,
@@ -1582,6 +1615,38 @@ fn rel_path(root: &Path, p: &Path) -> String {
         .into_owned()
 }
 
+/// Flush a file's data to stable storage before it is published or its
+/// directory entry is committed (SAFETY-RULES: durability where promised).
+/// Best-effort: a sync failure is logged by the caller, not fatal (the data is
+/// already written; the sync only guards against a crash losing it).
+fn sync_file(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let file = std::fs::File::open(path)?;
+    // SAFETY: `file` is a valid open fd; fdatasync flushes the file's data
+    // (not necessarily its metadata) to stable storage.
+    let rc = unsafe { libc::fdatasync(file.as_raw_fd()) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Flush a directory's metadata to stable storage so a rename/unlink inside it
+/// survives a crash. Best-effort (logged by the caller, not fatal).
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let file = std::fs::File::open(dir)?;
+    // SAFETY: `file` is a valid open directory fd; fsync flushes the
+    // directory's entries (the rename/unlink) to stable storage.
+    let rc = unsafe { libc::fsync(file.as_raw_fd()) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 /// Mark an artifact deleted in the provenance DB (best-effort).
 async fn db_mark_deleted(
     db: &Option<Arc<Db>>,
@@ -1712,6 +1777,23 @@ async fn do_dae(
     .await;
     match extracted {
         Ok(()) => {
+            // validate the extracted WAV (structure + PCM sample count vs the
+            // expected track length) *before* publishing: a truncated or
+            // header-only read never reaches the working name (the temp is
+            // cleaned up and the error surfaced, never swallowed)
+            let expected_blocks = entry.pregap + entry.length;
+            if let Err(e) = crate::audio::validate(&temp_wav, "wav", expected_blocks) {
+                let _ = crate::fsafety::remove(&temp_wav);
+                return Err(PipelineError::ValidationFailed {
+                    track: item.number,
+                    detail: e.to_string(),
+                });
+            }
+            // durability: sync the temp's data before the rename publishes it,
+            // so a crash after publish does not leave a zero-length file
+            if let Err(e) = sync_file(&temp_wav) {
+                eprintln!(" *warning* wav sync: {e}");
+            }
             // publish the temp WAV atomically to the working name
             crate::fsafety::publish(&temp_wav, &wav)?;
             Ok(())
@@ -1752,6 +1834,7 @@ async fn do_enc(
     opts: &Options,
     workdir: &Path,
     meta: &TrackMeta,
+    expected_blocks: u64,
     fs_failure: FsFailure,
 ) -> Result<(), PipelineError> {
     let ext = spec.ext.trim_start_matches('.');
@@ -1791,26 +1874,32 @@ async fn do_enc(
         &temp_out,
         &item.encoded_path(workdir, spec.ext),
         ext,
+        expected_blocks,
         item.number,
         fs_failure,
     )
 }
 
 /// Validate a temp encoded output and publish it atomically to `final_out`.
-/// On validation failure or an injected disk-full, the temp file is removed
-/// and the final path is left untouched (errors are surfaced, never ignored).
+/// Validation is format-aware (structure + sample count / duration vs the
+/// expected track length), so an incomplete or truncated encode never reaches
+/// the working name. On validation failure or an injected disk-full, the temp
+/// file is removed and the final path is left untouched (errors are surfaced,
+/// never ignored). Before the publish the temp's data is synced, and after it
+/// the directory is synced, so the rename survives a crash (durability).
 fn publish_encoded(
     temp_out: &Path,
     final_out: &Path,
     ext: &str,
+    expected_blocks: u64,
     track: u32,
     fs_failure: FsFailure,
 ) -> Result<(), PipelineError> {
-    if !todo::is_encoded_complete(temp_out, ext) {
+    if let Err(e) = crate::audio::validate(temp_out, ext, expected_blocks) {
         let _ = crate::fsafety::remove(temp_out);
-        return Err(PipelineError::EncoderFailed {
+        return Err(PipelineError::ValidationFailed {
             track,
-            status: "encoded output missing or invalid".to_string(),
+            detail: e.to_string(),
         });
     }
     if fs_failure == FsFailure::EncodePublish {
@@ -1824,7 +1913,17 @@ fn publish_encoded(
             ),
         });
     }
+    // durability: sync the temp's data before the rename publishes it
+    if let Err(e) = sync_file(temp_out) {
+        eprintln!(" *warning* encoded sync: {e}");
+    }
     crate::fsafety::publish(temp_out, final_out)?;
+    // durability: sync the directory so the rename survives a crash
+    if let Some(parent) = final_out.parent() {
+        if let Err(e) = sync_dir(parent) {
+            eprintln!(" *warning* dir sync: {e}");
+        }
+    }
     Ok(())
 }
 
@@ -1837,6 +1936,9 @@ fn publish_encoded(
 async fn cleanup_wav(
     workdir: &Path,
     wav: &Path,
+    encoded: &Path,
+    ext: &str,
+    expected_blocks: u64,
     opts: &Options,
     db: &Option<Arc<Db>>,
     disc_id: &str,
@@ -1856,8 +1958,28 @@ async fn cleanup_wav(
             ),
         });
     }
-    db_mark_deleted(db, workdir, disc_id, track, wav).await;
+    // validation gate: before deleting the source WAV, confirm the encoded
+    // artifact is valid audio (structure + expected length). If it does not
+    // validate, the WAV — the only known-good copy — is kept and the error is
+    // surfaced, never silently discarded.
+    if let Err(e) = crate::audio::validate(encoded, ext, expected_blocks) {
+        return Err(PipelineError::ValidationFailed {
+            track,
+            detail: format!("encoded artifact failed pre-cleanup validation: {e}"),
+        });
+    }
+    // delete the source WAV first (physically): on failure the `?` surfaces
+    // it and the DB is left untouched — the DB never claims a deletion that
+    // did not happen.
     crate::fsafety::remove(wav)?;
+    // persist the unlink before recording it, so the deletion survives a crash
+    if let Some(parent) = wav.parent() {
+        if let Err(e) = sync_dir(parent) {
+            eprintln!(" *warning* cleanup dir sync: {e}");
+        }
+    }
+    // only then record the deletion in the provenance DB
+    db_mark_deleted(db, workdir, disc_id, track, wav).await;
     Ok(())
 }
 
@@ -2071,6 +2193,7 @@ async fn do_otf(
     opts: &Options,
     workdir: &Path,
     meta: &TrackMeta,
+    expected_blocks: u64,
     fs_failure: FsFailure,
 ) -> Result<(), PipelineError> {
     let ext = spec.ext.trim_start_matches('.');
@@ -2163,6 +2286,7 @@ async fn do_otf(
         &temp_out,
         &item.encoded_path(workdir, spec.ext),
         ext,
+        expected_blocks,
         item.number,
         fs_failure,
     )
@@ -2209,6 +2333,27 @@ mod tests {
             isrc: None,
             cdtext: CdText::default(),
         }
+    }
+
+    /// A minimal structurally-valid FLAC: `fLaC` magic + a STREAMINFO block
+    /// (18 bytes, 44.1 kHz / 2 ch / 16-bit, total_samples unknown so the
+    /// sample-count check is skipped) + a tiny audio-frames section. Passes
+    /// [`crate::audio::validate`] for any expected length.
+    fn valid_flac() -> Vec<u8> {
+        let mut out = b"fLaC".to_vec();
+        // STREAMINFO block header: is_last=0, type=0, length=18
+        out.extend_from_slice(&[0x00, 0x00, 0x00, 0x12]);
+        // min block (4096), max block (4096), min frame (0), max frame (0)
+        out.extend_from_slice(&[0x10, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        // packed stream parameters: sample_rate 44100 (20b) << 44,
+        // channels-1 = 1 (3b) << 41, bps-1 = 15 (5b) << 36, total_samples 0
+        let packed: u64 = (44100u64 << 44) | (1u64 << 41) | (15u64 << 36);
+        out.extend_from_slice(&packed.to_be_bytes());
+        // terminating metadata block: is_last=1, type=1 (PADDING), length 0
+        out.extend_from_slice(&[0x81, 0x00, 0x00, 0x00, 0x00]);
+        // audio-frames section (non-empty, so the structural check passes)
+        out.extend_from_slice(&[0x00, 0x00, 0x00]);
+        out
     }
 
     #[test]
@@ -2828,11 +2973,16 @@ mod tests {
         // final path; the temp file is consumed by the rename.
         let dir = temp_workdir("publish-ok");
         let temp = crate::fsafety::temp_path(&dir, "track_01.flac");
-        std::fs::write(&temp, b"fLaC\x00\x00\x00\x22").unwrap();
+        let flac = valid_flac();
+        std::fs::write(&temp, &flac).unwrap();
         let final_out = dir.join("track_01.flac");
-        publish_encoded(&temp, &final_out, "flac", 1, FsFailure::None).unwrap();
+        publish_encoded(&temp, &final_out, "flac", 150, 1, FsFailure::None).unwrap();
         assert!(final_out.is_file(), "published to the final path");
-        assert_eq!(std::fs::read(&final_out).unwrap(), b"fLaC\x00\x00\x00\x22");
+        assert_eq!(
+            std::fs::read(&final_out).unwrap(),
+            flac,
+            "the valid FLAC is published byte-for-byte"
+        );
         assert!(!temp.exists(), "temp file consumed by the rename");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2843,18 +2993,19 @@ mod tests {
         // content (the sentinel is not clobbered) and the temp is cleaned up.
         let dir = temp_workdir("publish-diskfull");
         let final_out = dir.join("track_01.flac");
-        std::fs::write(&final_out, b"fLaC-SENTINEL").unwrap();
+        let sentinel = valid_flac();
+        std::fs::write(&final_out, &sentinel).unwrap();
         let temp = crate::fsafety::temp_path(&dir, "track_01.flac");
-        std::fs::write(&temp, b"fLaC-new-content").unwrap();
-        let err =
-            publish_encoded(&temp, &final_out, "flac", 1, FsFailure::EncodePublish).unwrap_err();
+        std::fs::write(&temp, valid_flac()).unwrap();
+        let err = publish_encoded(&temp, &final_out, "flac", 150, 1, FsFailure::EncodePublish)
+            .unwrap_err();
         assert!(
             matches!(err, PipelineError::Io { .. }),
             "disk-full surfaces as an Io error"
         );
         assert_eq!(
             std::fs::read(&final_out).unwrap(),
-            b"fLaC-SENTINEL",
+            sentinel,
             "the sentinel is untouched (publish did not happen)"
         );
         assert!(!temp.exists(), "temp cleaned up after the injected failure");
@@ -2865,20 +3016,23 @@ mod tests {
     fn publish_encoded_invalid_temp_does_not_replace_valid() {
         // #6: a failed / partial encode (no format magic) cannot replace a
         // valid FLAC at the final path; the invalid temp is removed and the
-        // valid final file is left untouched.
+        // valid final file is left untouched. The failure surfaces as a
+        // validation error (the new format-aware gate), not a generic encoder
+        // failure.
         let dir = temp_workdir("publish-invalid");
         let final_out = dir.join("track_01.flac");
-        std::fs::write(&final_out, b"fLaC-VALID").unwrap();
+        let valid = valid_flac();
+        std::fs::write(&final_out, &valid).unwrap();
         let temp = crate::fsafety::temp_path(&dir, "track_01.flac");
         std::fs::write(&temp, b"junk-no-magic").unwrap();
-        let err = publish_encoded(&temp, &final_out, "flac", 1, FsFailure::None).unwrap_err();
+        let err = publish_encoded(&temp, &final_out, "flac", 150, 1, FsFailure::None).unwrap_err();
         assert!(
-            matches!(err, PipelineError::EncoderFailed { track: 1, .. }),
-            "invalid output surfaces as an encoder failure"
+            matches!(err, PipelineError::ValidationFailed { track: 1, .. }),
+            "invalid output surfaces as a validation failure"
         );
         assert_eq!(
             std::fs::read(&final_out).unwrap(),
-            b"fLaC-VALID",
+            valid,
             "the valid FLAC is not replaced"
         );
         assert!(!temp.exists(), "the invalid temp is removed");
@@ -2891,11 +3045,27 @@ mod tests {
         let dir = temp_workdir("cleanup-ok");
         let wav = dir.join("track_01.wav");
         std::fs::write(&wav, b"RIFF\x00\x00\x00\x00WAVE").unwrap();
+        // the encoded artifact must validate (structure + length) before the
+        // source WAV is deleted
+        let encoded = dir.join("track_01.flac");
+        std::fs::write(&encoded, valid_flac()).unwrap();
         let opts = Options::default();
-        cleanup_wav(&dir, &wav, &opts, &None, "disc-X", 1, FsFailure::None)
-            .await
-            .unwrap();
+        cleanup_wav(
+            &dir,
+            &wav,
+            &encoded,
+            "flac",
+            1,
+            &opts,
+            &None,
+            "disc-X",
+            1,
+            FsFailure::None,
+        )
+        .await
+        .unwrap();
         assert!(!wav.exists(), "WAV removed after cleanup");
+        assert!(encoded.exists(), "the encoded artifact is kept");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2906,10 +3076,23 @@ mod tests {
         let dir = temp_workdir("cleanup-diskfull");
         let wav = dir.join("track_01.wav");
         std::fs::write(&wav, b"RIFF\x00\x00\x00\x00WAVE").unwrap();
+        let encoded = dir.join("track_01.flac");
+        std::fs::write(&encoded, valid_flac()).unwrap();
         let opts = Options::default();
-        let err = cleanup_wav(&dir, &wav, &opts, &None, "disc-X", 1, FsFailure::WavCleanup)
-            .await
-            .unwrap_err();
+        let err = cleanup_wav(
+            &dir,
+            &wav,
+            &encoded,
+            "flac",
+            1,
+            &opts,
+            &None,
+            "disc-X",
+            1,
+            FsFailure::WavCleanup,
+        )
+        .await
+        .unwrap_err();
         assert!(
             matches!(err, PipelineError::Io { .. }),
             "the cleanup failure is surfaced"
@@ -2924,12 +3107,62 @@ mod tests {
         let dir = temp_workdir("cleanup-keep");
         let wav = dir.join("track_01.wav");
         std::fs::write(&wav, b"RIFF\x00\x00\x00\x00WAVE").unwrap();
+        let encoded = dir.join("track_01.flac");
+        std::fs::write(&encoded, valid_flac()).unwrap();
         let mut opts = Options::default();
         opts.keep_wavs = true;
-        cleanup_wav(&dir, &wav, &opts, &None, "disc-X", 1, FsFailure::None)
-            .await
-            .unwrap();
+        cleanup_wav(
+            &dir,
+            &wav,
+            &encoded,
+            "flac",
+            1,
+            &opts,
+            &None,
+            "disc-X",
+            1,
+            FsFailure::None,
+        )
+        .await
+        .unwrap();
         assert!(wav.exists(), "WAV kept when keep_wavs is set");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cleanup_wav_invalid_encoded_keeps_wav() {
+        // validation gate: when the encoded artifact fails to validate (no
+        // format magic), the source WAV — the only known-good copy — is kept
+        // and the failure is surfaced, never silently discarded.
+        let dir = temp_workdir("cleanup-invalid-encoded");
+        let wav = dir.join("track_01.wav");
+        std::fs::write(&wav, b"RIFF\x00\x00\x00\x00WAVE").unwrap();
+        // an invalid encoded artifact (no format magic)
+        let encoded = dir.join("track_01.flac");
+        std::fs::write(&encoded, b"junk-no-magic").unwrap();
+        let opts = Options::default();
+        let err = cleanup_wav(
+            &dir,
+            &wav,
+            &encoded,
+            "flac",
+            150,
+            &opts,
+            &None,
+            "disc-X",
+            1,
+            FsFailure::None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, PipelineError::ValidationFailed { track: 1, .. }),
+            "the invalid encoded artifact surfaces as a validation failure"
+        );
+        assert!(
+            wav.exists(),
+            "the source WAV is kept (the only known-good copy)"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3321,6 +3554,32 @@ mod tests {
         );
         // both tracks are present again (the deleted one was re-ripped)
         assert_eq!(find_wavs(&dir).len(), 2, "both tracks present after retry");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resume_gate_rejects_invalid_leftover() {
+        // the resume gate uses audio::validate: a leftover that does not
+        // validate as audio of the expected length (here a truncated WAV —
+        // valid RIFF magic but a data chunk cut short) is re-ripped rather
+        // than silently kept as "complete".
+        let dir = temp_workdir("resume-gate");
+        let toc = test_toc(&[(0, 150)]); // one track, 150 blocks
+        write_test_image(&dir, 1000);
+        let opts = test_opts(&dir);
+        // place a truncated leftover at the working name: a full WAV cut to
+        // 60 bytes (header + a sliver of the data chunk)
+        let item = TodoItem::new(1);
+        let wav = item.wav_path(&dir);
+        let full = wav_from_pcm(&vec![0x2C; 150 * 2352]);
+        std::fs::write(&wav, &full[..60]).unwrap();
+        // run: the invalid leftover is rejected and the track is re-ripped
+        Pipeline::new(&toc, &opts, &dir).run().await.unwrap();
+        // exactly one WAV, now a valid 150-block rip (not the truncated one)
+        let wavs = find_wavs(&dir);
+        assert_eq!(wavs.len(), 1, "one track ripped");
+        crate::audio::validate(&wavs[0], "wav", 150)
+            .expect("the re-ripped WAV validates at the expected length");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

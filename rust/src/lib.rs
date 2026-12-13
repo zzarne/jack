@@ -11,6 +11,7 @@
 //! See README.md for the full design.
 
 pub mod albumart;
+pub mod audio;
 #[cfg(system_paranoia)]
 pub mod cdda;
 #[cfg(system_paranoia)]
