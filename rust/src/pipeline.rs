@@ -296,6 +296,66 @@ pub fn encoder_spec(name: &str) -> Result<EncoderSpec, PipelineError> {
     Ok(spec)
 }
 
+/// A built-in encoder target: name, output ext, installed state here, and the
+/// install hint for the detected package manager (apt/pacman/dnf; generic
+/// "not installed" when none is found).
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct EncoderTarget {
+    pub name: &'static str,
+    pub ext: &'static str,
+    pub installed: bool,
+    pub hint: String,
+}
+
+const ENCODER_TARGETS: &[(&str, &str, &str)] = &[
+    ("oggenc", ".ogg", "vorbis-tools"),
+    ("flac", ".flac", "flac"),
+    ("lame", ".mp3", "lame"),
+    ("fdkaac", ".m4a", "fdkaac"),
+];
+
+fn which(name: &str) -> bool {
+    let Ok(path) = std::env::var("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path).any(|d| d.join(name).is_file())
+}
+
+/// The first available package manager + its install command prefix.
+fn package_manager() -> Option<&'static str> {
+    for pm in ["apt", "pacman", "dnf"] {
+        if which(pm) {
+            return Some(pm);
+        }
+    }
+    None
+}
+
+fn pm_install_cmd(pm: &str) -> &'static str {
+    match pm {
+        "pacman" => "pacman -S",
+        "dnf" => "dnf install",
+        _ => "apt install",
+    }
+}
+
+/// Probe the built-in encoder targets: installed state + PM-aware hint.
+pub fn encoder_targets() -> Vec<EncoderTarget> {
+    let pm = package_manager();
+    ENCODER_TARGETS
+        .iter()
+        .map(|(name, ext, pkg)| EncoderTarget {
+            name,
+            ext,
+            installed: which(name),
+            hint: match pm {
+                Some(pm) => format!("{} {pkg}", pm_install_cmd(pm)),
+                None => format!("not installed ({pkg})"),
+            },
+        })
+        .collect()
+}
+
 /// Substitute placeholders in a command template and build the argv vector.
 /// `out` is the encoder's output path (`%o`) — callers pass a unique temp
 /// path so the encode can be validated and then published atomically.
@@ -1360,64 +1420,125 @@ impl<'a> Pipeline<'a> {
                     // queued: the WAV is ready and waiting for an encoder slot
                     report.enc = EncStatus::Queued;
                     emit(report.dae, report.enc);
-                    let enc_result = tokio::select! {
-                        r = async {
-                            let _enc = enc_sem.acquire().await.expect("enc semaphore");
-                            // encoding: the encoder slot is held (the ENC
-                            // stage only runs once the DAE is done)
-                            emit(DaeStatus::Done, EncStatus::Encoding);
-                            let _ = progress::append(&progress_path, &ev(What::Enc, "encoding"));
-                            while loadavg().map_or(false, |l| l >= opts.max_load) {
-                                tokio::time::sleep(Duration::from_secs(1)).await;
-                            }
-                            do_enc(
-                                &item,
-                                &spec,
-                                &opts,
-                                &workdir,
-                                &meta,
-                                entry.pregap + entry.length,
-                                fs_failure,
-                            )
-                            .await
-                        } => r,
-                        _ = wait_abort(abort_rx.clone()) => Err(PipelineError::Aborted),
+                    // multi-target: run each checked encoder target in turn;
+                    // the WAV is kept when keep_wavs is set, else cleaned once
+                    // after all targets succeed
+                    let targets: Vec<String> = if opts.targets.is_empty() {
+                        vec![opts.encoder_name.clone()]
+                    } else {
+                        opts.targets.clone()
                     };
-                    match enc_result {
-                        Ok(()) => {
-                            report.enc = EncStatus::Done;
-                            let _ = progress::append(&progress_path, &ev(What::Enc, "done"));
-                            // provenance: record the encoded artifact (derived
-                            // from the WAV) and mark the WAV deleted when it is
-                            // not kept
-                            let enc_path = item.encoded_path(&workdir, spec.ext);
-                            let settings = serde_json::json!({
-                                "quality": opts.quality,
-                                "bitrate": opts.bitrate,
-                                "vbr": opts.vbr,
-                            })
-                            .to_string();
-                            db_record_artifact(
-                                &db,
-                                &opts.workdir,
-                                &disc_id,
-                                item.number,
-                                spec.ext.trim_start_matches('.'),
-                                &enc_path,
-                                Some(opts.encoder_name.clone()),
-                                Some(settings),
-                                wav.to_string_lossy().as_ref(),
-                            )
-                            .await;
-                            // WAV cleanup (error-surfacing): a failure here is
-                            // non-fatal — the encoded output is already
-                            // published — so it is logged as an `err` event
-                            // rather than failing the track.
+                    let mut all_ok = true;
+                    let mut aborted = false;
+                    let mut aborted_ext = spec.ext.to_string();
+                    let mut last_ok_ext = spec.ext.to_string();
+                    for tname in &targets {
+                        let ts = match encoder_spec(tname) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                all_ok = false;
+                                let msg = e.to_string();
+                                set_track_error(&shared, item.number, &msg);
+                                let _ = progress::append(&progress_path, &ev(What::Error, &msg));
+                                continue;
+                            }
+                        };
+                        let enc_result = tokio::select! {
+                            r = async {
+                                let _enc = enc_sem.acquire().await.expect("enc semaphore");
+                                // encoding: the encoder slot is held (the ENC
+                                // stage only runs once the DAE is done)
+                                emit(DaeStatus::Done, EncStatus::Encoding);
+                                let _ = progress::append(&progress_path, &ev(What::Enc, "encoding"));
+                                while loadavg().map_or(false, |l| l >= opts.max_load) {
+                                    tokio::time::sleep(Duration::from_secs(1)).await;
+                                }
+                                do_enc(
+                                    &item,
+                                    &ts,
+                                    &opts,
+                                    &workdir,
+                                    &meta,
+                                    entry.pregap + entry.length,
+                                    fs_failure,
+                                )
+                                .await
+                            } => r,
+                            _ = wait_abort(abort_rx.clone()) => Err(PipelineError::Aborted),
+                        };
+                        match enc_result {
+                            Ok(()) => {
+                                let _ = progress::append(&progress_path, &ev(What::Enc, "done"));
+                                // provenance: record the encoded artifact (derived
+                                // from the WAV) per target
+                                let enc_path = item.encoded_path(&workdir, ts.ext);
+                                last_ok_ext = ts.ext.to_string();
+                                let settings = serde_json::json!({
+                                    "quality": opts.quality,
+                                    "bitrate": opts.bitrate,
+                                    "vbr": opts.vbr,
+                                })
+                                .to_string();
+                                db_record_artifact(
+                                    &db,
+                                    &opts.workdir,
+                                    &disc_id,
+                                    item.number,
+                                    ts.ext.trim_start_matches('.'),
+                                    &enc_path,
+                                    Some(tname.clone()),
+                                    Some(settings),
+                                    wav.to_string_lossy().as_ref(),
+                                )
+                                .await;
+                            }
+                            Err(PipelineError::Aborted) => {
+                                aborted = true;
+                                aborted_ext = ts.ext.to_string();
+                                break;
+                            }
+                            Err(e) => {
+                                all_ok = false;
+                                let msg = e.to_string();
+                                set_track_error(&shared, item.number, &msg);
+                                let _ = progress::append(&progress_path, &ev(What::Error, &msg));
+                            }
+                        }
+                    }
+                    if aborted {
+                        // hard abort: remove the partial output, mark aborted.
+                        // Cleanup-error policy (SAFETY-RULES: never silently
+                        // ignore destructive-op errors): a missing partial output
+                        // is success (idempotent); any other removal error is
+                        // logged as an `err` progress event.
+                        report.enc = EncStatus::Aborted;
+                        let partial = item.encoded_path(&workdir, &aborted_ext);
+                        match tokio::fs::remove_file(&partial).await {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => {
+                                let _ = progress::append(
+                                    &progress_path,
+                                    &ev(
+                                        What::Error,
+                                        &format!("abort cleanup of {}: {e}", partial.display()),
+                                    ),
+                                );
+                            }
+                        }
+                    } else if all_ok {
+                        report.enc = EncStatus::Done;
+                        // WAV cleanup (error-surfacing): a failure here is
+                        // non-fatal — the encoded output is already published —
+                        // so it is logged as an `err` event rather than failing
+                        // the track. Skipped when the WAV is a requested target.
+                        if !opts.keep_wavs {
+                            let enc_path = item.encoded_path(&workdir, &last_ok_ext);
                             if let Err(e) = cleanup_wav(
                                 &workdir,
                                 &wav,
                                 &enc_path,
-                                &spec.ext,
+                                &last_ok_ext,
                                 entry.pregap + entry.length,
                                 &opts,
                                 &db,
@@ -1433,35 +1554,8 @@ impl<'a> Pipeline<'a> {
                                 );
                             }
                         }
-                        Err(PipelineError::Aborted) => {
-                            // hard abort: remove the partial output, mark
-                            // aborted. Cleanup-error policy (SAFETY-RULES:
-                            // never silently ignore destructive-op errors):
-                            // a missing partial output is success
-                            // (idempotent); any other removal error is logged
-                            // as an `err` progress event.
-                            report.enc = EncStatus::Aborted;
-                            let partial = item.encoded_path(&workdir, spec.ext);
-                            match tokio::fs::remove_file(&partial).await {
-                                Ok(()) => {}
-                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                                Err(e) => {
-                                    let _ = progress::append(
-                                        &progress_path,
-                                        &ev(
-                                            What::Error,
-                                            &format!("abort cleanup of {}: {e}", partial.display()),
-                                        ),
-                                    );
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            report.enc = EncStatus::Failed;
-                            let msg = e.to_string();
-                            set_track_error(&shared, item.number, &msg);
-                            let _ = progress::append(&progress_path, &ev(What::Error, &msg));
-                        }
+                    } else {
+                        report.enc = EncStatus::Failed;
                     }
                     emit(report.dae, report.enc);
                 } else if otf && report.dae == DaeStatus::Done && report.enc != EncStatus::Done {
@@ -2391,6 +2485,25 @@ mod tests {
         // audio-frames section (non-empty, so the structural check passes)
         out.extend_from_slice(&[0x00, 0x00, 0x00]);
         out
+    }
+
+    #[test]
+    fn encoder_targets_probe_shapes() {
+        let t = crate::pipeline::encoder_targets();
+        assert_eq!(t.len(), 4, "the four built-in encoder targets");
+        let exts: Vec<&str> = t.iter().map(|x| x.ext).collect();
+        for want in [".ogg", ".flac", ".mp3", ".m4a"] {
+            assert!(exts.contains(&want), "target ext {want}");
+        }
+        for x in &t {
+            assert!(!x.hint.is_empty(), "install hint present for {}", x.name);
+            assert_eq!(
+                x.installed,
+                crate::pipeline::which(x.name),
+                "installed reflects PATH for {}",
+                x.name
+            );
+        }
     }
 
     #[test]

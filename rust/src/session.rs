@@ -50,6 +50,7 @@ use crate::workdir;
 pub const EDITABLE: &[&str] = &[
     "device",
     "encoder_name",
+    "targets",
     "vbr",
     "quality",
     "bitrate",
@@ -80,6 +81,8 @@ pub const EDITABLE: &[&str] = &[
 /// rest (device, workdir search, terminal, …) stay global.
 pub const CD_EDITABLE: &[&str] = &[
     "encoder_name",
+    "targets",
+    "keep_wavs",
     "vbr",
     "quality",
     "bitrate",

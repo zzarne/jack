@@ -624,6 +624,9 @@ pub struct Options {
     /// drive in device mode (toc < catalog-isrc < cd-text < pregaps).
     pub toc_effort: TocEffort,
     pub encoder_name: String,
+    /// Encoder targets to produce (the web targets checklist); multi-encode:
+    /// each listed encoder is run. Empty = the single `encoder_name`.
+    pub targets: Vec<String>,
     pub vbr: bool,
     pub quality: i32,
     pub bitrate: u32,
@@ -704,6 +707,7 @@ impl Default for Options {
             ripper_mode: RipperMode::Lib,
             toc_effort: TocEffort::CatalogIsrc,
             encoder_name: "oggenc".to_string(),
+            targets: vec![],
             vbr: true,
             quality: 6,
             bitrate: 160,
@@ -815,6 +819,13 @@ impl Options {
             }
             // `encoder` is the original's key for the encoder name
             "encoder_name" | "encoder" => self.encoder_name = need_value(key, value)?.to_string(),
+            "targets" => {
+                self.targets = need_value(key, value)?
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
             "vbr" => self.vbr = need_bool(key, value)?,
             // `vbr_quality` is the original's key for the VBR quality; the
             // original allowed a float (e.g. 6.5), so parse a number and
@@ -1084,6 +1095,7 @@ impl Options {
         );
         add("toc_effort", self.toc_effort.as_str().to_string());
         add("encoder_name", self.encoder_name.clone());
+        add("targets", self.targets.join(","));
         add("vbr", self.vbr.to_string());
         add("quality", self.quality.to_string());
         add("bitrate", self.bitrate.to_string());
@@ -1593,6 +1605,12 @@ quality: 7
     fn get_option_value() {
         let opts = Options::default();
         assert_eq!(opts.get("encoder_name").as_deref(), Some("oggenc"));
+        // targets round-trip through the rc entries
+        let mut o2 = opts.clone();
+        o2.apply_rc(&RcEntry::new("targets", Some("flac,lame".into())))
+            .unwrap();
+        assert_eq!(o2.targets, vec!["flac".to_string(), "lame".to_string()]);
+        assert_eq!(o2.get("targets").as_deref(), Some("flac,lame"));
         assert_eq!(opts.get("vbr").as_deref(), Some("true"));
         assert_eq!(opts.get("tracks"), None); // unset option omitted
         assert_eq!(opts.get("nope"), None);

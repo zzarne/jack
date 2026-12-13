@@ -195,6 +195,7 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/delete-artifact", post(post_delete_artifact))
         .route("/api/artifacts", get(get_artifacts))
         .route("/api/settings", get(get_settings).post(post_settings))
+        .route("/api/encoders", get(get_encoders))
         .route("/api/library", get(get_library))
         .route("/api/library/art", get(get_library_art))
         .route("/api/library/import", post(post_import_library))
@@ -1124,6 +1125,13 @@ fn audio_mime(path: &std::path::Path) -> &'static str {
 
 /// Current settings as a JSON object (rc key → string value): the global set
 /// (no `disc`) or a disc tab's rip-relevant subset (`?disc=`).
+/// GET /api/encoders — the built-in encoder targets + installed state + the
+/// install hint for the detected package manager (drives the settings
+/// targets checklist: uninstalled targets are disabled + hinted).
+async fn get_encoders() -> Json<Value> {
+    Json(json!({ "targets": crate::pipeline::encoder_targets() }))
+}
+
 async fn get_settings(
     State(state): State<Arc<WebState>>,
     Query(params): Query<HashMap<String, String>>,
@@ -1276,6 +1284,11 @@ button { background: #1d4d8f; color: #fff; border: 0; padding: .4rem .8rem;
 button:disabled { background: #333; color: #888; cursor: default; }
 #settings-status { margin-left: .6rem; }
 #settings-disclosure summary { font-size: 1rem; font-weight: 600; color: #9cf; cursor: pointer; margin: 2rem 0 1rem; }
+/* targets checklist: wav + encoder rows, uninstalled disabled + hinted */
+.targets-wide { display: flex; flex-direction: column; gap: .25rem; }
+.targets-label { color: #8b949e; font-size: .85rem; }
+.targets-row { display: flex; align-items: center; gap: .5rem; }
+.targets-hint { color: #d29922; font-size: .8rem; }
 .topbar { display: flex; justify-content: space-between; align-items: center;
           flex-wrap: wrap; gap: .6rem; margin-bottom: .8rem; }
 .view-toggle { display: inline-flex; border: 1px solid #444; border-radius: .3rem;
@@ -1522,8 +1535,14 @@ tr.track-details > td { background: #1a1a1a; border-bottom: 1px solid #333;
 <form id="settings-form">
   <label for="f-device" class="wide">device (cdrom drive or disc image; the + button reads this)</label>
   <input id="f-device" name="device" type="text" class="wide">
-  <label for="f-encoder_name">encoder</label>
-  <input id="f-encoder_name" name="encoder_name" type="text">
+  <div class="wide targets-wide">
+    <span class="targets-label">targets (what this rip produces; uninstalled encoders are disabled)</span>
+    <div class="targets-row"><label for="f-keep_wavs">keep WAV (.wav)</label><input id="f-keep_wavs" name="keep_wavs" type="checkbox"><span class="targets-hint" id="hint-wav"></span></div>
+    <div class="targets-row"><label for="f-t-oggenc">.ogg (oggenc)</label><input id="f-t-oggenc" name="targets" value="oggenc" type="checkbox"><span class="targets-hint" id="hint-oggenc"></span></div>
+    <div class="targets-row"><label for="f-t-flac">.flac (flac)</label><input id="f-t-flac" name="targets" value="flac" type="checkbox"><span class="targets-hint" id="hint-flac"></span></div>
+    <div class="targets-row"><label for="f-t-lame">.mp3 (lame)</label><input id="f-t-lame" name="targets" value="lame" type="checkbox"><span class="targets-hint" id="hint-lame"></span></div>
+    <div class="targets-row"><label for="f-t-fdkaac">.m4a (fdkaac)</label><input id="f-t-fdkaac" name="targets" value="fdkaac" type="checkbox"><span class="targets-hint" id="hint-fdkaac"></span></div>
+  </div>
   <label for="f-quality">quality (VBR, -1..10)</label>
   <input id="f-quality" name="quality" type="number" min="-1" max="10">
   <label for="f-bitrate">bitrate (CBR, kbit/s)</label>
@@ -1541,8 +1560,7 @@ tr.track-details > td { background: #1a1a1a; border-bottom: 1px solid #333;
   <input id="f-max_load" name="max_load" type="number" step="0.1">
   <label for="f-vbr">variable bitrate</label>
   <input id="f-vbr" name="vbr" type="checkbox">
-  <label for="f-keep_wavs">keep WAVs</label>
-  <input id="f-keep_wavs" name="keep_wavs" type="checkbox">
+
   <label for="f-artifacts_with_tracks" class="wide">artifacts with tracks (progress/toc/metadata/art in the album dir, as the original; off = at the workdir root, metadata/art cache-only)</label>
   <input id="f-artifacts_with_tracks" name="artifacts_with_tracks" type="checkbox">
   <label for="f-set_tag">write tags</label>
@@ -1738,6 +1756,30 @@ function applySettings(s) {
       else el.value = s[key];
     }
   }
+  // the targets checklist reflects the stored target list
+  const snapTargets = String(s['targets'] || '')
+    .split(',')
+    .map((x) => x.trim())
+    .filter(Boolean);
+  document.querySelectorAll('#settings-form [name="targets"]').forEach((el) => {
+    el.checked = snapTargets.includes(el.value);
+  });
+}
+
+// disable uninstalled encoder targets + show the package-manager install hint
+async function renderTargetHints() {
+  let d;
+  try {
+    d = await (await fetch('/api/encoders')).json();
+  } catch (e) {
+    return;
+  }
+  for (const t of d.targets || []) {
+    const hint = document.getElementById('hint-' + t.name);
+    if (hint) hint.textContent = t.installed ? '' : t.hint;
+    const cb = document.querySelector('#settings-form [name="targets"][value="' + t.name + '"]');
+    if (cb && !t.installed) cb.disabled = true;
+  }
 }
 
 // --- settings auto-save (no explicit save button) ---
@@ -1747,8 +1789,13 @@ function collectSettings() {
   const edits = {};
   for (const el of document.querySelectorAll('#settings-form [name]')) {
     if (el.style.display === 'none') continue; // skip context-inapplicable fields
+    if (el.name === 'targets') continue; // gathered as a list below
     edits[el.name] = el.type === 'checkbox' ? (el.checked ? 'true' : 'false') : el.value;
   }
+  // the targets checklist is a list of checked encoder values
+  edits['targets'] = Array.from(
+    document.querySelectorAll('#settings-form [name="targets"]:checked')
+  ).map((el) => el.value).join(',');
   return edits;
 }
 function scheduleAutoSave() {
@@ -1983,6 +2030,7 @@ document.addEventListener('keydown', (e) => {
 // start polling immediately, then every 15s
 checkHealth();
 setInterval(checkHealth, HEALTH_MS);
+renderTargetHints();
 
 function badge(s, err) {
   const b = document.createElement('span');
@@ -3412,6 +3460,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn encoders_endpoint_lists_targets() {
+        let Json(v) = get_encoders().await;
+        let arr = v["targets"].as_array().unwrap();
+        assert_eq!(arr.len(), 4);
+        for t in arr {
+            assert!(t["name"].is_string() && t["ext"].is_string());
+            assert!(t["installed"].is_boolean() && t["hint"].is_string());
+        }
+    }
+
+    #[tokio::test]
     async fn track_audio_falls_back_to_wav_when_enc_record_is_stale() {
         // a non-deleted enc record whose file is gone (stale workdir) must not
         // hide a playable wav: the pick skips unresolvable records
@@ -3631,6 +3690,12 @@ mod tests {
         assert!(PAGE.contains("if (err) b.title = err"));
         assert!(PAGE.contains("stage-error"));
         assert!(PAGE.contains("details-error"));
+        // targets checklist (multi + wav) + installed/hint wiring
+        assert!(PAGE.contains("f-t-oggenc"));
+        assert!(PAGE.contains("targets-label"));
+        assert!(PAGE.contains("hint-oggenc"));
+        assert!(PAGE.contains("/api/encoders"));
+        assert!(PAGE.contains("renderTargetHints"));
     }
 
     #[tokio::test]
