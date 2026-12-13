@@ -570,8 +570,7 @@ mod tests {
 
     #[test]
     fn scan_workdir_groups_albums_and_images() {
-        let dir = std::env::temp_dir().join("jackrs-lib-scan");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::fsafety::test_temp_dir("lib-scan");
         std::fs::create_dir_all(dir.join("Album/sub")).unwrap();
         std::fs::write(dir.join("Album/01.t.flac"), b"x").unwrap();
         std::fs::write(dir.join("Album/cover.jpg"), b"x").unwrap();
@@ -597,8 +596,7 @@ mod tests {
 
     #[test]
     fn scan_cache_round_trip_per_workdir() {
-        let dir = std::env::temp_dir().join("jackrs-lib-cache");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::fsafety::test_temp_dir("lib-cache");
         let cache = ScanCache::with_dir(dir.clone());
         let w1 = Path::new("/lib/one");
         let w2 = Path::new("/lib/two");
@@ -616,10 +614,8 @@ mod tests {
 
     #[test]
     fn ensure_autoscans_when_empty_and_honors_force() {
-        let work = std::env::temp_dir().join("jackrs-lib-work");
-        let cache_dir = std::env::temp_dir().join("jackrs-lib-cache2");
-        let _ = std::fs::remove_dir_all(&work);
-        let _ = std::fs::remove_dir_all(&cache_dir);
+        let work = crate::fsafety::test_temp_dir("lib-work");
+        let cache_dir = crate::fsafety::test_temp_dir("lib-cache2");
         std::fs::create_dir_all(work.join("Album")).unwrap();
         std::fs::write(work.join("Album/t.flac"), b"x").unwrap();
         let cache = ScanCache::with_dir(cache_dir.clone());
@@ -732,8 +728,7 @@ mod tests {
 
     #[test]
     fn detect_untracked_trusts_form_file_when_present() {
-        let dir = std::env::temp_dir().join("jackrs-lib-untracked-form");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::fsafety::test_temp_dir("lib-untracked-form");
         std::fs::create_dir_all(dir.join("Accept - 2002 - Russian Roulette")).unwrap();
         std::fs::write(
             dir.join("Accept - 2002 - Russian Roulette/jack.musicbrainz"),
@@ -765,8 +760,7 @@ mod tests {
 
     #[test]
     fn detect_untracked_falls_back_to_dir_name_without_jack_files() {
-        let dir = std::env::temp_dir().join("jackrs-lib-untracked-tags");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::fsafety::test_temp_dir("lib-untracked-tags");
         std::fs::create_dir_all(dir.join("Mystery Dir")).unwrap();
         // junk-byte audio files: tag reading fails, so the dir name is the album
         std::fs::write(dir.join("Mystery Dir/01.a.flac"), b"junk").unwrap();
@@ -787,8 +781,7 @@ mod tests {
 
     #[test]
     fn disc_id_for_toc_or_synthetic() {
-        let dir = std::env::temp_dir().join("jackrs-lib-discid");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::fsafety::test_temp_dir("lib-discid");
 
         // no jack.toc → deterministic synthetic local-<hash> id
         std::fs::create_dir_all(dir.join("No Toc Album")).unwrap();

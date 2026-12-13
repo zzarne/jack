@@ -1003,8 +1003,7 @@ mod tests {
 
     #[test]
     fn cache_roundtrip() {
-        let dir = std::env::temp_dir().join("jackrs-meta-cache");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::fsafety::test_temp_dir("meta-cache");
         let cache = Cache::with_dir(dir.clone());
         let result = MetadataResult {
             releases: vec![Release {
@@ -1027,9 +1026,7 @@ mod tests {
 
     #[test]
     fn write_form_file_rotates_and_shapes() {
-        let dir = std::env::temp_dir().join(format!("jackrs-formfile-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::fsafety::test_temp_dir("formfile");
         let result = MetadataResult {
             releases: vec![Release {
                 id: "rel-1".into(),

@@ -187,9 +187,7 @@ START 00:00:15
 
     #[test]
     fn testbed_disc_vectors() {
-        let dir = std::env::temp_dir().join("jackrs-discid-test-1");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::fsafety::test_temp_dir("discid-test-1");
         let t = parse(RIP_SAMPLE, &dir);
         let ids = from_toc(&t);
         assert_eq!(ids.musicbrainz, "p1.FR9JSVzAUta7tApFEMqdaRc4-");
@@ -199,9 +197,7 @@ START 00:00:15
 
     #[test]
     fn single_track_disc() {
-        let dir = std::env::temp_dir().join("jackrs-discid-test-2");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::fsafety::test_temp_dir("discid-test-2");
         let t = parse(
             r#"CD_DA
 

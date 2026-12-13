@@ -368,9 +368,7 @@ mod tests {
     #[test]
     fn wav_size_and_completion() {
         assert_eq!(expected_wav_bytes(11, 2000), (11 + 2000) * 2352);
-        let dir = std::env::temp_dir().join("jackrs-todo-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::fsafety::test_temp_dir("todo-test");
         let wav = dir.join("track_01.wav");
         assert!(!is_wav_complete(&wav, 0, 100));
         std::fs::write(&wav, vec![0u8; (44 + 100 * 2352) as usize]).unwrap();
@@ -390,9 +388,7 @@ mod tests {
     fn encoded_complete_checks_format_magic() {
         // checklist #7 family: each format is validated by its magic header,
         // and a header-less file is rejected regardless of format
-        let dir = std::env::temp_dir().join("jackrs-todo-magic");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::fsafety::test_temp_dir("todo-magic");
         let p = dir.join("t");
         // ogg
         std::fs::write(&p, b"OggS........").unwrap();

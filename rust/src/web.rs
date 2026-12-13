@@ -2411,9 +2411,7 @@ mod tests {
 
     /// A session over a throwaway workdir, for endpoint tests.
     fn web_session(name: &str) -> (Arc<SessionManager>, PathBuf) {
-        let wd = std::env::temp_dir().join(format!("jackrs-web-{name}"));
-        let _ = std::fs::remove_dir_all(&wd);
-        std::fs::create_dir_all(&wd).unwrap();
+        let wd = crate::fsafety::test_temp_dir(&format!("web-{name}"));
         let mut opts = Options::default();
         opts.workdir = wd.clone();
         opts.search = vec![wd.display().to_string()];

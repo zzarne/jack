@@ -406,9 +406,7 @@ mod tests {
 
     #[test]
     fn tag_file_writes_basic_fields() {
-        let dir = std::env::temp_dir().join(format!("jackrs-tag-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::fsafety::test_temp_dir("tag");
         let path = dir.join("track_01.flac");
         write_minimal_flac(&path);
 
@@ -439,9 +437,7 @@ mod tests {
 
     #[test]
     fn tag_file_skips_empty_fields() {
-        let dir = std::env::temp_dir().join(format!("jackrs-tag2-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::fsafety::test_temp_dir("tag2");
         let path = dir.join("track.flac");
         write_minimal_flac(&path);
 
@@ -464,9 +460,7 @@ mod tests {
 
     #[test]
     fn tag_file_embeds_cover_art() {
-        let dir = std::env::temp_dir().join(format!("jackrs-tag3-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::fsafety::test_temp_dir("tag3");
         let path = dir.join("track.flac");
         write_minimal_flac(&path);
 
@@ -494,9 +488,7 @@ mod tests {
 
     #[test]
     fn tag_file_is_idempotent_on_retag() {
-        let dir = std::env::temp_dir().join(format!("jackrs-tag-idem-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::fsafety::test_temp_dir("tag-idem");
         let path = dir.join("track.flac");
         write_minimal_flac(&path);
 
@@ -597,9 +589,7 @@ mod tests {
 
     #[test]
     fn tag_file_matches_original_tag_set_and_order() {
-        let dir = std::env::temp_dir().join(format!("jackrs-tag4-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::fsafety::test_temp_dir("tag4");
         let path = dir.join("track.flac");
         write_minimal_flac(&path);
 

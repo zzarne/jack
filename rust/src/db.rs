@@ -501,9 +501,7 @@ mod tests {
     use super::*;
 
     fn temp_db(name: &str) -> (Db, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("jackrs-db-{name}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::fsafety::test_temp_dir(&format!("db-{name}"));
         let path = dir.join("jack").join("jack.db");
         let db = Db::open(&path).unwrap();
         (db, dir)
@@ -735,9 +733,7 @@ mod tests {
 
     #[test]
     fn sha256_file_matches_known_vector() {
-        let dir = std::env::temp_dir().join("jackrs-db-sha");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::fsafety::test_temp_dir("db-sha");
         // "abc" is the canonical sha256 test vector
         let f = dir.join("abc.txt");
         std::fs::write(&f, b"abc").unwrap();

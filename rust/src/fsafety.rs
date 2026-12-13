@@ -244,15 +244,23 @@ pub fn remove(path: &Path) -> Result<(), FsafetyError> {
     }
 }
 
+/// Create an *exclusively owned* temporary directory for regression tests:
+/// `jackrs-<name>` under the system temp dir, created atomically (a nonce
+/// suffix is appended on collision). Tests using this never destroy a
+/// pre-existing directory, so parallel test runs cannot stomp on each other
+/// (SAFETY-RULES: exclusively created, unique temporary directories).
+#[cfg(test)]
+pub fn test_temp_dir(name: &str) -> PathBuf {
+    unique_dir(&std::env::temp_dir(), &format!("jackrs-{name}"))
+        .expect("create exclusive test temp dir")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn temp_home(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("jackrs-fsafety-{name}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        test_temp_dir(&format!("fsafety-{name}"))
     }
 
     #[test]

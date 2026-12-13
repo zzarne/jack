@@ -294,10 +294,7 @@ mod tests {
     }
 
     fn temp_home(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("jackrs-workdir-{name}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        crate::fsafety::test_temp_dir(&format!("workdir-{name}"))
     }
 
     #[test]

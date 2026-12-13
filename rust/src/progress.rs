@@ -251,9 +251,7 @@ mod tests {
 
     #[test]
     fn append_and_read() {
-        let dir = std::env::temp_dir().join("jackrs-progress-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::fsafety::test_temp_dir("progress-test");
         let path = dir.join("jack.progress");
         append(
             &path,
@@ -287,7 +285,8 @@ mod tests {
 
     #[test]
     fn read_missing_file_is_empty() {
-        let path = std::env::temp_dir().join("jackrs-progress-missing/jack.progress");
+        let dir = crate::fsafety::test_temp_dir("progress-missing");
+        let path = dir.join("jack.progress");
         let log = read(&path).unwrap();
         assert!(log.events.is_empty());
         assert!(log.warnings.is_empty());
@@ -295,9 +294,7 @@ mod tests {
 
     #[test]
     fn malformed_line_is_warning_not_error() {
-        let dir = std::env::temp_dir().join("jackrs-progress-warn");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::fsafety::test_temp_dir("progress-warn");
         let path = dir.join("jack.progress");
         std::fs::write(&path, "01/|\\dae/|\\reading\nthis is broken\n").unwrap();
         let log = read(&path).unwrap();

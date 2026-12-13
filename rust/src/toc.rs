@@ -1917,9 +1917,7 @@ mod tests {
     use super::*;
 
     fn with_dir(name: &str, f: impl FnOnce(&Path)) {
-        let dir = std::env::temp_dir().join(format!("jackrs-toc-{name}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::fsafety::test_temp_dir(&format!("toc-{name}"));
         f(&dir);
         let _ = std::fs::remove_dir_all(&dir);
     }

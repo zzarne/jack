@@ -1100,10 +1100,7 @@ mod tests {
     }
 
     fn temp_workdir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("jackrs-session-{name}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        crate::fsafety::test_temp_dir(&format!("session-{name}"))
     }
 
     fn session(name: &str) -> (SessionManager, PathBuf) {

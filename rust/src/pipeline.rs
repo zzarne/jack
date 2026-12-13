@@ -2141,9 +2141,7 @@ mod tests {
 
     #[test]
     fn extract_raw_image_to_wav() {
-        let dir = std::env::temp_dir().join("jackrs-pipeline-img");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::fsafety::test_temp_dir("pipeline-img");
         // raw big-endian image: region (11 + 100) blocks = 111 * 2352 bytes
         let entry = sample_entry();
         let blocks = entry.region_length();
@@ -2175,9 +2173,7 @@ mod tests {
 
     #[test]
     fn extract_rejects_bad_extension() {
-        let dir = std::env::temp_dir().join("jackrs-pipeline-bad");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::fsafety::test_temp_dir("pipeline-bad");
         let img = dir.join("data.xyz");
         std::fs::write(&img, b"x").unwrap();
         assert!(matches!(
@@ -2212,9 +2208,7 @@ mod tests {
     #[cfg(system_paranoia)]
     #[test]
     fn read_device_track_to_wav_from_fake_device() {
-        let dir = std::env::temp_dir().join("jackrs-pipeline-dev");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::fsafety::test_temp_dir("pipeline-dev");
         // a track with a non-zero region start: pregap 15 + audio 100 blocks
         let entry = TocEntry {
             number: 2,
@@ -2364,9 +2358,7 @@ mod tests {
         };
 
         // A: a continuous rip (no abort)
-        let dir_a = std::env::temp_dir().join("jackrs-abort-parity-cont");
-        let _ = std::fs::remove_dir_all(&dir_a);
-        std::fs::create_dir_all(&dir_a).unwrap();
+        let dir_a = crate::fsafety::test_temp_dir("abort-parity-cont");
         write_image(&dir_a);
         {
             let opts = test_opts(&dir_a);
@@ -2378,9 +2370,7 @@ mod tests {
 
         // B: abort partway, then resume (a second run finishes the incomplete
         // tracks — file-based resume skips complete ones and re-rips aborted)
-        let dir_b = std::env::temp_dir().join("jackrs-abort-parity-resume");
-        let _ = std::fs::remove_dir_all(&dir_b);
-        std::fs::create_dir_all(&dir_b).unwrap();
+        let dir_b = crate::fsafety::test_temp_dir("abort-parity-resume");
         write_image(&dir_b);
         let (control_tx, control_rx) = mpsc::unbounded_channel();
         let opts_b = test_opts(&dir_b);
@@ -2432,9 +2422,7 @@ mod tests {
             end_pos: 300,
             cdtext: CdText::default(),
         };
-        let dir = std::env::temp_dir().join("jackrs-db-rip");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::fsafety::test_temp_dir("db-rip");
         // deterministic raw CDDA image: 300 blocks × 2352 bytes
         let raw: Vec<u8> = (0..300u64 * 2352).map(|i| ((i * 37) % 256) as u8).collect();
         std::fs::write(dir.join("data.bin"), &raw).unwrap();
@@ -2498,9 +2486,7 @@ mod tests {
             end_pos: 300,
             cdtext: CdText::default(),
         };
-        let dir = std::env::temp_dir().join("jackrs-live-status");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::fsafety::test_temp_dir("live-status");
         // deterministic raw CDDA image: 300 blocks × 2352 bytes
         let raw: Vec<u8> = (0..300u64 * 2352).map(|i| ((i * 37) % 256) as u8).collect();
         std::fs::write(dir.join("data.bin"), &raw).unwrap();
@@ -2571,22 +2557,10 @@ mod tests {
 
     // ---- Slice 2: atomic publish, WAV cleanup, ownership pre-check ----
 
-    /// An exclusively-named temp dir (pid + nanos + counter) so destructive
-    /// tests never stomp on each other or on stale state.
+    /// An exclusively-created temp dir so destructive tests never stomp on
+    /// each other or on stale state (a nonce suffix is appended on collision).
     fn temp_workdir(tag: &str) -> PathBuf {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        static COUNTER: AtomicU32 = AtomicU32::new(0);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "jackrs-{tag}-{}-{nanos}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::SeqCst)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        crate::fsafety::test_temp_dir(&format!("pipeline-{tag}"))
     }
 
     /// A minimal image-mode TOC: one audio track per `(start, length)` pair,

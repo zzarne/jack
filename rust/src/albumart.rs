@@ -850,8 +850,7 @@ mod tests {
 
     #[test]
     fn art_cache_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("jackrs-artcache-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::fsafety::test_temp_dir("artcache");
         let cache = ArtCache::new(dir.clone());
         // miss before put
         assert!(cache.get("caa", "jack.caa.front.original.jpg").is_none());
@@ -873,8 +872,7 @@ mod tests {
 
     #[test]
     fn save_art_files_writes_original_style_names() {
-        let dir = std::env::temp_dir().join(format!("jackrs-saveart-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::fsafety::test_temp_dir("saveart");
         let jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02];
         let files = vec![
             FetchedArt {
