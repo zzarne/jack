@@ -1071,8 +1071,11 @@ async fn post_delete_artifact(
 }
 
 /// Which artifacts exist per track for a disc (drives the web UI's per-artifact
-/// delete buttons): `{ "tracks": { "<n>": { "dae": <path|null>, "enc":
-/// <path|null> } } }`. Only non-deleted artifacts are listed. Unknown disc → 404.
+/// delete/play buttons): `{ "tracks": { "<n>": { "dae": <path|null>, "enc":
+/// <path|null> } } }`. Only non-deleted artifacts **that still resolve to a
+/// regular file under the authorized roots** are listed — the DB is global and
+/// outlives workdirs, so stale rows from another workdir must not light up the
+/// buttons for a disc not ripped here. Unknown disc → 404.
 async fn get_artifacts(
     State(state): State<Arc<WebState>>,
     Query(params): Query<HashMap<String, String>>,
@@ -1088,6 +1091,12 @@ async fn get_artifacts(
         .map_err(|e| session_err(SessionError::Db(e.to_string())))?;
     let mut tracks = serde_json::Map::new();
     for r in rows.iter().filter(|r| !r.deleted) {
+        // report an artifact only when it actually resolves now (regular file
+        // under the authorized roots); stale DB rows from another workdir are
+        // skipped so the UI's play/delete buttons reflect reality
+        if state.session.resolve_serving_path(&r.path).is_err() {
+            continue;
+        }
         let entry = tracks
             .entry(r.track_number.to_string())
             .or_insert_with(|| json!({ "dae": null, "enc": null }));
