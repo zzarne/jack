@@ -2093,6 +2093,21 @@ function renderProgress(s) {
   document.getElementById('sum').textContent =
     'DAE ' + dae + '/' + s.tracks.length + ' · ENC ' + enc + '/' + s.tracks.length +
     ' · errors ' + err + (aborted ? ' · aborted ' + aborted : '');
+  // contextual Start/Resume: once some track has progressed, the button says
+  // Resume and reports what a restart will do (resume N · skip M)
+  const ripBtn = document.getElementById('btn-rip');
+  if (ripBtn) {
+    const someDone = s.tracks.some((t) => t.dae === 'done' || t.enc === 'done');
+    const fullyDone = s.tracks.filter((t) => t.enc === 'done').length;
+    const resumeN = s.tracks.filter((t) => t.selected && t.enc !== 'done').length;
+    if (someDone) {
+      ripBtn.textContent = 'Resume';
+      ripBtn.title = 'resume ' + resumeN + ' · skip ' + fullyDone;
+    } else {
+      ripBtn.textContent = 'Start';
+      ripBtn.title = '';
+    }
+  }
 }
 function renderTui(s) {
   // header bar (mirrors the curses reverse-video header)

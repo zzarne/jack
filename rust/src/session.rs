@@ -1051,12 +1051,13 @@ impl SessionManager {
     /// workdir here is a placeholder (the root) — the rip finalizes the album
     /// dir and emits an updated snapshot.
     fn emit_initial_snapshot(tab: &RipTab) {
-        let (track_spec, workdir) = {
+        let (track_spec, opts) = {
             let opts = tab.opts.lock().unwrap();
-            (opts.tracks.clone(), opts.workdir.clone())
+            (opts.tracks.clone(), opts.clone())
         };
+        let workdir = opts.workdir.clone();
         // best-effort: a bad --tracks spec just skips the initial snapshot
-        let Ok(items) = todo::build_todo(&tab.toc, track_spec.as_deref()) else {
+        let Ok(mut items) = todo::build_todo(&tab.toc, track_spec.as_deref()) else {
             return;
         };
         let release = tab
@@ -1066,6 +1067,18 @@ impl SessionManager {
             .as_ref()
             .and_then(|r| r.releases.first().cloned());
         let disc_id = tab.disc_id.clone();
+        // seed resume state from on-disk artifacts so pre-Start badges match
+        // what is actually there (a leftover WAV shows DAE=done, not pending)
+        if let Ok(spec) = crate::pipeline::encoder_spec(&opts.encoder_name) {
+            crate::pipeline::seed_resume(
+                &mut items,
+                &tab.toc,
+                &opts,
+                &spec,
+                release.as_ref(),
+                &disc_id,
+            );
+        }
         let tracks = build_track_statuses(&tab.toc, &items, release.as_ref(), &disc_id);
         let snap = StatusSnapshot {
             workdir,

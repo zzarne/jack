@@ -620,6 +620,57 @@ pub fn build_track_statuses(
         .collect()
 }
 
+/// Seed todo items from on-disk artifacts (resume): a previous run's artifact
+/// counts only if it validates as audio of the right format/length. Shared by
+/// the pipeline run and the session's pre-Start snapshot so badges match disk.
+pub fn seed_resume(
+    items: &mut [TodoItem],
+    toc: &Toc,
+    opts: &Options,
+    spec: &EncoderSpec,
+    release: Option<&Release>,
+    disc_id: &str,
+) {
+    let ext = spec.ext.trim_start_matches('.');
+    let mut rules = opts.naming_rules();
+    if opts.artifacts_with_tracks {
+        // the album dir (the renamed template dir) already carries the
+        // template: tracks are placed flat inside it
+        rules.dir_template = String::new();
+    }
+    for item in items.iter_mut() {
+        let meta = track_meta(release, item.number, disc_id);
+        let entry = toc.entries.iter().find(|e| e.number == item.number);
+        // the DAE region length (pregap + audio): the expected length the
+        // validator checks against
+        let expected_blocks = entry.map(|e| e.pregap + e.length).unwrap_or(0);
+        let working = item.encoded_path(&opts.workdir, spec.ext);
+        let templated = opts
+            .workdir
+            .join(naming::track_rel_path(&rules, &meta, item.number, ext));
+        // resume gate: a previous run's artifact counts only if it validates
+        // as audio of the right format and expected length, not merely "exists
+        // and looks complete" — a truncated or wrong-length leftover is
+        // re-ripped instead of silently kept
+        if crate::audio::validate(&working, ext, expected_blocks).is_ok()
+            || crate::audio::validate(&templated, ext, expected_blocks).is_ok()
+        {
+            item.dae = DaeStatus::Done;
+            item.enc = EncStatus::Done;
+        } else if let Some(e) = entry {
+            let wav = item.wav_path(&opts.workdir);
+            let wav_templated =
+                opts.workdir
+                    .join(naming::track_rel_path(&rules, &meta, item.number, "wav"));
+            if crate::audio::validate(&wav, "wav", e.pregap + e.length).is_ok()
+                || crate::audio::validate(&wav_templated, "wav", e.pregap + e.length).is_ok()
+            {
+                item.dae = DaeStatus::Done;
+            }
+        }
+    }
+}
+
 /// Record a stage failure reason on the UI snapshot track, so the web UI can
 /// show *why* a track failed (not just that it failed).
 fn set_track_error(shared: &Arc<Mutex<StatusSnapshot>>, number: u32, msg: &str) {
@@ -1004,49 +1055,14 @@ impl<'a> Pipeline<'a> {
         // Check both the pre-metadata working name and the templated name, since
         // a previous run may have renamed the files.
         if !self.opts.overwrite {
-            let ext = spec.ext.trim_start_matches('.');
-            let mut rules = self.opts.naming_rules();
-            if self.opts.artifacts_with_tracks {
-                // the album dir (the renamed template dir) already carries
-                // the template: tracks are placed flat inside it
-                rules.dir_template = String::new();
-            }
-            for item in &mut items {
-                let meta = track_meta(self.release.as_ref(), item.number, &disc_id);
-                let entry = self.toc.entries.iter().find(|e| e.number == item.number);
-                // the DAE region length (pregap + audio) from the preserved
-                // TOC: the expected length the validator checks against
-                let expected_blocks = entry.map(|e| e.pregap + e.length).unwrap_or(0);
-                let working = item.encoded_path(self.workdir, spec.ext);
-                let templated =
-                    self.workdir
-                        .join(naming::track_rel_path(&rules, &meta, item.number, ext));
-                // resume gate: a previous run's artifact counts only if it
-                // validates as audio of the right format and expected length
-                // (structure + sample count / duration), not merely "exists
-                // and looks complete" — a truncated or wrong-length leftover
-                // is re-ripped instead of silently kept
-                if crate::audio::validate(&working, ext, expected_blocks).is_ok()
-                    || crate::audio::validate(&templated, ext, expected_blocks).is_ok()
-                {
-                    item.dae = DaeStatus::Done;
-                    item.enc = EncStatus::Done;
-                } else if let Some(e) = entry {
-                    let wav = item.wav_path(self.workdir);
-                    let wav_templated = self.workdir.join(naming::track_rel_path(
-                        &rules,
-                        &meta,
-                        item.number,
-                        "wav",
-                    ));
-                    if crate::audio::validate(&wav, "wav", e.pregap + e.length).is_ok()
-                        || crate::audio::validate(&wav_templated, "wav", e.pregap + e.length)
-                            .is_ok()
-                    {
-                        item.dae = DaeStatus::Done;
-                    }
-                }
-            }
+            seed_resume(
+                &mut items,
+                self.toc,
+                &self.opts,
+                &spec,
+                self.release.as_ref(),
+                &disc_id,
+            );
         }
         let image = self.image_path();
         let progress_path = self.workdir.join("jack.progress");
