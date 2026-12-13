@@ -1275,6 +1275,7 @@ button { background: #1d4d8f; color: #fff; border: 0; padding: .4rem .8rem;
          font: inherit; cursor: pointer; border-radius: .3rem; }
 button:disabled { background: #333; color: #888; cursor: default; }
 #settings-status { margin-left: .6rem; }
+#settings-disclosure summary { font-size: 1rem; font-weight: 600; color: #9cf; cursor: pointer; margin: 2rem 0 1rem; }
 .topbar { display: flex; justify-content: space-between; align-items: center;
           flex-wrap: wrap; gap: .6rem; margin-bottom: .8rem; }
 .view-toggle { display: inline-flex; border: 1px solid #444; border-radius: .3rem;
@@ -1516,7 +1517,8 @@ tr.track-details > td { background: #1a1a1a; border-bottom: 1px solid #333;
 </div>
 
 <div id="settings-section" style="display:none">
-<h2>Settings</h2>
+<details id="settings-disclosure">
+<summary>Settings</summary>
 <form id="settings-form">
   <label for="f-device" class="wide">device (cdrom drive or disc image; the + button reads this)</label>
   <input id="f-device" name="device" type="text" class="wide">
@@ -1569,6 +1571,7 @@ tr.track-details > td { background: #1a1a1a; border-bottom: 1px solid #333;
     <span id="settings-status"></span>
   </div>
 </form>
+</details>
 </div>
 
 <script>
@@ -1652,10 +1655,14 @@ function selectTab(tabId) {
     settingsSection.style.display = '';
     if (eventSource) { eventSource.close(); eventSource = null; }
     loadSettings(null);
+    document.getElementById('settings-disclosure').open = true;
   } else {
     ripSection.style.display = '';
     settingsSection.style.display = '';
     loadSettings(tabId);
+    // collapsed on disc tabs: the ~50-field form stacked under the track
+    // table pushed the rip progress below the fold; open it on demand
+    document.getElementById('settings-disclosure').open = false;
     loadRip(tabId);
   }
 }
@@ -1749,6 +1756,8 @@ function scheduleAutoSave() {
   saveTimer = setTimeout(saveSettings, 500); // debounce: batch rapid edits into one save
 }
 async function saveSettings() {
+  // auto-open so the saved/error status is visible
+  document.getElementById('settings-disclosure').open = true;
   const status = document.getElementById('settings-status');
   const url = selected === 'global' ? '/api/settings'
     : '/api/settings?disc=' + encodeURIComponent(selected);
