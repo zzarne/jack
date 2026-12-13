@@ -108,6 +108,13 @@ impl From<crate::fsafety::FsafetyError> for PipelineError {
                     "path escapes the workdir",
                 ),
             },
+            crate::fsafety::FsafetyError::AlreadyExists { dest } => PipelineError::Io {
+                path: dest,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "destination already exists (no-clobber publish)",
+                ),
+            },
         }
     }
 }

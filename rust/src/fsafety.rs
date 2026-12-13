@@ -17,6 +17,12 @@ pub enum FsafetyError {
     /// A metadata/template-derived path escaped the authorised root.
     #[error("path '{path}' escapes the root '{root}'")]
     Escape { path: PathBuf, root: PathBuf },
+    /// A no-clobber publish found the destination already occupied: the
+    /// destination was left byte-identical and the caller must resolve the
+    /// conflict (merge under a new name, or fail closed) rather than
+    /// overwrite.
+    #[error("destination '{dest}' already exists (no-clobber publish)")]
+    AlreadyExists { dest: PathBuf },
     /// An I/O error on a filesystem mutation.
     #[error("cannot {op} '{path}': {source}")]
     Io {
@@ -216,6 +222,96 @@ pub fn publish(temp: &Path, dest: &Path) -> Result<(), FsafetyError> {
     })
 }
 
+/// Atomically publish `temp` to `dest` **without clobbering**: if `dest`
+/// already exists the publish fails with [`FsafetyError::AlreadyExists`]
+/// and `dest` is left byte-identical (`temp` is untouched, so the caller
+/// may resolve the conflict or retry). The primary primitive is Linux's
+/// `renameat2(RENAME_NOREPLACE)`; where the kernel/filesystem does not
+/// support it, a `link`+`unlink` fallback is used — still no-clobber
+/// (`hard_link` fails with `EEXIST` on an occupied destination). The
+/// publish never silently falls back to a clobbering rename.
+///
+/// `temp` and `dest` must be on the same filesystem (the same constraint
+/// as [`publish`]); a cross-device placement surfaces as an I/O error.
+pub fn publish_no_clobber(temp: &Path, dest: &Path) -> Result<(), FsafetyError> {
+    #[cfg(target_os = "linux")]
+    {
+        let old = c_path(temp, "renameat2")?;
+        let new = c_path(dest, "renameat2")?;
+        // SAFETY: `old`/`new` are valid NUL-terminated C strings owned by
+        // this scope; AT_FDCWD resolves them against the process cwd;
+        // renameat2 is a plain syscall wrapper with no aliasing
+        // constraints beyond the paths themselves.
+        let ret = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                old.as_ptr(),
+                libc::AT_FDCWD,
+                new.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if ret == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            return Err(FsafetyError::AlreadyExists {
+                dest: dest.to_path_buf(),
+            });
+        }
+        // Kernel or filesystem without renameat2 support (ENOSYS/EINVAL/
+        // EOPNOTSUPP): fall through to the link+unlink fallback, which is
+        // still no-clobber. Any other error surfaces from the fallback.
+        if !matches!(
+            err.raw_os_error(),
+            Some(libc::ENOSYS) | Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
+        ) {
+            return Err(FsafetyError::Io {
+                op: "renameat2",
+                path: dest.to_path_buf(),
+                source: err,
+            });
+        }
+    }
+    // Fallback (and every non-Linux target): link+unlink. `hard_link`
+    // fails with EEXIST on an occupied destination, so the no-clobber
+    // guarantee holds; the transient state where both names exist is
+    // harmless (temp is the caller's staging path).
+    match std::fs::hard_link(temp, dest) {
+        Ok(()) => std::fs::remove_file(temp).map_err(|source| FsafetyError::Io {
+            op: "unlink_published_temp",
+            path: temp.to_path_buf(),
+            source,
+        }),
+        Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(FsafetyError::AlreadyExists {
+                dest: dest.to_path_buf(),
+            })
+        }
+        Err(source) => Err(FsafetyError::Io {
+            op: "link",
+            path: dest.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// A `CString` for a path (used by the Linux `renameat2` publish path),
+/// mapping an embedded NUL to an I/O error. The path's raw bytes are
+/// preserved exactly (no lossy UTF-8 conversion).
+#[cfg(target_os = "linux")]
+fn c_path(p: &Path, op: &'static str) -> Result<std::ffi::CString, FsafetyError> {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(p.as_os_str().as_bytes().to_vec()).map_err(|source| {
+        FsafetyError::Io {
+            op,
+            path: p.to_path_buf(),
+            source: std::io::Error::new(std::io::ErrorKind::InvalidInput, source),
+        }
+    })
+}
+
 /// Remove a file, symlink, or empty directory at `path`, surfacing real errors
 /// (never silently swallowing them). Idempotent: a missing path is success.
 /// Symlinks are removed as links (their targets are untouched). A non-empty
@@ -376,6 +472,36 @@ mod tests {
         assert!(dest.is_file());
         assert!(!temp.exists());
         assert_eq!(std::fs::read(&dest).unwrap(), b"audio");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn publish_no_clobber_publishes_when_dest_free() {
+        let home = temp_home("publish-nc-free");
+        let temp = home.join("track.part");
+        let dest = home.join("track.flac");
+        std::fs::write(&temp, b"audio").unwrap();
+        publish_no_clobber(&temp, &dest).unwrap();
+        assert!(dest.is_file());
+        // the staging file was consumed by the publish
+        assert!(!temp.exists());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"audio");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn publish_no_clobber_refuses_occupied_dest_untouched() {
+        let home = temp_home("publish-nc-busy");
+        let temp = home.join("track.part");
+        let dest = home.join("track.flac");
+        std::fs::write(&temp, b"new audio").unwrap();
+        std::fs::write(&dest, b"existing audio").unwrap();
+        let err = publish_no_clobber(&temp, &dest).unwrap_err();
+        assert!(matches!(err, FsafetyError::AlreadyExists { .. }), "{err:?}");
+        // the destination is byte-identical and the staging file survives
+        // (the caller may resolve the conflict or retry)
+        assert_eq!(std::fs::read(&dest).unwrap(), b"existing audio");
+        assert!(temp.is_file());
         let _ = std::fs::remove_dir_all(&home);
     }
 
