@@ -559,6 +559,10 @@ pub struct TrackStatus {
     pub length: String,
     pub dae: DaeStatus,
     pub enc: EncStatus,
+    /// The most recent stage failure reason for this track (e.g. "encoder
+    /// failed for track 1: exit status: 127"), so the UI can show *why* it
+    /// failed, not just that it did. `None` while no stage has failed.
+    pub error: Option<String>,
     /// Whether the track is selected for processing (the web UI checkbox).
     pub selected: bool,
     /// Final (templated) workdir-relative path of the encoded file, set once
@@ -609,10 +613,25 @@ pub fn build_track_statuses(
                 dae: item.map(|i| i.dae).unwrap_or_default(),
                 enc: item.map(|i| i.enc).unwrap_or_default(),
                 selected: item.is_some(),
+                error: None,
                 path: None,
             }
         })
         .collect()
+}
+
+/// Record a stage failure reason on the UI snapshot track, so the web UI can
+/// show *why* a track failed (not just that it failed).
+fn set_track_error(shared: &Arc<Mutex<StatusSnapshot>>, number: u32, msg: &str) {
+    if let Some(t) = shared
+        .lock()
+        .unwrap()
+        .tracks
+        .iter_mut()
+        .find(|t| t.number == number)
+    {
+        t.error = Some(msg.to_string());
+    }
 }
 
 /// Control commands from the UI (curses keys / web controls) to the pipeline.
@@ -1306,8 +1325,9 @@ impl<'a> Pipeline<'a> {
                         }
                         Err(e) => {
                             report.dae = DaeStatus::Failed;
-                            let _ =
-                                progress::append(&progress_path, &ev(What::Error, &e.to_string()));
+                            let msg = e.to_string();
+                            set_track_error(&shared, item.number, &msg);
+                            let _ = progress::append(&progress_path, &ev(What::Error, &msg));
                         }
                     }
                     emit(report.dae, report.enc);
@@ -1422,8 +1442,9 @@ impl<'a> Pipeline<'a> {
                         }
                         Err(e) => {
                             report.enc = EncStatus::Failed;
-                            let _ =
-                                progress::append(&progress_path, &ev(What::Error, &e.to_string()));
+                            let msg = e.to_string();
+                            set_track_error(&shared, item.number, &msg);
+                            let _ = progress::append(&progress_path, &ev(What::Error, &msg));
                         }
                     }
                     emit(report.dae, report.enc);
@@ -2885,6 +2906,50 @@ mod tests {
                 t.number
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stage_failure_records_reason_on_track_status() {
+        // a short image (fewer blocks than the TOC expects) fails the DAE
+        // stage; the reason must land on the UI snapshot track so the web UI
+        // can show *why* a stage failed, not just that it failed. Only the DAE
+        // stage runs (only_dae), so no encoder binary is involved.
+        let toc = test_toc(&[(0, 150)]); // expects 150 blocks
+        let dir = crate::fsafety::test_temp_dir("stage-fail-reason");
+        let raw: Vec<u8> = (0..100u64 * 2352).map(|i| ((i * 37) % 256) as u8).collect(); // only 100
+        std::fs::write(dir.join("data.bin"), &raw).unwrap();
+
+        let mut opts = Options::default();
+        opts.encoder_name = "flac".into();
+        opts.only_dae = true;
+        opts.from_image = Some(Some(dir.join("data.bin")));
+        opts.workdir = dir.clone();
+
+        let pipe = Pipeline::new(&toc, &opts, &dir);
+        let mut rx = pipe.subscribe();
+        let report = pipe.run().await.unwrap();
+        assert_eq!(
+            report.tracks[0].dae,
+            DaeStatus::Failed,
+            "a short image fails the DAE stage"
+        );
+
+        let mut snaps = Vec::new();
+        while let Ok(s) = rx.try_recv() {
+            snaps.push(s);
+        }
+        let last = snaps.last().expect("the run emits snapshots");
+        let t = last
+            .tracks
+            .iter()
+            .find(|t| t.number == 1)
+            .expect("track 1 present in the snapshot");
+        let err = t
+            .error
+            .as_deref()
+            .expect("the failure reason is recorded on the track");
+        assert!(!err.is_empty(), "the recorded reason is non-empty");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

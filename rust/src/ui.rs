@@ -552,6 +552,7 @@ mod tests {
                     dae: DaeStatus::Done,
                     enc: EncStatus::Done,
                     selected: true,
+                    error: None,
                     path: None,
                 },
                 TrackStatus {
@@ -561,6 +562,7 @@ mod tests {
                     dae: DaeStatus::Reading,
                     enc: EncStatus::Pending,
                     selected: true,
+                    error: None,
                     path: None,
                 },
             ],

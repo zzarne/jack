@@ -1205,6 +1205,9 @@ h2 { font-size: 1rem; font-weight: 600; color: #9cf; margin-top: 2rem; }
 table { border-collapse: collapse; width: 100%; margin: 1rem 0; }
 td, th { padding: .3rem .5rem; border-bottom: 1px solid #333; text-align: left; }
 .badge { padding: .1rem .5rem; border-radius: .6rem; font-size: .8rem; }
+/* failed-stage reason: inline next to the badge + in the track details */
+.stage-error { color: #ff7b72; font-size: .85em; margin-left: .4rem; }
+.details-error { color: #ff7b72; margin: .3rem 0; }
 .track-length { color: #8b949e; font-size: .85rem; white-space: nowrap; }
 .pending { background: #333; color: #999; }
 .queued { background: #24303c; color: #9cf; }
@@ -1972,11 +1975,29 @@ document.addEventListener('keydown', (e) => {
 checkHealth();
 setInterval(checkHealth, HEALTH_MS);
 
-function badge(s) {
+function badge(s, err) {
   const b = document.createElement('span');
   b.className = 'badge ' + s + ((s === 'reading' || s === 'encoding') ? ' pulse' : '');
   b.textContent = s;
+  if (err) b.title = err; // surface *why* a failed stage failed on hover
   return b;
+}
+// inline red reason next to a failed-stage badge
+function stageError(msg) {
+  const el = document.createElement('span');
+  el.className = 'stage-error';
+  el.textContent = msg;
+  return el;
+}
+// the per-track failure reason from the live snapshot, as a details row
+function trackErrorEl(track) {
+  if (!lastSnapshot || !lastSnapshot.tracks) return null;
+  const t = lastSnapshot.tracks.find((x) => x.number === track);
+  if (!t || !t.error) return null;
+  const el = document.createElement('div');
+  el.className = 'details-error';
+  el.textContent = t.error;
+  return el;
 }
 
 // view mode: 'progress' (structured table) or 'tui' (terminal emulation);
@@ -2037,13 +2058,15 @@ function renderProgress(s) {
     const lenCell = tr.insertCell();
     lenCell.className = 'track-length';
     lenCell.textContent = t.length;
-    // DAE (badge + delete the wav, when it exists)
+    // DAE (badge + inline failure reason + delete the wav, when it exists)
     const daeCell = tr.insertCell();
-    daeCell.appendChild(badge(t.dae));
+    daeCell.appendChild(badge(t.dae, t.error));
+    if (t.dae === 'failed' && t.error) daeCell.appendChild(stageError(t.error));
     if (artifactExists(t.number, 'dae')) daeCell.appendChild(deleteButton(s.disc_id, t.number, 'dae'));
-    // ENC (badge + delete the encoded file, when it exists)
+    // ENC (badge + inline failure reason + delete the encoded file, when it exists)
     const encCell = tr.insertCell();
-    encCell.appendChild(badge(t.enc));
+    encCell.appendChild(badge(t.enc, t.error));
+    if (t.enc === 'failed' && t.error) encCell.appendChild(stageError(t.error));
     if (artifactExists(t.number, 'enc')) encCell.appendChild(deleteButton(s.disc_id, t.number, 'enc'));
     // toggle at the right end of the row (its own column)
     const toggleCell = tr.insertCell();
@@ -2190,11 +2213,15 @@ function renderTrackDetails(disc, track) {
       empty.className = 'details-empty';
       empty.textContent = 'no provenance yet \u2014 this track has not been ripped';
       cell.appendChild(empty);
+      const errEl = trackErrorEl(track);
+      if (errEl) cell.appendChild(errEl);
       return;
     }
     const list = document.createElement('div');
     list.className = 'details-list';
     for (const a of rows) list.appendChild(detailsEntry(a));
+    const errEl = trackErrorEl(track);
+    if (errEl) cell.appendChild(errEl);
     cell.appendChild(list);
   } else {
     // not fetched yet: show a placeholder and fetch once
@@ -3530,6 +3557,12 @@ mod tests {
         // than importing; the import stays an explicit button action
         assert!(PAGE.contains("lib-preview-row"));
         assert!(PAGE.contains("lib-preview-dir"));
+        // failure reasons surface: badge tooltip + inline + details error row
+        assert!(PAGE.contains("function stageError"));
+        assert!(PAGE.contains("function trackErrorEl"));
+        assert!(PAGE.contains("if (err) b.title = err"));
+        assert!(PAGE.contains("stage-error"));
+        assert!(PAGE.contains("details-error"));
     }
 
     #[tokio::test]
@@ -3794,6 +3827,7 @@ mod tests {
                 dae: DaeStatus::Reading,
                 enc: EncStatus::Pending,
                 selected: true,
+                error: Some("encoder failed for track 1: exit status: 127".into()),
                 path: None,
             }],
             last_error: None,
@@ -3803,6 +3837,8 @@ mod tests {
         assert!(json.contains("\"dae\":\"reading\""));
         assert!(json.contains("\"selected\":true"));
         assert!(json.contains("\"length\":\"04:19.06\""));
+        // the per-track failure reason serialises (drives the UI error rows)
+        assert!(json.contains("encoder failed for track 1: exit status: 127"));
         // the unused imports keep the test honest about the types involved
         let _ = TrackReport {
             number: 1,
