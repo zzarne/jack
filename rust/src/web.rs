@@ -1202,6 +1202,37 @@ td, th { padding: .3rem .5rem; border-bottom: 1px solid #333; text-align: left; 
 .toast { position: fixed; bottom: 1.2rem; left: 50%; transform: translateX(-50%);
           background: #1d4d8f; color: #fff; border-radius: .3rem; padding: .5rem .9rem;
           max-width: 40rem; box-shadow: 0 2px 8px rgba(0,0,0,.5); z-index: 10; }
+/* brand chip (header left, before the tabs): clickable → version popup;
+   the dot reflects the /health connection state (green ok / amber stale) */
+#brand { display: inline-flex; align-items: center; gap: .45rem; background: transparent;
+          border: 0; color: #ddd; font: inherit; font-weight: 600; cursor: pointer;
+          padding: .2rem .4rem; border-radius: .3rem; }
+#brand:hover { color: #9cf; background: #1a1a1a; }
+#brand .dot { width: .55rem; height: .55rem; border-radius: 50%; flex: 0 0 auto; }
+.dot.ok { background: #3fb950; }
+.dot.warn { background: #d29922; }
+#brand-ver { color: #8b949e; font-weight: 400; }
+/* reload prompt: info-styled banner (blue, not the red error banner) with a
+   Reload action; reused .banner layout */
+#reload-banner { background: #1d4d8f; color: #fff; border-color: #2a5ca8; }
+#reload-banner button { color: #fff; }
+.banner-actions { display: inline-flex; gap: .5rem; align-items: center; }
+#reload-go { background: #fff; color: #1d4d8f; border: 0; border-radius: .3rem;
+          padding: .2rem .7rem; cursor: pointer; font: inherit; font-weight: 600; }
+/* version popup (modal overlay) */
+#verpop { position: fixed; inset: 0; background: rgba(0,0,0,.6); display: flex;
+          align-items: center; justify-content: center; z-index: 50; }
+#verpop-card { background: #1a1a1a; border: 1px solid #444; border-radius: .5rem;
+          padding: 1rem 1.2rem; max-width: 34rem; width: 90%;
+          box-shadow: 0 4px 20px rgba(0,0,0,.6); }
+#verpop-head { display: flex; justify-content: space-between; align-items: center;
+          font-weight: 600; color: #9cf; margin-bottom: .6rem; }
+#verpop-close { background: transparent; border: 0; color: #999; font-size: 1.2rem;
+          cursor: pointer; padding: 0 .2rem; }
+#verpop-close:hover { color: #fff; }
+.vp-row { display: flex; gap: .8rem; padding: .15rem 0; }
+.vp-k { color: #8b949e; min-width: 6.5rem; flex: 0 0 auto; }
+.vp-v { color: #ddd; word-break: break-word; }
 #cover { display: none; max-width: 300px; max-height: 300px; border-radius: .3rem;
          margin: 1rem 0; }
 form { display: grid; grid-template-columns: max-content 1fr; gap: .4rem .8rem;
@@ -1232,7 +1263,7 @@ button:disabled { background: #333; color: #888; cursor: default; }
 /* top header: a full-width bar — tabs anchored top-left, the player top-right;
    sticky on scroll. The page is full-width (no centered column), so the header
    spans to the left/right borders. */
-#header { display: flex; align-items: center; justify-content: space-between; gap: .8rem;
+#header { display: flex; align-items: center; justify-content: flex-start; gap: .8rem;
           position: sticky; top: 0; z-index: 20; background: #111;
           padding: .3rem 1.5rem; border-bottom: 1px solid #2a2a2a;
           /* stable height: the player (audio controls) fits within it, so the
@@ -1266,7 +1297,7 @@ tr.playing { background: #16202e; }
    just the title + audio controls); compact so it fits the header's stable
    min-height without resizing it. Persistent across tabs while audio plays. */
 #now-playing { display: flex; align-items: center; gap: .8rem;
-          padding: 0; flex: 0 0 auto; }
+          padding: 0; flex: 0 0 auto; margin-left: auto; }
 /* full-width page: the content sections carry their own horizontal padding so
    they line up with the header (which spans to the borders) */
 #rip-section, #library-section, #settings-section { padding: 1rem 1.5rem; }
@@ -1338,6 +1369,9 @@ tr.track-details > td { background: #1a1a1a; border-bottom: 1px solid #333;
 </head>
 <body>
 <div id="header">
+  <button id="brand" type="button" title="Version info">
+    <span id="brand-dot" class="dot ok"></span><span>jack</span><span id="brand-ver"></span>
+  </button>
   <div id="tabbar">
     <button class="tab" id="tab-global" type="button">Settings</button>
     <button class="tab active" id="tab-library" type="button">Library</button>
@@ -1355,6 +1389,22 @@ tr.track-details > td { background: #1a1a1a; border-bottom: 1px solid #333;
 </div>
 
 <div id="toast" class="toast" style="display:none" role="status"></div>
+
+<div id="reload-banner" class="banner" style="display:none" role="alert">
+  <span id="reload-msg"></span>
+  <span class="banner-actions">
+    <button id="reload-go" type="button">Reload</button>
+    <button id="reload-close" type="button" aria-label="dismiss">&times;</button>
+  </span>
+</div>
+
+<div id="verpop" style="display:none">
+  <div id="verpop-card">
+    <div id="verpop-head"><span>jack — version</span>
+      <button id="verpop-close" type="button" aria-label="close">&times;</button></div>
+    <div id="verpop-body"></div>
+  </div>
+</div>
 
 <div id="rip-section" style="display:none">
   <div class="topbar">
@@ -1785,6 +1835,116 @@ document.getElementById('banner-close').addEventListener('click', () => {
   dismissedError = lastSnapshot ? lastSnapshot.last_error : null;
   document.getElementById('banner').style.display = 'none';
 });
+
+// ---- build / health: poll /health, detect restarts & rebuilds, drive the
+// brand chip (connection dot + version) and the version popup ----
+let lastHealth = null;
+let connected = true;
+const HEALTH_MS = 15000;
+function setBrandDot(ok) {
+  const d = document.getElementById('brand-dot');
+  if (d) d.className = 'dot ' + (ok ? 'ok' : 'warn');
+}
+async function checkHealth() {
+  let h;
+  try {
+    const r = await fetch('/health', { headers: { Accept: 'application/json' } });
+    if (!r.ok) throw new Error(String(r.status));
+    h = await r.json();
+  } catch (e) {
+    // not connected: keep the stale page, just flag it
+    if (connected) {
+      connected = false;
+      setBrandDot(false);
+      showToast('jack: not connected — showing stale page');
+    }
+    return;
+  }
+  if (!connected) {
+    connected = true;
+    setBrandDot(true);
+  }
+  // mismatch: server restarted (instance nonce) or was rebuilt (revision /
+  // dirty / built timestamp changed) → offer a reload, don't force it
+  if (lastHealth) {
+    const a = lastHealth.build,
+      b = h.build;
+    if (
+      lastHealth.instance !== h.instance ||
+      a.revision !== b.revision ||
+      a.dirty !== b.dirty ||
+      a.built !== b.built
+    ) {
+      showReloadBanner('Server was restarted or rebuilt — reload to update.');
+    }
+  }
+  lastHealth = h;
+  const bv = document.getElementById('brand-ver');
+  if (bv && h.build && h.build.version) bv.textContent = 'v' + h.build.version;
+}
+function showReloadBanner(msg) {
+  document.getElementById('reload-msg').textContent = msg;
+  document.getElementById('reload-banner').style.display = 'flex';
+}
+document.getElementById('reload-go').addEventListener('click', () => location.reload());
+document.getElementById('reload-close').addEventListener('click', () => {
+  document.getElementById('reload-banner').style.display = 'none';
+});
+// version popup: render the /health build info as label/value rows (DOM nodes
+// + textContent, so any metadata stays inert — no HTML injection)
+function showVersionPop() {
+  const render = (b) => {
+    const body = document.getElementById('verpop-body');
+    body.textContent = '';
+    const rows = [
+      ['version', 'v' + b.version + ' (' + b.profile + ' build)'],
+      ['revision', b.revision + (b.dirty ? '[+dirty]' : '') + ' on ' + b.branch],
+      ['built', b.built],
+      ['target', b.target],
+      ['features', b.features],
+      ['rustc', b.rustc],
+      ['copyright', '(C)' + b.copyright_year + ' ' + b.authors],
+      ['license', b.license + ' · ' + b.url],
+    ];
+    for (const [k, v] of rows) {
+      const row = document.createElement('div');
+      row.className = 'vp-row';
+      const kk = document.createElement('span');
+      kk.className = 'vp-k';
+      kk.textContent = k;
+      const vv = document.createElement('span');
+      vv.className = 'vp-v';
+      vv.textContent = v;
+      row.appendChild(kk);
+      row.appendChild(vv);
+      body.appendChild(row);
+    }
+    document.getElementById('verpop').style.display = 'flex';
+  };
+  if (lastHealth && lastHealth.build) render(lastHealth.build);
+  else
+    fetch('/health')
+      .then((r) => r.json())
+      .then((h) => {
+        lastHealth = h;
+        render(h.build);
+      })
+      .catch(() => {});
+}
+document.getElementById('brand').addEventListener('click', showVersionPop);
+document.getElementById('verpop-close').addEventListener('click', () => {
+  document.getElementById('verpop').style.display = 'none';
+});
+// close the popup on overlay click or Escape
+document.getElementById('verpop').addEventListener('click', (e) => {
+  if (e.target.id === 'verpop') document.getElementById('verpop').style.display = 'none';
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') document.getElementById('verpop').style.display = 'none';
+});
+// start polling immediately, then every 15s
+checkHealth();
+setInterval(checkHealth, HEALTH_MS);
 
 function badge(s) {
   const b = document.createElement('span');
