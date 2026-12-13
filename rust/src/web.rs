@@ -1229,7 +1229,10 @@ td, th { padding: .3rem .5rem; border-bottom: 1px solid #333; text-align: left; 
 /* reload prompt: info-styled banner (blue, not the red error banner) with a
    Reload action; reused .banner layout */
 #reload-banner { background: #1d4d8f; color: #fff; border-color: #2a5ca8; }
-#reload-banner button { color: #fff; }
+/* white text on the blue banner is for the × dismiss only; scoping it to
+   #reload-close keeps #reload-go's own blue-on-white readable (a broad
+   `#reload-banner button` would outrank #reload-go by specificity) */
+#reload-banner #reload-close { color: #fff; }
 .banner-actions { display: inline-flex; gap: .5rem; align-items: center; }
 #reload-go { background: #fff; color: #1d4d8f; border: 0; border-radius: .3rem;
           padding: .2rem .7rem; cursor: pointer; font: inherit; font-weight: 600; }
