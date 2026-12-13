@@ -271,39 +271,97 @@ impl ParanoiaEvent {
 // ---------------------------------------------------------------------------
 // callback plumbing: the C callback has no user-data pointer, so we stash the
 // Rust closure in a thread-local for the synchronous duration of a read.
+//
+// CONTRACT (same-thread, synchronous): the stashed closure is only ever
+// invoked on the thread that installed it, and only during the synchronous
+// `paranoia_read*` call that triggered it. The C library never retains the
+// callback pointer beyond that call. Re-entrancy is handled deliberately:
+// the trampoline releases the slot borrow before invoking, so a callback may
+// itself start another read (a nested `with_callback` saves/restores the
+// outer callback). Panics inside the callback are caught in the trampoline
+// (never unwound across the C ABI) and re-raised after the C call completes.
 // ---------------------------------------------------------------------------
 thread_local! {
     static READ_CALLBACK: RefCell<Option<ErasedCallback>> = const { RefCell::new(None) };
+    /// A callback panic caught by the trampoline, surfaced by `with_callback`
+    /// after the C call completes (so it never unwinds across the ABI).
+    static CALLBACK_PANIC: RefCell<Option<Box<dyn std::any::Any + Send>>> =
+        const { RefCell::new(None) };
 }
 
 /// A lifetime-erased callback pointer.
 ///
 /// SAFETY: only ever touched on the thread that installed it, and only for the
-/// synchronous duration of the `paranoia_read*` call that triggered it.
+/// synchronous duration of the `paranoia_read*` call that triggered it (see
+/// the callback-plumbing contract above). No `Send`/`Sync` impl is provided or
+/// needed: the value lives in a `thread_local!` slot and is never moved
+/// across threads. `Clone`/`Copy` are safe (the sole field is a raw pointer,
+/// which is `Copy` regardless of the pointee).
+#[derive(Clone, Copy)]
 struct ErasedCallback(*mut (dyn FnMut(ParanoiaEvent) + 'static));
-unsafe impl Send for ErasedCallback {}
 
 extern "C" fn trampoline(_pos: c_long, code: c_int) {
     let event = ParanoiaEvent::from_code(code);
-    READ_CALLBACK.with(|slot| {
-        if let Some(ErasedCallback(ptr)) = *slot.borrow() {
-            // SAFETY: the slot holds a live `&mut dyn FnMut` for the duration
-            // of the synchronous read that invoked this callback (same thread).
+    // Copy the callback out and release the slot borrow BEFORE invoking, so a
+    // re-entrant callback (one that starts another read) cannot conflict with
+    // the borrow.
+    let cb = READ_CALLBACK.with(|slot| *slot.borrow());
+    if let Some(ErasedCallback(ptr)) = cb {
+        // Catch panics so they never unwind across the C ABI; the payload is
+        // recorded and re-raised by `with_callback` after the C call.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: the slot held a live `&mut dyn FnMut` for the duration
+            // of the synchronous read that invoked this callback (same
+            // thread); the borrow was released above, so the callback may
+            // re-enter without aliasing the slot.
             unsafe { (*ptr)(event) };
+        }));
+        if let Err(payload) = result {
+            CALLBACK_PANIC.with(|slot| *slot.borrow_mut() = Some(payload));
         }
-    });
+    }
 }
 
-/// Install `callback` in the thread-local slot, run `read`, then clear it.
+/// RAII guard restoring the previously-installed callback slot on any exit
+/// path — including a panic while unwinding through `with_callback` — so a
+/// failed read never leaves a stale callback installed.
+struct CallbackGuard(Option<ErasedCallback>);
+impl Drop for CallbackGuard {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        READ_CALLBACK.with(|slot| *slot.borrow_mut() = previous);
+    }
+}
+
+/// Install `callback` in the thread-local slot, run `read`, then restore the
+/// slot (RAII: even if `read` panics). A callback panic caught by the
+/// trampoline is re-raised here, after the C call completes.
 fn with_callback<R>(callback: &mut dyn FnMut(ParanoiaEvent), read: impl FnOnce() -> R) -> R {
     // SAFETY: erasing the closure's lifetime is sound because the slot is
-    // cleared before `with_callback` returns, and the trampoline only runs
-    // during the synchronous read below (no aliasing across threads).
+    // restored before `with_callback` returns (the guard drops at scope end,
+    // also during unwinding), and the trampoline only runs during the
+    // synchronous read below (same thread, no aliasing across threads).
     let erased = ErasedCallback(unsafe { std::mem::transmute(callback) });
-    READ_CALLBACK.with(|slot| *slot.borrow_mut() = Some(erased));
+    // Re-entrancy: save any outer callback so a nested `with_callback`
+    // restores it when the nested read completes.
+    let previous = READ_CALLBACK.with(|slot| slot.borrow_mut().replace(erased));
+    let guard = CallbackGuard(previous);
     let result = read();
-    READ_CALLBACK.with(|slot| *slot.borrow_mut() = None);
+    drop(guard); // restore the outer callback (explicit; also happens at scope end)
+    // Surface a callback panic recorded by the trampoline (caught there so it
+    // never unwound across the C ABI).
+    if let Some(payload) = CALLBACK_PANIC.with(|slot| slot.borrow_mut().take()) {
+        std::panic::panic_any(payload);
+    }
     result
+}
+
+/// Test seam: whether the thread-local callback slot is empty (no callback
+/// installed). Used by the callback-plumbing regression tests to assert the
+/// slot is restored on every exit path (including panics).
+#[cfg(test)]
+fn callback_slot_empty() -> bool {
+    READ_CALLBACK.with(|slot| slot.borrow().is_none())
 }
 
 /// Classify the `errno` set by a null return from `paranoia_read*`, mirroring
@@ -319,12 +377,23 @@ fn classify_errno() -> CddaError {
 }
 
 /// Take ownership of a libparanoia-allocated message string (frees it).
+///
+/// Upstream contract VERIFIED against cdparanoia 3.10.2: identification
+/// messages are built by `catstring` (interface/utils.h:93-102), which
+/// allocates with `calloc`/`realloc` — the system allocator — so taking
+/// ownership with [`CString::from_raw`] and freeing on drop is sound (the
+/// matching deallocator). `cdda_messages`/`cdda_errors` likewise **detach**
+/// their internal buffers (interface/interface.c:147-157: the drive's
+/// `messagebuf`/`errorbuf` is returned and NULLed), so the caller owns and
+/// must free the returned string — the same `CString::from_raw` treatment
+/// applies if those bindings are ever used.
 fn take_message(message: *mut c_char) -> Option<String> {
     if message.is_null() {
         None
     } else {
-        // SAFETY: libparanoia allocated this with malloc; CString::from_raw
-        // takes ownership and frees it on drop.
+        // SAFETY: libparanoia allocated this with calloc/realloc (catstring,
+        // verified vs upstream 3.10.2); CString::from_raw takes ownership and
+        // frees it with the matching system deallocator on drop.
         let c = unsafe { CString::from_raw(message) };
         Some(c.to_string_lossy().into_owned())
     }
@@ -349,6 +418,15 @@ fn static_string(p: *mut c_char) -> String {
 pub struct CddaDrive {
     inner: *mut sys::cdrom_drive,
     device: PathBuf,
+}
+
+impl std::fmt::Debug for CddaDrive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CddaDrive")
+            .field("device", &self.device)
+            .field("opened", &!self.inner.is_null())
+            .finish()
+    }
 }
 
 impl CddaDrive {
@@ -435,8 +513,27 @@ impl CddaDrive {
         begin: i64,
         nsectors: i64,
     ) -> Result<i64, CddaError> {
-        debug_assert!(buf.len() >= (nsectors * sys::CD_FRAMEWORDS as i64) as usize);
-        // SAFETY: inner is valid; buf is large enough for nsectors frames.
+        // Checked buffer arithmetic — enforced in release builds too (not
+        // just debug_assert): an undersized or negative-sized read would let
+        // cdda_read write past `buf` (UB), so the capacity is verified before
+        // the unsafe call.
+        let needed = nsectors
+            .checked_mul(sys::CD_FRAMEWORDS as i64)
+            .ok_or_else(|| CddaError::Read("nsectors overflows the buffer size".into()))?;
+        if needed < 0 {
+            return Err(CddaError::Read("nsectors must not be negative".into()));
+        }
+        let needed_usize = needed
+            .try_into()
+            .map_err(|_| CddaError::Read("nsectors overflows usize".into()))?;
+        if buf.len() < needed_usize {
+            return Err(CddaError::Read(format!(
+                "buffer too small: need {needed_usize} i16 samples for {nsectors} sectors, have {}",
+                buf.len()
+            )));
+        }
+        // SAFETY: inner is valid; buf holds at least nsectors frames
+        // (verified above with checked arithmetic).
         let ret = unsafe {
             sys::cdda_read(
                 self.inner,
@@ -694,5 +791,111 @@ mod tests {
         let (iface, para) = versions();
         assert!(iface.contains("10.2"), "interface version: {iface}");
         assert!(para.contains("10.2"), "paranoia version: {para}");
+    }
+
+    /// A small raw CDDA image (13 sectors) for the file-backed test drive,
+    /// in an exclusively-created temp dir. Returns the image path.
+    fn test_image(name: &str) -> std::path::PathBuf {
+        let dir = crate::fsafety::test_temp_dir(&format!("cdda-{name}"));
+        let img = dir.join("data.bin");
+        std::fs::write(&img, vec![0u8; 13 * 2352]).unwrap();
+        img
+    }
+
+    #[test]
+    fn identify_test_message_ownership() {
+        // non-null message path: a valid image identifies (any allocated
+        // LOGIT message is taken + freed by take_message — no leak, no double
+        // free; the catstring calloc/realloc contract is verified vs upstream
+        // 3.10.2). close is idempotent; drop closes the handle (no
+        // double-close).
+        let img = test_image("identify-ok");
+        let mut drive = CddaDrive::identify_test(img.to_str().unwrap()).unwrap();
+        assert!(!drive.as_ptr().is_null());
+        drive.close();
+        drive.close(); // idempotent
+        drop(drive); // Drop closes the (now-null) handle — no double free
+        std::fs::remove_dir_all(img.parent().unwrap()).unwrap();
+
+        // null message path: a missing file ⇒ NULL handle ⇒ Err with the
+        // "unknown reason" fallback (take_message handles the null message).
+        let missing = test_image("identify-missing").join("no-such-file.bin");
+        let err = CddaDrive::identify_test(missing.to_str().unwrap()).unwrap_err();
+        assert!(
+            matches!(err, CddaError::Identify(_)),
+            "missing image ⇒ Identify error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn callback_restored_on_panic() {
+        // a read that panics must not leave a stale callback installed (the
+        // RAII guard restores the slot during unwinding).
+        let result = std::panic::catch_unwind(|| {
+            with_callback(&mut |_e: ParanoiaEvent| {}, || panic!("read blew up"));
+        });
+        assert!(result.is_err(), "the read panic propagates out");
+        assert!(callback_slot_empty(), "slot restored after the panic");
+    }
+
+    #[test]
+    fn callback_panic_caught_not_across_abi() {
+        // a panicking callback is caught in the trampoline (never unwinds
+        // across the C ABI) and re-raised after the C call completes.
+        let result = std::panic::catch_unwind(|| {
+            with_callback(&mut |_e: ParanoiaEvent| panic!("callback blew up"), || {
+                // simulate the C read invoking the trampoline
+                trampoline(0, sys::PARANOIA_CB_READ as c_int);
+            });
+        });
+        assert!(
+            result.is_err(),
+            "the callback panic is surfaced after the C call"
+        );
+        assert!(callback_slot_empty(), "slot restored even after the panic");
+    }
+
+    #[test]
+    fn callback_reentrancy_nested_read() {
+        // a callback may itself start a read (nested with_callback): the
+        // nested read installs its own callback and restores the outer one
+        // on completion — no RefCell borrow conflict (the trampoline releases
+        // the borrow before invoking).
+        let mut outer = Vec::new();
+        let mut inner = Vec::new();
+        with_callback(
+            &mut |e: ParanoiaEvent| {
+                outer.push(e);
+                // nested read from within the callback
+                with_callback(&mut |e2: ParanoiaEvent| inner.push(e2), || {
+                    trampoline(0, sys::PARANOIA_CB_READ as c_int);
+                    42u8
+                });
+            },
+            || {
+                trampoline(0, sys::PARANOIA_CB_VERIFY as c_int);
+            },
+        );
+        assert_eq!(outer, vec![ParanoiaEvent::Verify]);
+        assert_eq!(inner, vec![ParanoiaEvent::Read]);
+        assert!(callback_slot_empty(), "slot cleared after the outer read");
+    }
+
+    #[test]
+    fn read_sectors_buffer_checked() {
+        // checked buffer arithmetic — enforced in release builds too (not
+        // just debug_assert): an undersized buffer is refused before the
+        // unsafe cdda_read call (which would otherwise write past `buf`).
+        let img = test_image("sectors");
+        let mut drive = CddaDrive::identify_test(img.to_str().unwrap()).unwrap();
+        let mut small = vec![0i16; 5]; // need 13*1176 for the whole image
+        let err = drive.read_sectors(&mut small, 0, 13).unwrap_err();
+        assert!(matches!(err, CddaError::Read(_)), "{err:?}");
+        // correctly sized buffer ⇒ ok
+        let mut ok = vec![0i16; 13 * sys::CD_FRAMEWORDS];
+        let n = drive.read_sectors(&mut ok, 0, 13).unwrap();
+        assert_eq!(n, 13);
+        drive.close();
+        std::fs::remove_dir_all(img.parent().unwrap()).unwrap();
     }
 }

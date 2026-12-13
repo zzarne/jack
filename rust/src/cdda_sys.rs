@@ -30,6 +30,15 @@ pub type ParanoiaCallback = Option<extern "C" fn(c_long, c_int)>;
 // ---------------------------------------------------------------------------
 // interface layer (cdda_interface.h)
 // ---------------------------------------------------------------------------
+// SAFETY: these bindings are `unsafe` because the C preconditions are not
+// encoded in the types. The safe wrappers in [`crate::cdda`] uphold them:
+// drive handles come from `cdda_identify*` and are closed exactly once via
+// `cdda_close` (no double-close, no use-after-close); `message` out-params
+// are valid `*mut *mut c_char` that libparanoia may write (the caller takes
+// ownership of any allocated string — catstring calloc/realloc, verified vs
+// upstream 3.10.2); `buffer` points at readable/writable memory of at least
+// `sectors * CD_FRAMESIZE_RAW` bytes; `c_long` matches C `long` on the LP64
+// targets this port supports.
 unsafe extern "C" {
     /// Probe `device` and return a drive handle, or null (on failure the
     /// reason is appended to `*message`, which the caller must free).
@@ -74,6 +83,11 @@ unsafe extern "C" {
         beginsector: c_long,
         sectors: c_long,
     ) -> c_long;
+    /// Like [`cdda_read`], but also reports the per-read latency in
+    /// `*milliseconds` (out-param; may be null). Declared for public-API
+    /// completeness — the safe wrapper uses [`cdda_read`], whose read_audio
+    /// hook records timing internally (the test shim stores it in
+    /// `private_data->last_milliseconds`).
     pub fn cdda_read_timed(
         d: *mut cdrom_drive,
         buffer: *mut c_void,
@@ -85,8 +99,12 @@ unsafe extern "C" {
     pub fn cdda_speed_set(d: *mut cdrom_drive, speed: c_int) -> c_int;
     pub fn cdda_version() -> *mut c_char;
     /// Allocated string of accumulated errors (caller frees), or null.
+    /// Detach semantics: the drive's internal buffer is returned and NULLed
+    /// (interface.c:153-157), so ownership transfers to the caller — free it
+    /// (e.g. `CString::from_raw`) or leak it.
     pub fn cdda_errors(d: *mut cdrom_drive) -> *mut c_char;
     /// Allocated string of accumulated messages (caller frees), or null.
+    /// Detach semantics as [`cdda_errors`] (interface.c:147-151).
     pub fn cdda_messages(d: *mut cdrom_drive) -> *mut c_char;
 
     pub fn cdda_tracks(d: *mut cdrom_drive) -> c_long;
@@ -104,6 +122,13 @@ unsafe extern "C" {
 // ---------------------------------------------------------------------------
 // paranoia layer (cdda_paranoia.h)
 // ---------------------------------------------------------------------------
+// SAFETY: paranoia handles come from `paranoia_init` and are freed exactly
+// once via `paranoia_free` (no double-free, no use-after-free).
+// `paranoia_read*` return a pointer to libparanoia's *internal* sector
+// buffer — it must NOT be freed by the caller, and it is overwritten by the
+// next read (copy before continuing); the safe wrapper copies it. The
+// `callback` is invoked synchronously on the calling thread during the read
+// (the same-thread contract documented in [`crate::cdda`]); it may be null.
 unsafe extern "C" {
     pub fn paranoia_init(d: *mut cdrom_drive) -> *mut cdrom_paranoia;
     pub fn paranoia_modeset(p: *mut cdrom_paranoia, mode: c_int);

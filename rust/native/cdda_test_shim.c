@@ -32,7 +32,15 @@
 /* libparanoia's internal per-drive state. The public header only
  * forward-declares it, but cdda_read_timed reads ->last_milliseconds, so we
  * mirror the upstream (3.10.2) layout exactly. struct sg_header is only
- * referenced as a pointer, so a forward declaration suffices. */
+ * referenced as a pointer, so a forward declaration suffices.
+ *
+ * VERSION DEPENDENCY: this mirror is tied to libparanoia 3.10.2's private
+ * layout (verified against upstream interface/cdda_interface.c + the Debian
+ * patch; the Linux branch is unchanged). If a future system libparanoia
+ * changes struct cdda_private_data, update this mirror — the _Static_assert
+ * below catches size regressions at compile time. This code is test-seam
+ * only: it is compiled solely to supply cdda_identify_test (the file-backed
+ * test drive) and never affects production drive selection. */
 struct sg_header;
 struct cdda_private_data {
     struct sg_header *sg_hd;
@@ -40,6 +48,12 @@ struct cdda_private_data {
     clockid_t clock;
     int last_milliseconds;
 };
+/* LP64 layout: 2 pointers (8+8) + clockid_t (4, int) + int (4) = 24 bytes.
+ * A different size means the mirrored layout drifted from the system lib. */
+_Static_assert(
+    sizeof(struct cdda_private_data) == 24,
+    "cdda_private_data mirror drifted from libparanoia 3.10.2's private layout"
+);
 
 /* read_toc hook: one audio track spanning the whole file, plus a lead-out.
  * Returns the number of real tracks (excluding the lead-out). */
@@ -129,6 +143,17 @@ cdrom_drive *cdda_identify_test(const char *filename, int messagedest,
     d->bigendianp = -1; /* auto-detected from the data on first read */
     d->nsectors = 13;
     d->private_data = calloc(1, sizeof(struct cdda_private_data));
+    if (!d->private_data) {
+        /* fail closed: no private state ⇒ identification fails (the caller
+         * gets NULL and treats it as an unusable image), rather than
+         * continuing with a degraded drive. */
+        free(d->cdda_device_name);
+        free(d->ioctl_device_name);
+        free(d->drive_model);
+        free(d);
+        close(fd);
+        return NULL;
+    }
 
     d->enable_cdda = shim_enable_cdda;
     d->read_toc = shim_read_toc;

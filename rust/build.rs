@@ -62,6 +62,7 @@ fn main() {
     // pkg-config so the shim finds <cdda_interface.h>.
     let mut shim = cc::Build::new();
     shim.file("native/cdda_test_shim.c");
+    shim.std("c11"); /* _Static_assert (layout guard) needs C11 */
     for inc in &detected.include_dirs {
         shim.include(inc);
     }
