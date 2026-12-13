@@ -780,16 +780,16 @@ impl SessionManager {
             .track_artifacts(disc_id, track)
             .map_err(|e| SessionError::Db(e.to_string()))?;
         let live: Vec<&crate::db::ArtifactRow> = rows.iter().filter(|r| !r.deleted).collect();
-        // prefer the latest encoded artifact; fall back to the wav
+        // prefer the latest encoded artifact, falling back to the wav; a record
+        // that doesn't resolve (stale/missing, e.g. an enc row from a dead
+        // workdir) is skipped so a dead enc record can't hide a playable wav
         let pick = live
             .iter()
             .rev()
-            .find(|r| r.artifact != "wav")
-            .or_else(|| live.iter().rev().find(|r| r.artifact == "wav"));
-        // resolve + validate the picked artifact for serving (containment +
-        // regular file); an invalid/escaping record degrades to "no servable
-        // artifact" rather than serving an untrusted path
-        Ok(pick.and_then(|r| self.resolve_serving_path(&r.path).ok()))
+            .filter(|r| r.artifact != "wav")
+            .chain(live.iter().rev().filter(|r| r.artifact == "wav"))
+            .find_map(|r| self.resolve_serving_path(&r.path).ok());
+        Ok(pick)
     }
 
     /// Delete one of a track's artifacts: remove the file from disk and mark it

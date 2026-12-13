@@ -3388,6 +3388,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn track_audio_falls_back_to_wav_when_enc_record_is_stale() {
+        // a non-deleted enc record whose file is gone (stale workdir) must not
+        // hide a playable wav: the pick skips unresolvable records
+        let (session, wd) = web_session("audio_fb");
+        let tab = session.add_tab(sample_toc()).unwrap();
+        let disc = tab.disc_id.clone();
+        // a real wav (resolvable) + a missing flac (unresolvable enc record)
+        let wav = wd.join("t1.wav");
+        std::fs::write(&wav, b"fake wav bytes").unwrap();
+        session
+            .db()
+            .record_artifact(&crate::db::ArtifactRecord {
+                disc_id: disc.clone(),
+                track_number: 1,
+                artifact: "flac".into(),
+                path: wd.join("gone.flac").to_string_lossy().into_owned(),
+                checksum: None,
+                encoder: Some("flac".into()),
+                settings: None,
+                selected: Some(true),
+                parent_path: Some(wav.to_string_lossy().into_owned()),
+            })
+            .unwrap();
+        session
+            .db()
+            .record_artifact(&crate::db::ArtifactRecord {
+                disc_id: disc.clone(),
+                track_number: 1,
+                artifact: "wav".into(),
+                path: wav.to_string_lossy().into_owned(),
+                checksum: None,
+                encoder: None,
+                settings: None,
+                selected: Some(true),
+                parent_path: None,
+            })
+            .unwrap();
+        // the enc record is preferred but unresolvable → the wav is served
+        let pick = session.track_audio_path(&disc, 1).unwrap();
+        assert_eq!(pick, Some(wav), "a stale enc record falls back to the wav");
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
     async fn delete_artifact_endpoint_removes_artifact() {
         let (session, wd) = web_session("delete_ep");
         let state = Arc::new(WebState {
