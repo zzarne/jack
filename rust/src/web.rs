@@ -53,6 +53,11 @@ pub struct WebState {
     /// whose Host is not one of these is rejected. Defaults to the loopback
     /// names; [`WebState::new`] adds a specific bound address.
     pub allowed_hosts: Vec<String>,
+    /// Per-launch random nonce (not a credential), exposed by `/health` so the
+    /// UI can detect a server restart even when the build did not change.
+    pub instance: String,
+    /// When the server started (for the `/health` uptime).
+    pub started: std::time::Instant,
 }
 
 /// The session-cookie name carrying [`WebState::token`].
@@ -81,6 +86,8 @@ impl WebState {
             session,
             token: generate_token(),
             allowed_hosts,
+            instance: generate_token(),
+            started: std::time::Instant::now(),
         }
     }
 }
@@ -168,6 +175,7 @@ pub fn spawn(
 pub fn router(state: Arc<WebState>) -> Router {
     Router::new()
         .route("/", get(index))
+        .route("/health", get(health))
         .route("/api/tabs", get(list_tabs).post(add_tab))
         .route("/api/tabs/{disc}", delete(close_tab))
         .route("/api/status", get(get_status))
@@ -247,15 +255,15 @@ async fn security_layer(State(state): State<Arc<WebState>>, req: Request, next: 
         }
     }
 
-    // 3. Credential enforcement: `GET /` is the public bootstrap; every other
-    //    route requires the per-launch token (cookie or Bearer header),
-    //    compared in constant time.
+    // 3. Credential enforcement: `GET /` (the bootstrap) and `GET /health`
+    //    (the liveness/build probe) are public; every other route requires the
+    //    per-launch token (cookie or Bearer header), compared in constant time.
     let path = parts.uri.path();
-    let is_bootstrap = path == "/";
+    let is_public = path == "/" || path == "/health";
     let token_ok = bearer_token(&parts)
         .or_else(|| session_cookie(&parts))
         .is_some_and(|t| constant_time_eq(t.as_bytes(), state.token.as_bytes()));
-    if !is_bootstrap && !token_ok {
+    if !is_public && !token_ok {
         return unauthorized();
     }
 
@@ -408,6 +416,19 @@ async fn close_tab(
         Ok(()) => Ok(Json(json!({ "ok": true }))),
         Err(e) => Err(not_found(e)),
     }
+}
+
+/// `GET /health` — a public liveness/build probe (no credential required,
+/// like the `GET /` bootstrap). Reports server uptime, a per-launch instance
+/// nonce (so the UI detects restarts even without a rebuild) and build
+/// provenance.
+async fn health(State(state): State<Arc<WebState>>) -> Json<Value> {
+    Json(json!({
+        "status": "ok",
+        "uptime_secs": state.started.elapsed().as_secs(),
+        "instance": state.instance,
+        "build": serde_json::to_value(crate::buildinfo::info()).unwrap_or(Value::Null),
+    }))
 }
 
 /// The latest status snapshot for a tab (`?disc=`), as JSON (`null` before the
@@ -2721,6 +2742,8 @@ mod tests {
     async fn control_endpoint_routes_per_disc() {
         let (session, wd) = web_session("control");
         let state = Arc::new(WebState {
+            instance: "test-instance".to_string(),
+            started: std::time::Instant::now(),
             session: session.clone(),
             token: "test-token".to_string(),
             allowed_hosts: vec![
@@ -2772,6 +2795,8 @@ mod tests {
     async fn status_endpoint_is_disc_scoped() {
         let (session, wd) = web_session("status");
         let state = Arc::new(WebState {
+            instance: "test-instance".to_string(),
+            started: std::time::Instant::now(),
             session: session.clone(),
             token: "test-token".to_string(),
             allowed_hosts: vec![
@@ -2806,6 +2831,8 @@ mod tests {
     async fn tabs_endpoints_list_and_close() {
         let (session, wd) = web_session("tabs");
         let state = Arc::new(WebState {
+            instance: "test-instance".to_string(),
+            started: std::time::Instant::now(),
             session: session.clone(),
             token: "test-token".to_string(),
             allowed_hosts: vec![
@@ -2839,6 +2866,8 @@ mod tests {
     async fn settings_endpoints_global_vs_disc() {
         let (session, wd) = web_session("settings");
         let state = Arc::new(WebState {
+            instance: "test-instance".to_string(),
+            started: std::time::Instant::now(),
             session: session.clone(),
             token: "test-token".to_string(),
             allowed_hosts: vec![
@@ -2896,6 +2925,8 @@ mod tests {
     async fn select_endpoint_toggles_track() {
         let (session, wd) = web_session("select_ep");
         let state = Arc::new(WebState {
+            instance: "test-instance".to_string(),
+            started: std::time::Instant::now(),
             session: session.clone(),
             token: "test-token".to_string(),
             allowed_hosts: vec![
@@ -2935,6 +2966,8 @@ mod tests {
     async fn track_details_endpoint_returns_timeline() {
         let (session, wd) = web_session("details_ep");
         let state = Arc::new(WebState {
+            instance: "test-instance".to_string(),
+            started: std::time::Instant::now(),
             session: session.clone(),
             token: "test-token".to_string(),
             allowed_hosts: vec![
@@ -3023,6 +3056,8 @@ mod tests {
     async fn track_audio_endpoint_serves_artifact() {
         let (session, wd) = web_session("audio_ep");
         let state = Arc::new(WebState {
+            instance: "test-instance".to_string(),
+            started: std::time::Instant::now(),
             session: session.clone(),
             token: "test-token".to_string(),
             allowed_hosts: vec![
@@ -3136,6 +3171,8 @@ mod tests {
     async fn delete_artifact_endpoint_removes_artifact() {
         let (session, wd) = web_session("delete_ep");
         let state = Arc::new(WebState {
+            instance: "test-instance".to_string(),
+            started: std::time::Instant::now(),
             session: session.clone(),
             token: "test-token".to_string(),
             allowed_hosts: vec![
@@ -3197,6 +3234,8 @@ mod tests {
     async fn artifacts_endpoint_lists_existence() {
         let (session, wd) = web_session("artifacts_ep");
         let state = Arc::new(WebState {
+            instance: "test-instance".to_string(),
+            started: std::time::Instant::now(),
             session: session.clone(),
             token: "test-token".to_string(),
             allowed_hosts: vec![
@@ -3302,6 +3341,8 @@ mod tests {
     async fn library_endpoint_partitions_views() {
         let (session, wd) = web_session("library_ep");
         let state = Arc::new(WebState {
+            instance: "test-instance".to_string(),
+            started: std::time::Instant::now(),
             session: session.clone(),
             token: "test-token".to_string(),
             allowed_hosts: vec![
@@ -3379,6 +3420,8 @@ mod tests {
     async fn library_art_endpoint_serves_by_dir() {
         let (session, wd) = web_session("library_art");
         let state = Arc::new(WebState {
+            instance: "test-instance".to_string(),
+            started: std::time::Instant::now(),
             session: session.clone(),
             token: "test-token".to_string(),
             allowed_hosts: vec![
@@ -3424,6 +3467,8 @@ mod tests {
     async fn library_import_creates_release_rows() {
         let (session, wd) = web_session("library_import");
         let state = Arc::new(WebState {
+            instance: "test-instance".to_string(),
+            started: std::time::Instant::now(),
             session: session.clone(),
             token: "test-token".to_string(),
             allowed_hosts: vec![
@@ -3477,6 +3522,8 @@ mod tests {
     async fn library_import_items_subset() {
         let (session, wd) = web_session("library_import_items");
         let state = Arc::new(WebState {
+            instance: "test-instance".to_string(),
+            started: std::time::Instant::now(),
             session: session.clone(),
             token: "test-token".to_string(),
             allowed_hosts: vec![
@@ -3572,6 +3619,8 @@ mod tests {
     fn security_state(name: &str, token: &str, hosts: &[&str]) -> (Arc<WebState>, PathBuf) {
         let (session, wd) = web_session(name);
         let state = Arc::new(WebState {
+            instance: "test-instance".to_string(),
+            started: std::time::Instant::now(),
             session,
             token: token.to_string(),
             allowed_hosts: hosts.iter().map(|h| h.to_string()).collect(),
@@ -3702,6 +3751,44 @@ mod tests {
             .unwrap();
         let resp = router(state.clone()).oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
+    async fn health_endpoint_is_public_and_informative() {
+        let (state, wd) = security_state("health-pub", "tok", &["localhost"]);
+        // /health is public (like the GET / bootstrap): no credential required
+        let req = Request::get("/health")
+            .header(HOST, "localhost")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["status"], "ok");
+        assert!(v["instance"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(v["uptime_secs"].is_number());
+        // build provenance is present and shaped for the version popup
+        assert!(v["build"]["version"].is_string());
+        assert!(v["build"]["revision"].is_string());
+        assert!(v["build"]["dirty"].is_boolean());
+        assert!(v["build"]["copyright_year"].is_string());
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
+    async fn health_rejects_bad_host() {
+        let (state, wd) = security_state("health-host", "tok", &["localhost"]);
+        // Host validation still applies to the public /health route
+        let req = Request::get("/health")
+            .header(HOST, "evil.example.com")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
         let _ = std::fs::remove_dir_all(&wd);
     }
 

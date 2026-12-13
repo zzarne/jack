@@ -12,6 +12,7 @@
 
 pub mod albumart;
 pub mod audio;
+pub mod buildinfo;
 #[cfg(system_paranoia)]
 pub mod cdda;
 #[cfg(system_paranoia)]

@@ -76,34 +76,20 @@ async fn main() -> Result<()> {
     }
 }
 
-/// Identifying details mirrored from the Python implementation's
-/// `jack/version.py` — the Rust port shares jack's authorship, license and
-/// home; only the version number is the port's own. The copyright *year* is
-/// the year of the last commit (captured by build.rs), falling back to 2026.
-const AUTHORS: &str = "Arne Zellentin, Pim Zandbergen";
-const LICENSE: &str = "GPLv2";
-const URL: &str = "https://github.com/jack-cli-cd-ripper/jack";
-
 /// Print the startup banner: one short line of build provenance so it is
 /// obvious at a glance which build is running — version-revision, dirty
-/// flag, build type and build timestamp. The values are captured at compile
-/// time by `build.rs`; each degrades to a placeholder rather than failing,
-/// so the banner never breaks a run. Suppressed by `--quiet`.
+/// flag, build type and build timestamp. Values come from [`buildinfo`]
+/// (captured at compile time by `build.rs`); suppressed by `--quiet`.
 ///
 /// e.g. `jack-rs v0.1.0-839aefeb[+dirty] debug, built 2026-12-13T18:24:40Z`
 fn print_banner() {
-    let rev = option_env!("JACK_GIT_REVISION").unwrap_or("unknown");
-    let dirty = option_env!("JACK_GIT_DIRTY").unwrap_or("unknown");
-    let ts = option_env!("JACK_BUILD_TIMESTAMP").unwrap_or("unknown");
-    let profile = option_env!("JACK_BUILD_PROFILE").unwrap_or("unknown");
-    let dirty_suffix = if dirty == "dirty" { "[+dirty]" } else { "" };
+    let b = jack_rs::buildinfo::info();
     println!(
-        "jack-rs v{}-{}{} {}, built {}",
-        env!("CARGO_PKG_VERSION"),
-        rev,
-        dirty_suffix,
-        profile,
-        ts
+        "jack-rs v{}-{} {}, built {}",
+        b.version,
+        b.revision_display(),
+        b.profile,
+        b.built
     );
 }
 
@@ -112,24 +98,15 @@ fn print_banner() {
 /// and jack's copyright / license / url, mirroring the Python
 /// implementation's version details.
 fn print_version_info() {
-    let rev = option_env!("JACK_GIT_REVISION").unwrap_or("unknown");
-    let dirty = option_env!("JACK_GIT_DIRTY").unwrap_or("unknown");
-    let branch = option_env!("JACK_GIT_BRANCH").unwrap_or("unknown");
-    let ts = option_env!("JACK_BUILD_TIMESTAMP").unwrap_or("unknown");
-    let profile = option_env!("JACK_BUILD_PROFILE").unwrap_or("unknown");
-    let target = option_env!("JACK_BUILD_TARGET").unwrap_or("unknown");
-    let features = option_env!("JACK_FEATURES").unwrap_or("none");
-    let rustc = option_env!("JACK_RUSTC_VERSION").unwrap_or("unknown");
-    let year = option_env!("JACK_COPYRIGHT_YEAR").unwrap_or("2026");
-    let dirty_suffix = if dirty == "dirty" { "[+dirty]" } else { "" };
-    println!("jack-rs v{} ({profile} build)", env!("CARGO_PKG_VERSION"));
-    println!("  revision   {rev}{dirty_suffix} on {branch}");
-    println!("  built      {ts}");
-    println!("  target     {target}");
-    println!("  features   {features}");
-    println!("  rustc      {rustc}");
-    println!("  copyright  (C){year} {AUTHORS}");
-    println!("  license    {LICENSE} · {URL}");
+    let b = jack_rs::buildinfo::info();
+    println!("jack-rs v{} ({} build)", b.version, b.profile);
+    println!("  revision   {} on {}", b.revision_display(), b.branch);
+    println!("  built      {}", b.built);
+    println!("  target     {}", b.target);
+    println!("  features   {}", b.features);
+    println!("  rustc      {}", b.rustc);
+    println!("  copyright  (C){} {}", b.copyright_year, b.authors);
+    println!("  license    {} · {}", b.license, b.url);
 }
 
 /// Serve mode: a multi-rip web session. The session owns the global config
