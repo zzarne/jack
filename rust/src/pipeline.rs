@@ -692,7 +692,8 @@ pub fn seed_resume(
     disc_id: &str,
 ) {
     let ext = spec.ext.trim_start_matches('.');
-    let mut rules = opts.naming_rules();
+    let rules_full = opts.naming_rules();
+    let mut rules = rules_full.clone();
     if opts.artifacts_with_tracks {
         // the album dir (the renamed template dir) already carries the
         // template: tracks are placed flat inside it
@@ -701,31 +702,47 @@ pub fn seed_resume(
     for item in items.iter_mut() {
         let meta = track_meta(release, item.number, disc_id);
         let entry = toc.entries.iter().find(|e| e.number == item.number);
+        // candidate artifact locations: with artifacts_with_tracks the tracks
+        // live in the album dir (the renamed template dir); the workdir root
+        // is always checked too (a pipeline whose workdir *is* the root — a
+        // scratch dir before the template rename — leaves artifacts flat)
+        let mut bases = Vec::new();
+        if opts.artifacts_with_tracks {
+            bases.push(
+                opts.workdir.join(
+                    naming::dir_parts(&rules_full.dir_template, &meta, item.number, &rules_full)
+                        .join("/"),
+                ),
+            );
+        }
+        bases.push(opts.workdir.clone());
         // the DAE region length (pregap + audio): the expected length the
         // validator checks against
         let expected_blocks = entry.map(|e| e.pregap + e.length).unwrap_or(0);
-        let working = item.encoded_path(&opts.workdir, spec.ext);
-        let templated = opts
-            .workdir
-            .join(naming::track_rel_path(&rules, &meta, item.number, ext));
         // resume gate: a previous run's artifact counts only if it validates
         // as audio of the right format and expected length, not merely "exists
         // and looks complete" — a truncated or wrong-length leftover is
         // re-ripped instead of silently kept
-        if crate::audio::validate(&working, ext, expected_blocks).is_ok()
-            || crate::audio::validate(&templated, ext, expected_blocks).is_ok()
-        {
-            item.dae = DaeStatus::Done;
-            item.enc = EncStatus::Done;
-        } else if let Some(e) = entry {
-            let wav = item.wav_path(&opts.workdir);
-            let wav_templated =
-                opts.workdir
-                    .join(naming::track_rel_path(&rules, &meta, item.number, "wav"));
-            if crate::audio::validate(&wav, "wav", e.pregap + e.length).is_ok()
-                || crate::audio::validate(&wav_templated, "wav", e.pregap + e.length).is_ok()
+        'resume: for base in &bases {
+            let working = item.encoded_path(base, spec.ext);
+            let templated = base.join(naming::track_rel_path(&rules, &meta, item.number, ext));
+            if crate::audio::validate(&working, ext, expected_blocks).is_ok()
+                || crate::audio::validate(&templated, ext, expected_blocks).is_ok()
             {
                 item.dae = DaeStatus::Done;
+                item.enc = EncStatus::Done;
+                break 'resume;
+            }
+            if let Some(e) = entry {
+                let wav = item.wav_path(base);
+                let wav_templated =
+                    base.join(naming::track_rel_path(&rules, &meta, item.number, "wav"));
+                if crate::audio::validate(&wav, "wav", e.pregap + e.length).is_ok()
+                    || crate::audio::validate(&wav_templated, "wav", e.pregap + e.length).is_ok()
+                {
+                    item.dae = DaeStatus::Done;
+                    break 'resume;
+                }
             }
         }
     }

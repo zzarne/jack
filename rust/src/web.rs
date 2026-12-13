@@ -2465,8 +2465,21 @@ document.getElementById('btn-refresh-art').addEventListener('click', () => ripAc
 function updateRipButton() {
   const btn = document.getElementById('btn-rip');
   const t = tabs.find(t => t.disc_id === selected);
-  if (selected === 'global' || !t) { btn.textContent = 'Start'; btn.disabled = true; return; }
+  if (selected === 'global' || !t) { btn.textContent = 'Start'; btn.title = ''; btn.disabled = true; return; }
   btn.disabled = false;
+  // contextual Start/Resume (same rule as the snapshot render): once a
+  // track has progressed (DAE/ENC done), the button says Resume and
+  // reports what a restart will do (resume N · skip M). Without this the
+  // lifecycle switch below would clobber the Resume label set by render.
+  const tracks = lastSnapshot && lastSnapshot.tracks;
+  if (t.state !== 'running' && tracks && tracks.some(x => x.dae === 'done' || x.enc === 'done')) {
+    const fullyDone = tracks.filter(x => x.enc === 'done').length;
+    const resumeN = tracks.filter(x => x.selected && x.enc !== 'done').length;
+    btn.textContent = 'Resume';
+    btn.title = 'resume ' + resumeN + ' · skip ' + fullyDone;
+    return;
+  }
+  btn.title = '';
   switch (t.state) {
     case 'filling': btn.textContent = 'Preparing\u2026'; btn.disabled = true; break;
     case 'ready': btn.textContent = 'Start'; break;
