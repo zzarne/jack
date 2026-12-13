@@ -23,6 +23,11 @@ pub enum FsafetyError {
     /// overwrite.
     #[error("destination '{dest}' already exists (no-clobber publish)")]
     AlreadyExists { dest: PathBuf },
+    /// The path does not name a **regular file** (a directory, symlink or
+    /// other non-regular entry, or nothing at all): identity cannot be
+    /// verified for hashing, reading or publishing.
+    #[error("'{path}' is not a regular file")]
+    NotRegular { path: PathBuf },
     /// An I/O error on a filesystem mutation.
     #[error("cannot {op} '{path}': {source}")]
     Io {
@@ -205,15 +210,38 @@ pub fn unique_dir(root: &Path, base: &str) -> Result<PathBuf, FsafetyError> {
 /// A unique temporary sibling path for `name` under `dir`: a hidden,
 /// nonce-suffixed file path (`.name.<nonce>.part`). Used by the atomic
 /// write-then-publish pattern — the caller writes to this path, then
-/// publishes (renames) it to its final home. The file is *not* created here.
+/// publishes (renames) it to its final home. The returned path is
+/// guaranteed *not to exist* when returned (bounded retry with a fresh
+/// nonce on collision), so staging never clobbers a pre-existing file;
+/// the file itself is *not* created here.
 pub fn temp_path(dir: &Path, name: &str) -> PathBuf {
-    dir.join(format!(".{name}.{}.part", nonce()))
+    for attempt in 0..16 {
+        let candidate = if attempt == 0 {
+            dir.join(format!(".{name}.{}.part", nonce()))
+        } else {
+            dir.join(format!(".{name}.{}.part-{attempt}", nonce()))
+        };
+        match std::fs::symlink_metadata(&candidate) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return candidate,
+            Ok(_) => continue, // occupied: retry with a fresh nonce
+            // unverifiable (e.g. the parent is unreadable): return the
+            // candidate anyway — the caller's write surfaces the error.
+            Err(_) => return candidate,
+        }
+    }
+    // Pathological exhaustion: the attempt-counter suffix keeps candidates
+    // distinct, so this is unreachable in practice.
+    dir.join(format!(".{name}.{}.part-16", nonce()))
 }
 
 /// Atomically publish `temp` to `dest` by renaming within the same
-/// filesystem. Surfaces errors (never silently ignores); the caller is
-/// responsible for `temp` and `dest` being on the same filesystem so the
-/// rename is atomic.
+/// filesystem. A free destination receives the artifact; an occupied one
+/// is *replaced* — so use this for verified or Jack-owned destinations
+/// (ownership/identity/authorization checked by the caller, or a path in
+/// Jack's mutable internal namespace). For publishing a *new* artifact
+/// without clobbering, use [`publish_no_clobber`]. Surfaces errors (never
+/// silently ignores); the caller is responsible for `temp` and `dest`
+/// being on the same filesystem so the rename is atomic.
 pub fn publish(temp: &Path, dest: &Path) -> Result<(), FsafetyError> {
     std::fs::rename(temp, dest).map_err(|source| FsafetyError::Io {
         op: "rename",
@@ -310,6 +338,20 @@ fn c_path(p: &Path, op: &'static str) -> Result<std::ffi::CString, FsafetyError>
             source: std::io::Error::new(std::io::ErrorKind::InvalidInput, source),
         }
     })
+}
+
+/// Verify that `path` names a **regular file** (symlink-aware). The
+/// deliberate safe policy for artifact paths: a symlink is *not* a regular
+/// file, so identity is verified against real content rather than a link
+/// that may redirect. Use before hashing, reading or publishing an
+/// artifact; a missing path is also `NotRegular` (nothing to verify).
+pub fn check_regular_file(path: &Path) -> Result<(), FsafetyError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_file() => Ok(()),
+        Ok(_) | Err(_) => Err(FsafetyError::NotRegular {
+            path: path.to_path_buf(),
+        }),
+    }
 }
 
 /// Remove a file, symlink, or empty directory at `path`, surfacing real errors
@@ -502,6 +544,101 @@ mod tests {
         // (the caller may resolve the conflict or retry)
         assert_eq!(std::fs::read(&dest).unwrap(), b"existing audio");
         assert!(temp.is_file());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn check_regular_file_policy() {
+        let home = temp_home("regular");
+        let f = home.join("f.txt");
+        std::fs::write(&f, b"x").unwrap();
+        assert!(check_regular_file(&f).is_ok());
+        // a directory is not a regular file
+        let d = home.join("d");
+        std::fs::create_dir(&d).unwrap();
+        assert!(matches!(
+            check_regular_file(&d),
+            Err(FsafetyError::NotRegular { .. })
+        ));
+        // a symlink is rejected (deliberate policy: verify real content)
+        #[cfg(unix)]
+        {
+            let target = home.join("target.txt");
+            std::fs::write(&target, b"y").unwrap();
+            let link = home.join("link.txt");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(matches!(
+                check_regular_file(&link),
+                Err(FsafetyError::NotRegular { .. })
+            ));
+        }
+        // a missing path provides no regular file to verify
+        assert!(matches!(
+            check_regular_file(&home.join("missing")),
+            Err(FsafetyError::NotRegular { .. })
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn temp_path_is_exclusive_and_unique() {
+        let home = temp_home("temppath");
+        let a = temp_path(&home, "track_01.flac");
+        let b = temp_path(&home, "track_01.flac");
+        // distinct candidates, and neither exists on return (staging never
+        // clobbers a pre-existing file)
+        assert_ne!(a, b);
+        assert!(!a.exists() && !b.exists());
+        // a file appearing at a previously returned path does not stop the
+        // next candidate from being a different, free path
+        std::fs::write(&a, b"stale").unwrap();
+        let c = temp_path(&home, "track_01.flac");
+        assert_ne!(c, a);
+        assert!(!c.exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn publish_no_clobber_two_concurrent_publishers() {
+        // Two publishers race for the same destination (deterministic
+        // barrier: both stage first, then publish simultaneously) — exactly
+        // one wins and the destination holds the winner's bytes; the loser
+        // gets AlreadyExists (never a silent clobber).
+        let home = temp_home("publish-nc-concurrent");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let results = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let dest = home.join("dest.dat");
+        let handles: Vec<_> = (0..2u8)
+            .map(|i| {
+                let home = home.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                let results = std::sync::Arc::clone(&results);
+                std::thread::spawn(move || {
+                    // stage an exclusive temp file with this publisher's payload
+                    let temp = temp_path(&home, &format!("pub{i}"));
+                    std::fs::write(&temp, format!("payload-{i}")).unwrap();
+                    // deterministic rendezvous: publish concurrently after this
+                    barrier.wait();
+                    let dest = home.join("dest.dat");
+                    let ok = publish_no_clobber(&temp, &dest).is_ok();
+                    results.lock().unwrap().push((i, ok));
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let mut res = results.lock().unwrap().clone();
+        res.sort();
+        assert_eq!(res.len(), 2);
+        assert_eq!(
+            res.iter().filter(|(_, ok)| *ok).count(),
+            1,
+            "exactly one publisher wins the destination"
+        );
+        // the destination holds the winner's bytes (one of the two payloads)
+        let won = std::fs::read(&dest).unwrap();
+        assert!(won == b"payload-0" || won == b"payload-1");
         let _ = std::fs::remove_dir_all(&home);
     }
 

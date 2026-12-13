@@ -116,11 +116,29 @@ impl ScanCache {
     }
 
     fn write_all(&self, all: &BTreeMap<String, ScanSnapshot>) {
-        if let Some(parent) = self.file().parent() {
-            let _ = std::fs::create_dir_all(parent);
+        // The scan cache is Jack's mutable internal state: the update is
+        // atomic (exclusive temp + rename), and failures are logged rather
+        // than silently ignored (a lost snapshot degrades to a re-scan;
+        // nothing user-facing is at stake).
+        let file = self.file();
+        if let Some(parent) = file.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                eprintln!(" *warning* library cache dir: {e}");
+                return;
+            }
         }
-        if let Ok(json) = serde_json::to_string_pretty(all) {
-            let _ = std::fs::write(self.file(), json);
+        let json = match serde_json::to_string_pretty(all) {
+            Ok(j) => j,
+            Err(e) => {
+                eprintln!(" *warning* library cache serialize: {e}");
+                return;
+            }
+        };
+        let Some(parent) = file.parent() else { return };
+        let temp = crate::fsafety::temp_path(parent, "library-scan");
+        if let Err(e) = std::fs::write(&temp, json).and_then(|()| std::fs::rename(&temp, file)) {
+            eprintln!(" *warning* library cache write: {e}");
+            let _ = crate::fsafety::remove(&temp);
         }
     }
 }

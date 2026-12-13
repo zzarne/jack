@@ -40,6 +40,58 @@ pub fn tag_file(
     total: u32,
     art: Option<&AlbumArt>,
 ) -> Result<(), TagError> {
+    // Tag atomically: stage an exclusive temp copy (preserving the
+    // original's extension), tag the copy, then replace the original in a
+    // single atomic rename — a failed or crashed tag write never leaves a
+    // partially rewritten audio file (SAFETY-RULES: avoid modifying
+    // existing files in place). On failure the staged copy is removed and
+    // the original is untouched.
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "tag".to_string());
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let name = if ext.is_empty() {
+        stem
+    } else {
+        format!("{stem}.{ext}")
+    };
+    let temp = crate::fsafety::temp_path(parent, &name);
+    std::fs::copy(path, &temp).map_err(|source| TagError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    match tag_staged(&temp, &ext, meta, number, total, art) {
+        Ok(()) => std::fs::rename(&temp, path).map_err(|source| TagError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+        Err(e) => {
+            // best-effort removal of the staged copy; the original is intact
+            let _ = crate::fsafety::remove(&temp);
+            Err(e)
+        }
+    }
+}
+
+/// The tagging body, operating on the staged copy at `path` (an exclusive
+/// temp file; the original's extension is passed separately because the
+/// staged name carries jack's `.part` suffix).
+fn tag_staged(
+    path: &Path,
+    ext: &str,
+    meta: &TrackMeta,
+    number: u32,
+    total: u32,
+    art: Option<&AlbumArt>,
+) -> Result<(), TagError> {
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -139,11 +191,7 @@ pub fn tag_file(
     // lofty's `ItemKey` cannot represent every key the original writes; splice
     // the missing ones into the FLAC comment block as raw Vorbis comments.
     // (FLAC only — other containers keep lofty's mapped subset.)
-    let is_flac = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case("flac"))
-        .unwrap_or(false);
+    let is_flac = ext.eq_ignore_ascii_case("flac");
     if is_flac {
         let mut inserts = Vec::new();
         if !meta.original_year.is_empty() {

@@ -463,18 +463,33 @@ impl SessionManager {
                 .unwrap_or(&file)
                 .to_string_lossy()
                 .into_owned();
-            let _ = self.db.record_artifact(&crate::db::ArtifactRecord {
+            // Record with a real checksum when computable: the checksum is
+            // the identity gate for later replacement/deletion, so an
+            // imported artifact without one could never be identity-verified
+            // (a computation failure is logged — the import still proceeds,
+            // and destructive ops fail closed or backfill on a None
+            // checksum).
+            let checksum = match crate::db::sha256_file(&file) {
+                Ok(h) => Some(h),
+                Err(e) => {
+                    eprintln!(" *warning* checksum unavailable for imported '{rel}': {e}");
+                    None
+                }
+            };
+            if let Err(e) = self.db.record_artifact(&crate::db::ArtifactRecord {
                 disc_id: tab.disc_id.clone(),
                 track_number: track,
                 // wav → the DAE artifact; anything else → the encoded artifact
                 artifact: if is_wav { "wav".into() } else { ext.clone() },
                 path: rel,
-                checksum: None,
+                checksum,
                 encoder: if is_wav { None } else { Some(ext) },
                 settings: None,
                 selected: Some(true),
                 parent_path: None,
-            });
+            }) {
+                eprintln!(" *warning* provenance db (import): {e}");
+            }
         }
     }
 
@@ -722,16 +737,44 @@ impl SessionManager {
             let file = self.resolve_artifact_path(&r.path);
             let root = self.workdir();
             let contained = crate::fsafety::assert_contained(&root, &file).is_ok();
-            if contained && file.is_file() {
-                // Identity: when a checksum is recorded, the file must match
-                // it; an entry recorded without one cannot be verified, so it
-                // is deleted on containment alone. A mismatch means the file
-                // was replaced — leave it alone (never delete the replacement).
+            // Regular-file policy: only a regular file is deleted (a symlink
+            // or directory at the artifact path is refused — identity cannot
+            // be verified through it).
+            let regular = crate::fsafety::check_regular_file(&file).is_ok();
+            if contained && regular {
+                // Identity (fail closed): when a checksum is recorded, the
+                // file must match it — a mismatch means the file was
+                // replaced, so the replacement is left alone (never deleted).
+                // A record *without* a checksum cannot be verified against
+                // provenance: backfill the record with the computed checksum
+                // (restoring future verifiability) and proceed; if the
+                // checksum cannot be computed at all, the deletion is
+                // refused.
                 let identity_ok = match &r.checksum {
                     Some(expected) => {
                         crate::db::sha256_file(&file).map_or(false, |got| got == *expected)
                     }
-                    None => true,
+                    None => match crate::db::sha256_file(&file) {
+                        Ok(got) => {
+                            // Backfill: re-record the artifact with its
+                            // computed checksum (an upsert that clears
+                            // `deleted`); the deletion then proceeds on the
+                            // now-verified record.
+                            let rec = crate::db::ArtifactRecord {
+                                disc_id: r.disc_id.clone(),
+                                track_number: r.track_number,
+                                artifact: r.artifact.clone(),
+                                path: r.path.clone(),
+                                checksum: Some(got),
+                                encoder: r.encoder.clone(),
+                                settings: r.settings.clone(),
+                                selected: r.selected,
+                                parent_path: r.parent_path.clone(),
+                            };
+                            self.db.record_artifact(&rec).is_ok()
+                        }
+                        Err(_) => false, // fail closed: refuse the deletion
+                    },
                 };
                 if identity_ok {
                     match std::fs::remove_file(&file) {
@@ -1685,6 +1728,86 @@ mod tests {
         assert!(outside.is_file(), "the escaped file is left alone");
         // the DB row is marked deleted
         let rows = db.track_artifacts(&disc_id, 1).unwrap();
+        assert!(rows.iter().any(|r| r.deleted), "DB row marked deleted");
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
+    async fn delete_artifact_missing_checksum_backfills() {
+        // a record without a checksum cannot be identity-verified against
+        // provenance: the delete backfills the record with the computed
+        // checksum (restoring future verifiability) and then removes the
+        // file — the fail-closed path for missing checksums.
+        let (session, wd) = session("delete-nochecksum");
+        let tab = session.add_tab(sample_toc()).unwrap();
+        let disc_id = tab.disc_id.clone();
+        let file = wd.join("track_01.wav");
+        std::fs::write(&file, b"RIFF-IMPORTED").unwrap();
+        session
+            .db()
+            .record_artifact(&crate::db::ArtifactRecord {
+                disc_id: disc_id.clone(),
+                track_number: 1,
+                artifact: "wav".into(),
+                path: "track_01.wav".into(),
+                checksum: None,
+                encoder: None,
+                settings: None,
+                selected: None,
+                parent_path: None,
+            })
+            .unwrap();
+        session.delete_artifact(&disc_id, 1, "dae").unwrap();
+        // the file was deleted after the backfill ...
+        assert!(!file.exists(), "the file was deleted after backfill");
+        // ... and the row is marked deleted with a checksum now recorded
+        let rows = session.db().track_artifacts(&disc_id, 1).unwrap();
+        let row = rows
+            .iter()
+            .find(|r| r.path == "track_01.wav")
+            .expect("row present");
+        assert!(row.deleted, "row marked deleted");
+        assert!(row.checksum.is_some(), "checksum backfilled");
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
+    async fn delete_artifact_refuses_symlink_destination() {
+        // a symlink at the artifact path cannot be identity-verified (the
+        // deliberate regular-file policy): the file deletion is refused —
+        // link and target are left intact — while the flag-only DB mark
+        // still proceeds.
+        let (session, wd) = session("delete-symlink");
+        let tab = session.add_tab(sample_toc()).unwrap();
+        let disc_id = tab.disc_id.clone();
+        let real = wd.join("real.wav");
+        std::fs::write(&real, b"RIFF-REAL").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, wd.join("track_01.wav")).unwrap();
+        session
+            .db()
+            .record_artifact(&crate::db::ArtifactRecord {
+                disc_id: disc_id.clone(),
+                track_number: 1,
+                artifact: "wav".into(),
+                path: "track_01.wav".into(),
+                checksum: None,
+                encoder: None,
+                settings: None,
+                selected: None,
+                parent_path: None,
+            })
+            .unwrap();
+        session.delete_artifact(&disc_id, 1, "dae").unwrap();
+        // the symlink and its target are intact (deletion refused)
+        #[cfg(unix)]
+        {
+            let m = std::fs::symlink_metadata(wd.join("track_01.wav")).unwrap();
+            assert!(m.file_type().is_symlink(), "symlink preserved");
+        }
+        assert_eq!(std::fs::read(&real).unwrap(), b"RIFF-REAL");
+        // the flag-only DB mark still proceeded
+        let rows = session.db().track_artifacts(&disc_id, 1).unwrap();
         assert!(rows.iter().any(|r| r.deleted), "DB row marked deleted");
         let _ = std::fs::remove_dir_all(&wd);
     }

@@ -260,11 +260,15 @@ fn safe_art_name(name: &str) -> String {
     }
 }
 
-/// The file extension of a URL's last path segment (default `jpg`).
+/// The file extension of a URL's last path segment (default `jpg`),
+/// sanitized through [`crate::fsafety::safe_component`] so a remote URL
+/// cannot leak separators or traversal into cache/filename paths.
 fn url_ext(url: &str) -> String {
     let path = url.split(['?', '#']).next().unwrap_or("");
     match path.rsplit_once('.') {
-        Some((_, e)) if !e.is_empty() && e.len() <= 5 => e.to_string(),
+        Some((_, e)) if !e.is_empty() && e.len() <= 5 => {
+            crate::fsafety::safe_component(e, "jpg")
+        }
         _ => "jpg".to_string(),
     }
 }
@@ -371,11 +375,25 @@ impl ArtCache {
         std::fs::read(self.dir.join(provider).join(filename)).ok()
     }
 
-    /// Store bytes in the cache (best-effort: write errors are ignored).
+    /// Store bytes in the cache. The cache is Jack's mutable internal
+    /// state: updates are atomic (exclusive temp + rename), and failures
+    /// are logged rather than silently ignored (a lost cache entry only
+    /// degrades to a re-download; nothing user-facing is at stake).
     pub fn put(&self, provider: &str, filename: &str, data: &[u8]) {
         let dir = self.dir.join(provider);
-        if std::fs::create_dir_all(&dir).is_ok() {
-            let _ = std::fs::write(dir.join(filename), data);
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            eprintln!(" *warning* art cache dir: {e}");
+            return;
+        }
+        let dest = dir.join(filename);
+        if let Err(e) = crate::fsafety::assert_contained(&dir, &dest) {
+            eprintln!(" *warning* art cache path: {e}");
+            return;
+        }
+        let temp = crate::fsafety::temp_path(&dir, filename);
+        if let Err(e) = std::fs::write(&temp, data).and_then(|()| std::fs::rename(&temp, &dest)) {
+            eprintln!(" *warning* art cache write: {e}");
+            let _ = crate::fsafety::remove(&temp);
         }
     }
 }
@@ -627,12 +645,41 @@ async fn fetch_discogs_files(
 }
 
 /// Save fetched art files into a directory under their original-style
-/// filenames (the album dir, when `artifacts_with_tracks` is on). Overwrites
-/// existing files, so re-rips are idempotent.
+/// filenames (the album dir, when `artifacts_with_tracks` is on). Each file
+/// is staged in an exclusive temp copy and published atomically: a free
+/// destination receives the art, an existing *regular-file* destination in
+/// Jack's art namespace (the `jack.*` names) is replaced — so re-rips stay
+/// idempotent without ever clobbering a non-regular or unexpected entry.
+/// Filenames are containment-checked so a metadata-derived name cannot
+/// escape the album dir.
 pub fn save_art_files(dir: &Path, files: &[FetchedArt]) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     for f in files {
-        std::fs::write(dir.join(&f.filename), &f.art.data)?;
+        let dest = dir.join(&f.filename);
+        // Containment: the art filename (a sanitized `jack.*` name) must
+        // stay inside the album dir.
+        crate::fsafety::assert_contained(dir, &dest).map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string())
+        })?;
+        // An occupied destination must be a regular file: directories and
+        // symlinks at an art name are refused rather than clobbered.
+        if let Ok(m) = std::fs::symlink_metadata(&dest) {
+            if !m.file_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "art destination '{}' exists but is not a regular file",
+                        f.filename
+                    ),
+                ));
+            }
+        }
+        let temp = crate::fsafety::temp_path(dir, &format!("art-{}", f.filename));
+        std::fs::write(&temp, &f.art.data)?;
+        // Atomic publish: free destination → place; regular-file
+        // destination → replace (Jack's art namespace).
+        crate::fsafety::publish(&temp, &dest)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
     }
     Ok(())
 }

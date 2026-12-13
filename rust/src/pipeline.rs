@@ -75,6 +75,8 @@ pub enum PipelineError {
     },
     #[error("destination '{path}' already exists and is not a jack artifact of this disc (track {track})")]
     DestinationNotOwned { track: u32, path: String },
+    #[error("destination '{path}' is occupied by a non-regular file (track {track}) — placement refused; the existing entry is preserved")]
+    DestinationNotRegular { track: u32, path: String },
     #[error("aborted")]
     Aborted,
 }
@@ -113,6 +115,13 @@ impl From<crate::fsafety::FsafetyError> for PipelineError {
                 source: std::io::Error::new(
                     std::io::ErrorKind::AlreadyExists,
                     "destination already exists (no-clobber publish)",
+                ),
+            },
+            crate::fsafety::FsafetyError::NotRegular { path } => PipelineError::Io {
+                path,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "not a regular file",
                 ),
             },
         }
@@ -1314,10 +1323,30 @@ impl<'a> Pipeline<'a> {
                             }
                         }
                         Err(PipelineError::Aborted) => {
-                            // hard abort: remove the partial output, mark aborted
+                            // hard abort: remove the partial output, mark
+                            // aborted. Cleanup-error policy (SAFETY-RULES:
+                            // never silently ignore destructive-op errors):
+                            // a missing partial output is success
+                            // (idempotent); any other removal error is logged
+                            // as an `err` progress event.
                             report.enc = EncStatus::Aborted;
-                            let _ =
-                                tokio::fs::remove_file(item.encoded_path(&workdir, spec.ext)).await;
+                            let partial = item.encoded_path(&workdir, spec.ext);
+                            match tokio::fs::remove_file(&partial).await {
+                                Ok(()) => {}
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(e) => {
+                                    let _ = progress::append(
+                                        &progress_path,
+                                        &ev(
+                                            What::Error,
+                                            &format!(
+                                                "abort cleanup of {}: {e}",
+                                                partial.display()
+                                            ),
+                                        ),
+                                    );
+                                }
+                            }
                         }
                         Err(e) => {
                             report.enc = EncStatus::Failed;
@@ -1464,7 +1493,18 @@ async fn db_record_artifact(
     let path = rel_path(root, path);
     let parent = rel_path(root, Path::new(parent));
     let _ = tokio::task::spawn_blocking(move || {
-        let checksum = crate::db::sha256_file(&abs).ok();
+        // The checksum is the identity gate for later replacement/deletion
+        // (SAFETY-RULES: fail closed on missing checksums). A computation
+        // failure is logged and recorded as `None`: the record still
+        // proceeds (non-destructive), but destructive operations on a
+        // None-checksum record must fail closed or backfill first.
+        let checksum = match crate::db::sha256_file(&abs) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                eprintln!(" *warning* checksum unavailable for '{}': {e}", abs.display());
+                None
+            }
+        };
         let rec = ArtifactRecord {
             disc_id,
             track_number: track,
@@ -1512,30 +1552,36 @@ async fn db_mark_deleted(
 
 /// Whether `dst_rel` (workdir-relative) is recorded in the provenance DB as a
 /// live (non-deleted) jack artifact of this disc. Used by the finalize
-/// ownership pre-check: jack may overwrite destinations it created and
-/// tracks. With no DB, ownership cannot be verified, so the destination is
-/// treated as owned (overwrite allowed); a DB read failure is likewise not
-/// allowed to block the rename (the rename itself surfaces real FS errors).
+/// ownership pre-check: jack may replace destinations it created and tracks.
+/// **Fail closed** (SAFETY-RULES: missing provenance must not authorize a
+/// destructive operation): with no DB, an unreadable DB, or a failed query /
+/// join, ownership cannot be verified, so the destination is treated as
+/// unowned — the caller refuses the replacement and preserves the existing
+/// entry rather than overwriting on a guess.
 async fn destination_is_owned(
     db: &Option<Arc<Db>>,
     disc_id: &str,
     dst_rel: &str,
 ) -> bool {
     let Some(db) = db.clone() else {
-        // no DB: ownership cannot be verified — allow the overwrite
-        return true;
+        // no DB: ownership cannot be verified — fail closed
+        return false;
     };
     let disc_id = disc_id.to_string();
     let dst_rel = dst_rel.to_string();
-    tokio::task::spawn_blocking(move || {
+    match tokio::task::spawn_blocking(move || {
         match db.artifacts_for_disc(&disc_id) {
             Ok(rows) => rows.iter().any(|r| !r.deleted && r.path == dst_rel),
-            // DB unreadable: don't block the rename on a provenance check
-            Err(_) => true,
+            // DB unreadable: fail closed — ownership cannot be verified
+            Err(_) => false,
         }
     })
     .await
-    .unwrap_or(true)
+    {
+        Ok(owned) => owned,
+        // join error: fail closed
+        Err(_) => false,
+    }
 }
 
 /// Move an artifact to its final path in the provenance DB (best-effort), used
@@ -1674,10 +1720,24 @@ async fn do_enc(
         build_command(template, item, spec, opts, meta, workdir, false, &temp_out),
         opts.nice,
     );
-    let out = run_command(&args).await?;
+    let out = match run_command(&args).await {
+        Ok(out) => out,
+        Err(e) => {
+            // The encode did not complete (failure or abort): remove the
+            // exclusive staging file — best-effort, but errors are logged,
+            // never silently ignored — and surface the original error. The
+            // working name was never touched.
+            if let Err(re) = crate::fsafety::remove(&temp_out) {
+                eprintln!(" *warning* staging cleanup: {re}");
+            }
+            return Err(e);
+        }
+    };
     if !out.status.success() {
         // clean up the temp output, then surface the encoder failure
-        let _ = crate::fsafety::remove(&temp_out);
+        if let Err(re) = crate::fsafety::remove(&temp_out) {
+            eprintln!(" *warning* staging cleanup: {re}");
+        }
         return Err(PipelineError::EncoderFailed {
             track: item.number,
             status: out.status.to_string(),
@@ -1758,6 +1818,27 @@ async fn cleanup_wav(
     Ok(())
 }
 
+/// Place `src` at `dest` inside the workdir: a free destination receives the
+/// artifact via an atomic no-clobber publish; an occupied destination (one
+/// that passed the ownership pre-check) is atomically replaced. Neither
+/// branch can silently clobber an unverified existing file: the occupied
+/// case re-checks that the destination is still a regular file before the
+/// replacing rename. (The interprocess lock — WK-3 — excludes other jack
+/// instances; concurrent *external* namespace changes are a documented
+/// limitation, not an atomic compare-and-swap.)
+fn place_artifact(src: &Path, dest: &Path) -> Result<(), PipelineError> {
+    match crate::fsafety::publish_no_clobber(src, dest) {
+        Ok(()) => Ok(()),
+        Err(crate::fsafety::FsafetyError::AlreadyExists { .. }) => {
+            // Occupied: replace only while the destination is still a
+            // regular file (ownership was verified by the pre-check).
+            crate::fsafety::check_regular_file(dest)?;
+            crate::fsafety::publish(src, dest).map_err(PipelineError::from)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Whether a track's processing succeeded enough to finalize (rename to the
 /// templated name + tag): a failed or aborted DAE/ENC stage is *not* finalized
 /// (the track is left in its working state for a later run to retry). `only_dae`
@@ -1803,20 +1884,40 @@ async fn finalize_track(
     let wav_rel = naming::track_rel_path(&rules, meta, item.number, "wav");
     let working_rel = format!("{}.{}", item.name, ext);
 
-    // Ownership pre-check: both destinations are verified before any move, so
-    // a rejection leaves the working artifacts untouched (no half-finalized
-    // state). With a provenance DB, an existing destination must be a jack
-    // artifact of this disc — an unrelated file at a colliding name is a hard
-    // error rather than a silent replace. Without a DB, ownership cannot be
-    // verified, so overwrite is allowed.
-    if db.is_some() {
-        for dst_rel in [&rel, &wav_rel] {
-            let dst = workdir.join(dst_rel);
-            if dst.exists() && !destination_is_owned(db, disc_id, dst_rel).await {
-                return Err(PipelineError::DestinationNotOwned {
+    // Containment + ownership pre-check (fail closed), verified before any
+    // move so a rejection leaves the working artifacts untouched (no
+    // half-finalized state):
+    // - the template-derived destinations must stay inside the authorized
+    //   workdir root (metadata cannot steer them outside);
+    // - an occupied destination must be a regular file AND a live jack
+    //   artifact of this disc in the provenance DB. No DB, an unreadable
+    //   DB, or a non-regular occupant (directory, symlink) means ownership
+    //   cannot be verified — the placement is refused and the existing
+    //   entry is preserved (never deleted or clobbered on a guess).
+    for dst_rel in [&rel, &wav_rel] {
+        let dst = workdir.join(dst_rel);
+        crate::fsafety::assert_contained(workdir, &dst)?;
+        match std::fs::symlink_metadata(&dst) {
+            Ok(m) if m.file_type().is_file() => {
+                if !destination_is_owned(db, disc_id, dst_rel).await {
+                    return Err(PipelineError::DestinationNotOwned {
+                        track: item.number,
+                        path: dst_rel.clone(),
+                    });
+                }
+            }
+            Ok(_) => {
+                return Err(PipelineError::DestinationNotRegular {
                     track: item.number,
                     path: dst_rel.clone(),
                 });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(PipelineError::Io {
+                    path: dst,
+                    source: e,
+                })
             }
         }
     }
@@ -1834,35 +1935,27 @@ async fn finalize_track(
 
     let mut renamed = false;
 
-    // Rename the encoded file (if it exists) to the templated relative path.
-    // The rename overwrites any existing destination that passed the
-    // ownership pre-check (a re-rip replaces the previous run's file at the
-    // templated path), so no orphan working-named file is left behind.
+    // Place the encoded file (if it exists) at its templated relative path:
+    // a free destination receives it via an atomic no-clobber publish; a
+    // destination that passed the ownership pre-check is atomically replaced
+    // (a verified-artifact replacement — a re-rip replaces the previous
+    // run's file at the templated path), so no orphan working-named file is
+    // left behind.
     let encoded_src = item.encoded_path(workdir, spec.ext);
     let mut target = encoded_src.clone();
     if encoded_src.exists() && rel != working_rel {
         let dst = workdir.join(&rel);
-        tokio::fs::rename(&encoded_src, &dst)
-            .await
-            .map_err(|e| PipelineError::Io {
-                path: dst.clone(),
-                source: e,
-            })?;
+        place_artifact(&encoded_src, &dst)?;
         target = dst;
         renamed = true;
     }
 
-    // Rename the WAV too when it exists as an artifact (keep_wavs / only_dae).
-    // Errors surface like the encoded-file rename (never swallowed).
+    // Place the WAV too when it exists as an artifact (keep_wavs / only_dae).
+    // Errors surface like the encoded-file placement (never swallowed).
     let wav_src = item.wav_path(workdir);
     let wav_dst = workdir.join(&wav_rel);
     if wav_src.exists() && wav_rel != format!("{}.wav", item.name) {
-        tokio::fs::rename(&wav_src, &wav_dst)
-            .await
-            .map_err(|e| PipelineError::Io {
-                path: wav_dst.clone(),
-                source: e,
-            })?;
+        place_artifact(&wav_src, &wav_dst)?;
         renamed = true;
     }
 
@@ -2787,10 +2880,196 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn destination_is_owned_no_db_allows() {
+    async fn destination_is_owned_no_db_fail_closed() {
         // without a DB, ownership cannot be verified, so the destination is
-        // treated as owned (overwrite allowed).
-        assert!(destination_is_owned(&None, "disc-A", "anything.flac").await);
+        // treated as *unowned* (fail closed, per the assignment: missing
+        // provenance must not authorize a destructive operation) — the
+        // caller refuses the replacement and preserves the existing entry.
+        assert!(!destination_is_owned(&None, "disc-A", "anything.flac").await);
+    }
+
+    #[tokio::test]
+    async fn finalize_fail_closed_without_db() {
+        // with no provenance DB at all, an occupied templated destination
+        // cannot be ownership-verified → finalize refuses
+        // (DestinationNotOwned), leaving the working artifact and the
+        // existing file byte-identical (nothing half-renamed).
+        let dir = temp_workdir("finalize-nodb");
+        let opts = Options::default();
+        let item = TodoItem::new(1);
+        let working = item.encoded_path(&dir, ".flac");
+        std::fs::write(&working, b"fLaC-WORKING").unwrap();
+        let meta = TrackMeta {
+            artist: "Artist".into(),
+            album: "Album".into(),
+            title: "Song".into(),
+            ..Default::default()
+        };
+        let mut rules = opts.naming_rules();
+        if opts.artifacts_with_tracks {
+            rules.dir_template = String::new();
+        }
+        let rel = naming::track_rel_path(&rules, &meta, 1, "flac");
+        let dst = dir.join(&rel);
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&dst, b"UNRELATED-FILE").unwrap();
+        let spec = encoder_spec("flac").unwrap();
+        let progress = dir.join("jack.progress");
+        let err = finalize_track(
+            &item,
+            &spec,
+            &opts,
+            &dir,
+            &meta,
+            1,
+            None,
+            &progress,
+            &None,
+            "disc-X",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, PipelineError::DestinationNotOwned { track: 1, .. }),
+            "fail closed without a DB: {err:?}"
+        );
+        // nothing moved: both keep their content
+        assert_eq!(std::fs::read(&working).unwrap(), b"fLaC-WORKING");
+        assert_eq!(std::fs::read(&dst).unwrap(), b"UNRELATED-FILE");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn finalize_replaces_owned_hardlink_survives() {
+        // an owned destination (recorded in the DB for this disc) is
+        // atomically replaced; a hard-link companion keeps the old inode
+        // and content — replacement never destroys data another name still
+        // points at.
+        let dir = temp_workdir("finalize-hardlink");
+        let db = Arc::new(Db::open(&dir.join("jack.db")).unwrap());
+        let mut opts = Options::default();
+        opts.set_tag = false; // focus on placement, not tagging
+        let item = TodoItem::new(1);
+        let working = item.encoded_path(&dir, ".flac");
+        std::fs::write(&working, b"fLaC-NEW").unwrap();
+        let meta = TrackMeta {
+            artist: "Artist".into(),
+            album: "Album".into(),
+            title: "Song".into(),
+            ..Default::default()
+        };
+        let mut rules = opts.naming_rules();
+        if opts.artifacts_with_tracks {
+            rules.dir_template = String::new();
+        }
+        let rel = naming::track_rel_path(&rules, &meta, 1, "flac");
+        let dst = dir.join(&rel);
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        // a pre-existing owned artifact + a hard-link companion
+        std::fs::write(&dst, b"fLaC-OLD").unwrap();
+        let companion = dir.join("companion.flac");
+        std::fs::hard_link(&dst, &companion).unwrap();
+        db.record_artifact(&crate::db::ArtifactRecord {
+            disc_id: "disc-X".into(),
+            track_number: 1,
+            artifact: "flac".into(),
+            path: rel.clone(),
+            checksum: None,
+            encoder: None,
+            settings: None,
+            selected: None,
+            parent_path: None,
+        })
+        .unwrap();
+        let spec = encoder_spec("flac").unwrap();
+        let progress = dir.join("jack.progress");
+        let out_rel = finalize_track(
+            &item,
+            &spec,
+            &opts,
+            &dir,
+            &meta,
+            1,
+            None,
+            &progress,
+            &Some(db),
+            "disc-X",
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_rel, PathBuf::from(&rel));
+        // the destination was replaced with the new artifact ...
+        assert_eq!(std::fs::read(&dst).unwrap(), b"fLaC-NEW");
+        // ... the hard-link companion survived with the old content ...
+        assert_eq!(std::fs::read(&companion).unwrap(), b"fLaC-OLD");
+        // ... and the working name was consumed (no orphan).
+        assert!(!working.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn finalize_refuses_symlink_destination() {
+        // a symlink at the templated destination cannot be ownership-verified
+        // → finalize refuses (DestinationNotRegular); the link and its target
+        // are left intact, and the working artifact is untouched.
+        let dir = temp_workdir("finalize-symlink-dst");
+        let db = Arc::new(Db::open(&dir.join("jack.db")).unwrap());
+        let opts = Options::default();
+        let item = TodoItem::new(1);
+        let working = item.encoded_path(&dir, ".flac");
+        std::fs::write(&working, b"fLaC-WORKING").unwrap();
+        let meta = TrackMeta {
+            artist: "Artist".into(),
+            album: "Album".into(),
+            title: "Song".into(),
+            ..Default::default()
+        };
+        let mut rules = opts.naming_rules();
+        if opts.artifacts_with_tracks {
+            rules.dir_template = String::new();
+        }
+        let rel = naming::track_rel_path(&rules, &meta, 1, "flac");
+        let dst = dir.join(&rel);
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let real = dir.join("real.flac");
+        std::fs::write(&real, b"REAL-TARGET").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &dst).unwrap();
+        let spec = encoder_spec("flac").unwrap();
+        let progress = dir.join("jack.progress");
+        let err = finalize_track(
+            &item,
+            &spec,
+            &opts,
+            &dir,
+            &meta,
+            1,
+            None,
+            &progress,
+            &Some(db),
+            "disc-X",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, PipelineError::DestinationNotRegular { track: 1, .. }),
+            "{err:?}"
+        );
+        // the symlink and its target are intact; the working artifact too
+        #[cfg(unix)]
+        {
+            let m = std::fs::symlink_metadata(&dst).unwrap();
+            assert!(m.file_type().is_symlink());
+        }
+        assert_eq!(std::fs::read(&real).unwrap(), b"REAL-TARGET");
+        assert_eq!(std::fs::read(&working).unwrap(), b"fLaC-WORKING");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
