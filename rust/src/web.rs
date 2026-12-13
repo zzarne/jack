@@ -53,6 +53,11 @@ pub struct WebState {
     /// whose Host is not one of these is rejected. Defaults to the loopback
     /// names; [`WebState::new`] adds a specific bound address.
     pub allowed_hosts: Vec<String>,
+    /// When the server binds a wildcard address (e.g. `0.0.0.0`) it cannot know
+    /// which host the client will use, so any `Host`/`Origin` is accepted (the
+    /// per-launch credential and the mutation Origin check still apply). Set by
+    /// [`WebState::new`] when the bind IP is unspecified.
+    pub allow_any_host: bool,
     /// Per-launch random nonce (not a credential), exposed by `/health` so the
     /// UI can detect a server restart even when the build did not change.
     pub instance: String,
@@ -86,6 +91,8 @@ impl WebState {
             session,
             token: generate_token(),
             allowed_hosts,
+            // a wildcard bind cannot know the client's host: accept any Host
+            allow_any_host: host.is_unspecified(),
             instance: generate_token(),
             started: std::time::Instant::now(),
         }
@@ -216,6 +223,8 @@ async fn security_layer(State(state): State<Arc<WebState>>, req: Request, next: 
     //    host. A missing/unparseable Host is rejected (every real client sends
     //    one).
     let host_ok = match parts.headers.get(HOST).and_then(|v| v.to_str().ok()) {
+        // wildcard bind: any (non-empty) Host is acceptable
+        Some(h) if state.allow_any_host => !normalize_host(h).is_empty(),
         Some(h) => {
             let normalized = normalize_host(h);
             state
@@ -246,8 +255,13 @@ async fn security_layer(State(state): State<Arc<WebState>>, req: Request, next: 
             .or_else(|| parts.headers.get(REFERER))
             .and_then(|v| v.to_str().ok())
             .map(|url| {
-                url_host(url)
-                    .is_some_and(|h| state.allowed_hosts.iter().any(|allowed| *allowed == h))
+                // wildcard bind: any parseable Origin is acceptable
+                if state.allow_any_host {
+                    url_host(url).is_some()
+                } else {
+                    url_host(url)
+                        .is_some_and(|h| state.allowed_hosts.iter().any(|allowed| *allowed == h))
+                }
             })
             .unwrap_or(true); // no Origin/Referer: non-browser / same-origin
         if !origin_ok {
@@ -2902,6 +2916,7 @@ mod tests {
     async fn control_endpoint_routes_per_disc() {
         let (session, wd) = web_session("control");
         let state = Arc::new(WebState {
+            allow_any_host: false,
             instance: "test-instance".to_string(),
             started: std::time::Instant::now(),
             session: session.clone(),
@@ -2955,6 +2970,7 @@ mod tests {
     async fn status_endpoint_is_disc_scoped() {
         let (session, wd) = web_session("status");
         let state = Arc::new(WebState {
+            allow_any_host: false,
             instance: "test-instance".to_string(),
             started: std::time::Instant::now(),
             session: session.clone(),
@@ -2991,6 +3007,7 @@ mod tests {
     async fn tabs_endpoints_list_and_close() {
         let (session, wd) = web_session("tabs");
         let state = Arc::new(WebState {
+            allow_any_host: false,
             instance: "test-instance".to_string(),
             started: std::time::Instant::now(),
             session: session.clone(),
@@ -3026,6 +3043,7 @@ mod tests {
     async fn settings_endpoints_global_vs_disc() {
         let (session, wd) = web_session("settings");
         let state = Arc::new(WebState {
+            allow_any_host: false,
             instance: "test-instance".to_string(),
             started: std::time::Instant::now(),
             session: session.clone(),
@@ -3085,6 +3103,7 @@ mod tests {
     async fn select_endpoint_toggles_track() {
         let (session, wd) = web_session("select_ep");
         let state = Arc::new(WebState {
+            allow_any_host: false,
             instance: "test-instance".to_string(),
             started: std::time::Instant::now(),
             session: session.clone(),
@@ -3126,6 +3145,7 @@ mod tests {
     async fn track_details_endpoint_returns_timeline() {
         let (session, wd) = web_session("details_ep");
         let state = Arc::new(WebState {
+            allow_any_host: false,
             instance: "test-instance".to_string(),
             started: std::time::Instant::now(),
             session: session.clone(),
@@ -3216,6 +3236,7 @@ mod tests {
     async fn track_audio_endpoint_serves_artifact() {
         let (session, wd) = web_session("audio_ep");
         let state = Arc::new(WebState {
+            allow_any_host: false,
             instance: "test-instance".to_string(),
             started: std::time::Instant::now(),
             session: session.clone(),
@@ -3331,6 +3352,7 @@ mod tests {
     async fn delete_artifact_endpoint_removes_artifact() {
         let (session, wd) = web_session("delete_ep");
         let state = Arc::new(WebState {
+            allow_any_host: false,
             instance: "test-instance".to_string(),
             started: std::time::Instant::now(),
             session: session.clone(),
@@ -3394,6 +3416,7 @@ mod tests {
     async fn artifacts_endpoint_lists_existence() {
         let (session, wd) = web_session("artifacts_ep");
         let state = Arc::new(WebState {
+            allow_any_host: false,
             instance: "test-instance".to_string(),
             started: std::time::Instant::now(),
             session: session.clone(),
@@ -3501,6 +3524,7 @@ mod tests {
     async fn library_endpoint_partitions_views() {
         let (session, wd) = web_session("library_ep");
         let state = Arc::new(WebState {
+            allow_any_host: false,
             instance: "test-instance".to_string(),
             started: std::time::Instant::now(),
             session: session.clone(),
@@ -3580,6 +3604,7 @@ mod tests {
     async fn library_art_endpoint_serves_by_dir() {
         let (session, wd) = web_session("library_art");
         let state = Arc::new(WebState {
+            allow_any_host: false,
             instance: "test-instance".to_string(),
             started: std::time::Instant::now(),
             session: session.clone(),
@@ -3627,6 +3652,7 @@ mod tests {
     async fn library_import_creates_release_rows() {
         let (session, wd) = web_session("library_import");
         let state = Arc::new(WebState {
+            allow_any_host: false,
             instance: "test-instance".to_string(),
             started: std::time::Instant::now(),
             session: session.clone(),
@@ -3682,6 +3708,7 @@ mod tests {
     async fn library_import_items_subset() {
         let (session, wd) = web_session("library_import_items");
         let state = Arc::new(WebState {
+            allow_any_host: false,
             instance: "test-instance".to_string(),
             started: std::time::Instant::now(),
             session: session.clone(),
@@ -3779,6 +3806,7 @@ mod tests {
     fn security_state(name: &str, token: &str, hosts: &[&str]) -> (Arc<WebState>, PathBuf) {
         let (session, wd) = web_session(name);
         let state = Arc::new(WebState {
+            allow_any_host: false,
             instance: "test-instance".to_string(),
             started: std::time::Instant::now(),
             session,
@@ -3949,6 +3977,37 @@ mod tests {
             .unwrap();
         let resp = router(state.clone()).oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
+    async fn wildcard_bind_accepts_any_host() {
+        // a wildcard bind (0.0.0.0) cannot know the client's host, so any Host
+        // is accepted — including a non-loopback one that a strict bind rejects
+        let (session, wd) = web_session("health-wildcard");
+        let state = Arc::new(WebState {
+            allow_any_host: true,
+            instance: "test-instance".to_string(),
+            started: std::time::Instant::now(),
+            session,
+            token: "tok".to_string(),
+            allowed_hosts: vec!["localhost".to_string()],
+        });
+        // public route with a non-loopback Host → 200
+        let req = Request::get("/health")
+            .header(HOST, "192.168.1.50:2424")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        // protected route with a non-loopback Host + credential → 200
+        let req = Request::get("/api/tabs")
+            .header(HOST, "192.168.1.50:2424")
+            .header(AUTHORIZATION, "Bearer tok")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
         let _ = std::fs::remove_dir_all(&wd);
     }
 
