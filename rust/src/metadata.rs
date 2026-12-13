@@ -819,21 +819,22 @@ fn iso_timestamp() -> String {
 }
 
 /// GET a URL, returning the body text; error on a non-success status.
+/// SSRF-safe (destination validated) and bounded (size cap on the streamed
+/// bytes) via the shared [`crate::netfetch`] policy.
 async fn http_get(url: &str) -> Result<String, MetadataError> {
-    let client = reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .build()
-        .map_err(|e| MetadataError::Http(e.to_string()))?;
+    crate::netfetch::validate_url(url).map_err(MetadataError::Http)?;
+    let client =
+        crate::netfetch::client(USER_AGENT).map_err(|e| MetadataError::Http(e.to_string()))?;
     let resp = client
         .get(url)
         .send()
         .await
         .map_err(|e| MetadataError::Http(e.to_string()))?;
     let status = resp.status();
-    let text = resp
-        .text()
+    let bytes = crate::netfetch::read_bounded(resp, crate::netfetch::MAX_TEXT)
         .await
-        .map_err(|e| MetadataError::Http(e.to_string()))?;
+        .map_err(MetadataError::Http)?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
     if !status.is_success() {
         return Err(MetadataError::Http(format!("HTTP {status}: {text}")));
     }

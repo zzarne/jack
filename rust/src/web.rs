@@ -24,14 +24,15 @@
 
 use std::collections::HashMap;
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::StatusCode;
+use axum::http::header::{AUTHORIZATION, COOKIE, HOST, HeaderValue, ORIGIN, REFERER, SET_COOKIE};
+use axum::middleware::Next;
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::{Html, IntoResponse, Json};
+use axum::response::{Html, IntoResponse, Json, Response};
 use axum::routing::{delete, get, post};
 use serde_json::{Value, json};
 use tokio_stream::{StreamExt, wrappers::BroadcastStream};
@@ -39,9 +40,80 @@ use tokio_stream::{StreamExt, wrappers::BroadcastStream};
 use crate::pipeline::Control;
 use crate::session::{SessionError, SessionManager, SettingsError};
 
-/// Shared state for the web server: the session it drives.
+/// Shared state for the web server: the session it drives, the per-launch
+/// credential, and the hosts allowed in the `Host` header.
 pub struct WebState {
     pub session: Arc<SessionManager>,
+    /// Unpredictable per-launch credential (hex), enforced on every protected
+    /// route via the `Authorization: Bearer` header or the `jack_session`
+    /// cookie. Generated fresh each launch, so a captured token dies with the
+    /// process and a cross-origin attacker cannot forge one.
+    pub token: String,
+    /// Hosts permitted in the `Host` header (DNS-rebinding defense): a request
+    /// whose Host is not one of these is rejected. Defaults to the loopback
+    /// names; [`WebState::new`] adds a specific bound address.
+    pub allowed_hosts: Vec<String>,
+}
+
+/// The session-cookie name carrying [`WebState::token`].
+pub const SESSION_COOKIE: &str = "jack_session";
+
+impl WebState {
+    /// Build the web state for a server bound to `addr`: generate the
+    /// per-launch credential and seed the allowed Hosts with the loopback
+    /// names plus the bound address's own host (when it is a specific,
+    /// non-wildcard address).
+    pub fn new(session: Arc<SessionManager>, addr: SocketAddr) -> Self {
+        let mut allowed_hosts = vec![
+            "localhost".to_string(),
+            "127.0.0.1".to_string(),
+            "::1".to_string(),
+        ];
+        // a specific (non-wildcard) bind address is itself an allowed Host
+        let host = addr.ip();
+        if !host.is_unspecified() {
+            let h = host.to_string();
+            if !allowed_hosts.iter().any(|x| *x == h) {
+                allowed_hosts.push(h);
+            }
+        }
+        Self {
+            session,
+            token: generate_token(),
+            allowed_hosts,
+        }
+    }
+}
+
+/// Generate an unpredictable per-launch credential (32 random bytes, hex).
+///
+/// Reads from the OS entropy source (`/dev/urandom`); falls back to a
+/// sha2-hashed mix of time + pid + a process-counter if the entropy source is
+/// unavailable, so a token is always produced (fail-closed toward *having* a
+/// credential, never toward a predictable empty one).
+fn generate_token() -> String {
+    let mut bytes = [0u8; 32];
+    let got = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut bytes));
+    if got.is_err() {
+        // fallback: hash time + pid + a monotonic-ish counter (still never
+        // empty/predictably-short, though less ideal than OS entropy)
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(format!(
+            "{}:{}:{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+            std::process::id(),
+            bytes.len()
+        ));
+        hasher.update(&bytes); // bytes is still zeroed; mix it in anyway
+        let digest = hasher.finalize();
+        bytes.copy_from_slice(&digest);
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Parse `[ip:]port` into a [`SocketAddr`].
@@ -79,8 +151,22 @@ pub fn spawn(
     let listener = std::net::TcpListener::bind(addr)?;
     listener.set_nonblocking(true)?;
     let listener = tokio::net::TcpListener::from_std(listener)?;
-    let state = Arc::new(WebState { session });
-    let app = Router::new()
+    let app = router(Arc::new(WebState::new(session, addr)));
+    Ok(tokio::spawn(async move {
+        eprintln!("web UI: http://{addr}");
+        if let Err(e) = axum::serve(listener, app).await {
+            eprintln!(" *warning* web UI: {e}");
+        }
+    }))
+}
+
+/// Build the web router: every route, plus the security layer (Host/Origin
+/// validation + per-launch credential enforcement) applied to *all* of them —
+/// reads, writes, binary artifacts, the audio stream and the SSE event feed
+/// alike. Factored out of [`spawn`] so the routing + middleware can be
+/// exercised in tests (`tower::ServiceExt::oneshot`) without binding a socket.
+pub fn router(state: Arc<WebState>) -> Router {
+    Router::new()
         .route("/", get(index))
         .route("/api/tabs", get(list_tabs).post(add_tab))
         .route("/api/tabs/{disc}", delete(close_tab))
@@ -97,13 +183,170 @@ pub fn spawn(
         .route("/api/library", get(get_library))
         .route("/api/library/art", get(get_library_art))
         .route("/api/library/import", post(post_import_library))
-        .with_state(state);
-    Ok(tokio::spawn(async move {
-        eprintln!("web UI: http://{addr}");
-        if let Err(e) = axum::serve(listener, app).await {
-            eprintln!(" *warning* web UI: {e}");
+        // bound request bodies (JSON commands / library imports) explicitly —
+        // generous for legitimate edits, but never unbounded
+        .layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            security_layer,
+        ))
+        .with_state(state)
+}
+
+/// Security layer applied to **every** route: DNS-rebinding-safe `Host`
+/// validation, `Origin`/`Referer` validation on browser mutations, and
+/// enforcement of the per-launch credential (`jack_session` cookie or
+/// `Authorization: Bearer`). `GET /` is the public bootstrap: it serves the
+/// page shell and sets the `HttpOnly; SameSite=Strict` session cookie, so
+/// subsequent same-origin subresource requests (audio, SSE, images) are
+/// authenticated without ever putting the credential in a URL, log or
+/// referrer. A request that fails any check is rejected (fail closed).
+async fn security_layer(State(state): State<Arc<WebState>>, req: Request, next: Next) -> Response {
+    let (parts, body) = req.into_parts();
+
+    // 1. Host validation (DNS-rebinding defense): the Host must be an allowed
+    //    host. A missing/unparseable Host is rejected (every real client sends
+    //    one).
+    let host_ok = match parts.headers.get(HOST).and_then(|v| v.to_str().ok()) {
+        Some(h) => {
+            let normalized = normalize_host(h);
+            state
+                .allowed_hosts
+                .iter()
+                .any(|allowed| *allowed == normalized)
         }
-    }))
+        None => false,
+    };
+    if !host_ok {
+        return forbidden("unrecognized Host header");
+    }
+
+    // 2. Origin validation on mutations (CSRF defense in depth; the
+    //    SameSite=Strict cookie is the primary control). A browser mutation
+    //    carries Origin (or Referer); when present it must be allowed.
+    //    Non-browser clients (Bearer) may omit it.
+    if matches!(
+        parts.method,
+        axum::http::Method::POST
+            | axum::http::Method::PUT
+            | axum::http::Method::DELETE
+            | axum::http::Method::PATCH
+    ) {
+        let origin_ok = parts
+            .headers
+            .get(ORIGIN)
+            .or_else(|| parts.headers.get(REFERER))
+            .and_then(|v| v.to_str().ok())
+            .map(|url| {
+                url_host(url)
+                    .is_some_and(|h| state.allowed_hosts.iter().any(|allowed| *allowed == h))
+            })
+            .unwrap_or(true); // no Origin/Referer: non-browser / same-origin
+        if !origin_ok {
+            return forbidden("unrecognized Origin");
+        }
+    }
+
+    // 3. Credential enforcement: `GET /` is the public bootstrap; every other
+    //    route requires the per-launch token (cookie or Bearer header),
+    //    compared in constant time.
+    let path = parts.uri.path();
+    let is_bootstrap = path == "/";
+    let token_ok = bearer_token(&parts)
+        .or_else(|| session_cookie(&parts))
+        .is_some_and(|t| constant_time_eq(t.as_bytes(), state.token.as_bytes()));
+    if !is_bootstrap && !token_ok {
+        return unauthorized();
+    }
+
+    // 4. run the handler, then attach the session cookie so the browser
+    //    bootstrap completes (the credential travels in a response header).
+    let mut resp = next.run(Request::from_parts(parts, body)).await;
+    let cookie = format!(
+        "{SESSION_COOKIE}={}; HttpOnly; SameSite=Strict; Path=/",
+        state.token
+    );
+    if let Ok(v) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().append(SET_COOKIE, v);
+    }
+    resp
+}
+
+/// A 401 JSON error (missing/invalid credential).
+fn unauthorized() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "errors": ["unauthorized"] })),
+    )
+        .into_response()
+}
+
+/// A 403 JSON error (bad Host/Origin).
+fn forbidden(detail: &str) -> Response {
+    (StatusCode::FORBIDDEN, Json(json!({ "errors": [detail] }))).into_response()
+}
+
+/// Extract the bearer token from an `Authorization: Bearer <token>` header.
+fn bearer_token(parts: &axum::http::request::Parts) -> Option<String> {
+    let value = parts.headers.get(AUTHORIZATION)?.to_str().ok()?;
+    let token = value.strip_prefix("Bearer ")?.trim();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token.to_string())
+    }
+}
+
+/// Extract the `jack_session` cookie value from a `Cookie` header.
+fn session_cookie(parts: &axum::http::request::Parts) -> Option<String> {
+    let cookies = parts.headers.get(COOKIE)?.to_str().ok()?;
+    cookies.split(';').find_map(|pair| {
+        let (k, v) = pair.trim().split_once('=')?;
+        (k.trim() == SESSION_COOKIE).then(|| v.trim().to_string())
+    })
+}
+
+/// Normalize a `Host` header value to a bare, lowercase hostname: strip the
+/// port and any IPv6 brackets (`[::1]:2424` → `::1`, `localhost:2424` →
+/// `localhost`).
+fn normalize_host(host: &str) -> String {
+    let host = host.trim();
+    let bare = if let Some(rest) = host.strip_prefix('[') {
+        // [::1]:port or [::1]
+        rest.split(']').next().unwrap_or(rest)
+    } else {
+        // host:port — strip the port only when it is purely numeric
+        match host.rsplit_once(':') {
+            Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+            _ => host,
+        }
+    };
+    bare.to_ascii_lowercase()
+}
+
+/// Extract the normalized hostname from a URL (an `Origin` or `Referer`
+/// value): `scheme://host[:port]/...` → host.
+fn url_host(url: &str) -> Option<String> {
+    let rest = url.split_once("://").map(|(_, r)| r)?;
+    let hostport = rest.split(['/', '?', '#']).next()?;
+    if hostport.is_empty() {
+        None
+    } else {
+        Some(normalize_host(hostport))
+    }
+}
+
+/// Constant-time byte equality (avoids leaking the credential through a
+/// timing side channel on the token comparison).
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 /// The self-contained reactive page: tab bar + per-tab views + settings form.
@@ -350,16 +593,21 @@ async fn get_library_art(
         }
     };
     let workdir = state.session.workdir();
-    // resolve the dir's cover image (scan only) off the async runtime
-    let resolved = tokio::task::spawn_blocking(move || -> Option<PathBuf> {
+    // resolve the dir's cover image (scan only) off the async runtime; the
+    // scan yields a workdir-relative path
+    let img = tokio::task::spawn_blocking(move || -> Option<String> {
         let snap = crate::library::ScanCache::xdg().ensure(&workdir, false);
         let images = crate::library::album_images(&snap, &dir);
         let img = crate::library::pick_cover(&images)?;
-        Some(workdir.join(img))
+        Some(img.to_string())
     })
     .await
     .ok()
     .flatten();
+    // serve only through the authorized-root resolver (containment + regular
+    // file): a scan result that escapes the workdir or is not a regular file
+    // is rejected rather than served
+    let resolved = img.and_then(|rel| state.session.resolve_serving_path(&rel).ok());
     match resolved.and_then(|p| std::fs::read(&p).ok().map(|data| (p, data))) {
         Some((p, data)) => (
             StatusCode::OK,
@@ -619,8 +867,11 @@ async fn get_track_audio(
     };
     match state.session.track_audio_path(disc, track) {
         Ok(Some(path)) => {
+            use axum::body::Bytes;
             use axum::http::header::{self, HeaderValue};
-            use tokio::io::{AsyncReadExt, AsyncSeekExt};
+            use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
+            // open the (resolver-validated) artifact and stream the requested
+            // slice in bounded chunks — never buffer the whole range/file.
             let mut file = match tokio::fs::File::open(&path).await {
                 Ok(f) => f,
                 Err(_) => {
@@ -661,18 +912,36 @@ async fn get_track_audio(
                 }
                 None => (0, size.saturating_sub(1), false),
             };
-            let mut buf = vec![0u8; (end - start + 1).min(size) as usize];
-            let seeked = if start > 0 {
-                file.seek(std::io::SeekFrom::Start(start)).await.is_ok()
-            } else {
-                true
-            };
-            if !seeked || file.read_exact(&mut buf).await.is_err() {
-                return json_err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("cannot read the audio file for track {track}"),
-                );
-            }
+            let length = end - start + 1;
+            // stream the slice through a bounded channel: a small reader task
+            // feeds fixed-size chunks, so a large file (or a full-file request)
+            // is never allocated in memory at once. The task ends when the
+            // receiver is dropped (the client disconnected) or the slice is
+            // fully read.
+            let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(4);
+            tokio::spawn(async move {
+                if start > 0 && file.seek(SeekFrom::Start(start)).await.is_err() {
+                    return;
+                }
+                let mut buf = vec![0u8; 64 * 1024];
+                let mut remaining = length;
+                while remaining > 0 {
+                    let want = buf.len().min(remaining as usize);
+                    match file.read(&mut buf[..want]).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if tx.send(Bytes::copy_from_slice(&buf[..n])).await.is_err() {
+                                break; // receiver dropped: client went away
+                            }
+                            remaining -= n as u64;
+                        }
+                    }
+                }
+            });
+            let body = axum::body::Body::from_stream(
+                tokio_stream::wrappers::ReceiverStream::new(rx)
+                    .map(|b| Ok::<Bytes, std::convert::Infallible>(b)),
+            );
             let mut resp = (
                 if partial {
                     StatusCode::PARTIAL_CONTENT
@@ -683,9 +952,14 @@ async fn get_track_audio(
                     (header::CONTENT_TYPE, audio_mime(&path)),
                     (header::ACCEPT_RANGES, "bytes"),
                 ],
-                buf,
+                body,
             )
                 .into_response();
+            // the exact byte count is known, so advertise Content-Length even
+            // though the body is streamed (helps the player seek/progress)
+            if let Ok(v) = HeaderValue::from_str(&length.to_string()) {
+                resp.headers_mut().insert(header::CONTENT_LENGTH, v);
+            }
             if partial {
                 if let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{end}/{size}")) {
                     resp.headers_mut().insert(header::CONTENT_RANGE, v);
@@ -866,7 +1140,7 @@ fn session_err(e: SessionError) -> (StatusCode, Json<Value>) {
         }
         SessionError::UnknownDisc(_) => StatusCode::NOT_FOUND,
         SessionError::Toc(_) => StatusCode::BAD_REQUEST,
-        SessionError::Db(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        SessionError::Db(_) | SessionError::Path(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (code, Json(json!({ "errors": [e.to_string()] })))
 }
@@ -1176,7 +1450,7 @@ tr.track-details > td { background: #1a1a1a; border-bottom: 1px solid #333;
   <label for="f-embed_albumart">embed cover art</label>
   <input id="f-embed_albumart" name="embed_albumart" type="checkbox">
   <label for="f-discogs_token" class="wide">Discogs token (cover-art fallback; empty disables)</label>
-  <input id="f-discogs_token" name="discogs_token" type="text" class="wide">
+  <input id="f-discogs_token" name="discogs_token" type="password" class="wide" autocomplete="off">
   <label for="f-rename_fmt" class="wide">naming template (%a artist, %l album, %n number, %t title, %y year, %Y smart year, %g genre)</label>
   <input id="f-rename_fmt" name="rename_fmt" type="text" class="wide">
   <label for="f-dir_template" class="wide">directory template (%a artist, %l album; / separates levels, empty = flat)</label>
@@ -1675,7 +1949,9 @@ function toggleTrackDetails(disc, track) {
 
 // show/hide a track's details row + update its toggle glyph (no refetch)
 function updateTrackDetailRow(disc, track) {
-  const row = document.querySelector('tr[data-disc="' + disc + '"][data-track="' + track + '"]');
+  const row = Array.from(document.querySelectorAll('tr[data-disc]')).find(
+    (el) => el.dataset.disc === String(disc) && el.dataset.track === String(track)
+  );
   if (!row) return;
   const open = expandedTracks.has(trackKey(disc, track));
   const toggle = row.querySelector('.track-toggle');
@@ -1690,7 +1966,9 @@ function updateTrackDetailRow(disc, track) {
 // render a track's details from the cache, or fetch them once (lazily)
 function renderTrackDetails(disc, track) {
   const key = trackKey(disc, track);
-  const row = document.querySelector('tr[data-disc="' + disc + '"][data-track="' + track + '"]');
+  const row = Array.from(document.querySelectorAll('tr[data-disc]')).find(
+    (el) => el.dataset.disc === String(disc) && el.dataset.track === String(track)
+  );
   if (!row) return;
   const detailRow = row.nextElementSibling;
   if (!detailRow || !detailRow.classList.contains('track-details')) return;
@@ -2208,6 +2486,8 @@ setInterval(refreshTabs, 2000);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Body;
+    use tower::ServiceExt;
 
     #[test]
     fn serve_addr_port_only() {
@@ -2442,6 +2722,12 @@ mod tests {
         let (session, wd) = web_session("control");
         let state = Arc::new(WebState {
             session: session.clone(),
+            token: "test-token".to_string(),
+            allowed_hosts: vec![
+                "localhost".to_string(),
+                "127.0.0.1".to_string(),
+                "::1".to_string(),
+            ],
         });
         let tab = session.add_tab(sample_toc()).unwrap();
         *tab.state.lock().unwrap() = RipState::Ready;
@@ -2487,6 +2773,12 @@ mod tests {
         let (session, wd) = web_session("status");
         let state = Arc::new(WebState {
             session: session.clone(),
+            token: "test-token".to_string(),
+            allowed_hosts: vec![
+                "localhost".to_string(),
+                "127.0.0.1".to_string(),
+                "::1".to_string(),
+            ],
         });
         let tab = session.add_tab(sample_toc()).unwrap();
         // a disc with no snapshot yet → null
@@ -2515,6 +2807,12 @@ mod tests {
         let (session, wd) = web_session("tabs");
         let state = Arc::new(WebState {
             session: session.clone(),
+            token: "test-token".to_string(),
+            allowed_hosts: vec![
+                "localhost".to_string(),
+                "127.0.0.1".to_string(),
+                "::1".to_string(),
+            ],
         });
         let tab = session.add_tab(sample_toc()).unwrap();
         // list → the tab appears
@@ -2542,6 +2840,12 @@ mod tests {
         let (session, wd) = web_session("settings");
         let state = Arc::new(WebState {
             session: session.clone(),
+            token: "test-token".to_string(),
+            allowed_hosts: vec![
+                "localhost".to_string(),
+                "127.0.0.1".to_string(),
+                "::1".to_string(),
+            ],
         });
         let tab = session.add_tab(sample_toc()).unwrap();
         // global get → the full editable set (incl. device, the + source)
@@ -2593,6 +2897,12 @@ mod tests {
         let (session, wd) = web_session("select_ep");
         let state = Arc::new(WebState {
             session: session.clone(),
+            token: "test-token".to_string(),
+            allowed_hosts: vec![
+                "localhost".to_string(),
+                "127.0.0.1".to_string(),
+                "::1".to_string(),
+            ],
         });
         let tab = session.add_tab(sample_toc()).unwrap();
         let disc = tab.disc_id.clone();
@@ -2626,6 +2936,12 @@ mod tests {
         let (session, wd) = web_session("details_ep");
         let state = Arc::new(WebState {
             session: session.clone(),
+            token: "test-token".to_string(),
+            allowed_hosts: vec![
+                "localhost".to_string(),
+                "127.0.0.1".to_string(),
+                "::1".to_string(),
+            ],
         });
         let tab = session.add_tab(sample_toc()).unwrap();
         let disc = tab.disc_id.clone();
@@ -2708,6 +3024,12 @@ mod tests {
         let (session, wd) = web_session("audio_ep");
         let state = Arc::new(WebState {
             session: session.clone(),
+            token: "test-token".to_string(),
+            allowed_hosts: vec![
+                "localhost".to_string(),
+                "127.0.0.1".to_string(),
+                "::1".to_string(),
+            ],
         });
         let tab = session.add_tab(sample_toc()).unwrap();
         let disc = tab.disc_id.clone();
@@ -2815,6 +3137,12 @@ mod tests {
         let (session, wd) = web_session("delete_ep");
         let state = Arc::new(WebState {
             session: session.clone(),
+            token: "test-token".to_string(),
+            allowed_hosts: vec![
+                "localhost".to_string(),
+                "127.0.0.1".to_string(),
+                "::1".to_string(),
+            ],
         });
         let tab = session.add_tab(sample_toc()).unwrap();
         let disc = tab.disc_id.clone();
@@ -2870,6 +3198,12 @@ mod tests {
         let (session, wd) = web_session("artifacts_ep");
         let state = Arc::new(WebState {
             session: session.clone(),
+            token: "test-token".to_string(),
+            allowed_hosts: vec![
+                "localhost".to_string(),
+                "127.0.0.1".to_string(),
+                "::1".to_string(),
+            ],
         });
         let tab = session.add_tab(sample_toc()).unwrap();
         let disc = tab.disc_id.clone();
@@ -2969,6 +3303,12 @@ mod tests {
         let (session, wd) = web_session("library_ep");
         let state = Arc::new(WebState {
             session: session.clone(),
+            token: "test-token".to_string(),
+            allowed_hosts: vec![
+                "localhost".to_string(),
+                "127.0.0.1".to_string(),
+                "::1".to_string(),
+            ],
         });
         // a live release (files on disk) and a gone release (no dir on disk)
         session
@@ -3040,6 +3380,12 @@ mod tests {
         let (session, wd) = web_session("library_art");
         let state = Arc::new(WebState {
             session: session.clone(),
+            token: "test-token".to_string(),
+            allowed_hosts: vec![
+                "localhost".to_string(),
+                "127.0.0.1".to_string(),
+                "::1".to_string(),
+            ],
         });
         // an album dir with a cover image, no releases row (untracked is fine)
         std::fs::create_dir_all(wd.join("Art Album")).unwrap();
@@ -3079,6 +3425,12 @@ mod tests {
         let (session, wd) = web_session("library_import");
         let state = Arc::new(WebState {
             session: session.clone(),
+            token: "test-token".to_string(),
+            allowed_hosts: vec![
+                "localhost".to_string(),
+                "127.0.0.1".to_string(),
+                "::1".to_string(),
+            ],
         });
         // two album dirs on disk, no releases rows
         std::fs::create_dir_all(wd.join("Album One")).unwrap();
@@ -3126,6 +3478,12 @@ mod tests {
         let (session, wd) = web_session("library_import_items");
         let state = Arc::new(WebState {
             session: session.clone(),
+            token: "test-token".to_string(),
+            allowed_hosts: vec![
+                "localhost".to_string(),
+                "127.0.0.1".to_string(),
+                "::1".to_string(),
+            ],
         });
         std::fs::create_dir_all(wd.join("Chosen")).unwrap();
         std::fs::write(wd.join("Chosen/01.Track.flac"), b"x").unwrap();
@@ -3206,5 +3564,195 @@ mod tests {
             dae: DaeStatus::Done,
             enc: EncStatus::Done,
         };
+    }
+
+    // ---- Part 5 (WEB): the security layer (credential + Host/Origin) ----
+
+    /// Build a `WebState` for security tests with a fixed token and hosts.
+    fn security_state(name: &str, token: &str, hosts: &[&str]) -> (Arc<WebState>, PathBuf) {
+        let (session, wd) = web_session(name);
+        let state = Arc::new(WebState {
+            session,
+            token: token.to_string(),
+            allowed_hosts: hosts.iter().map(|h| h.to_string()).collect(),
+        });
+        (state, wd)
+    }
+
+    #[test]
+    fn security_helper_host_normalization() {
+        // Host header → bare lowercase hostname (port + IPv6 brackets stripped)
+        assert_eq!(normalize_host("localhost:2424"), "localhost");
+        assert_eq!(normalize_host("127.0.0.1:80"), "127.0.0.1");
+        assert_eq!(normalize_host("[::1]:2424"), "::1");
+        assert_eq!(normalize_host("LOCALHOST"), "localhost");
+        // URL → hostname (an Origin / Referer value)
+        assert_eq!(
+            url_host("http://localhost:2424").as_deref(),
+            Some("localhost")
+        );
+        assert_eq!(
+            url_host("https://127.0.0.1/x?y=1").as_deref(),
+            Some("127.0.0.1")
+        );
+        assert_eq!(url_host("not a url"), None);
+    }
+
+    #[test]
+    fn security_helper_credential_extraction() {
+        let mk = |headers: Vec<(&'static str, &'static str)>| {
+            let mut b = axum::http::request::Builder::new();
+            for (k, v) in headers {
+                b = b.header(k, v);
+            }
+            let (parts, _) = b.body(Body::empty()).unwrap().into_parts();
+            parts
+        };
+        // Bearer + session-cookie extraction
+        let parts = mk(vec![("Authorization", "Bearer abc123")]);
+        assert_eq!(bearer_token(&parts).as_deref(), Some("abc123"));
+        let parts = mk(vec![("Cookie", "other=1; jack_session=tok9; x=2")]);
+        assert_eq!(session_cookie(&parts).as_deref(), Some("tok9"));
+        // no credential → None
+        let parts = mk(vec![]);
+        assert!(bearer_token(&parts).is_none());
+        assert!(session_cookie(&parts).is_none());
+        // constant-time equality
+        assert!(constant_time_eq(b"tok", b"tok"));
+        assert!(!constant_time_eq(b"tok", b"toc"));
+        assert!(!constant_time_eq(b"tok", b"token"));
+    }
+
+    #[tokio::test]
+    async fn security_protected_route_requires_credential() {
+        let (state, wd) = security_state("sec-auth", "secret-token", &["localhost"]);
+        // no credential → 401
+        let req = Request::get("/api/tabs")
+            .header(HOST, "localhost")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        // Bearer credential → passes the layer (the handler runs → 200)
+        let req = Request::get("/api/tabs")
+            .header(HOST, "localhost")
+            .header(AUTHORIZATION, "Bearer secret-token")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        // session-cookie credential → passes
+        let req = Request::get("/api/tabs")
+            .header(HOST, "localhost")
+            .header(COOKIE, "jack_session=secret-token")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        // wrong token → 401
+        let req = Request::get("/api/tabs")
+            .header(HOST, "localhost")
+            .header(AUTHORIZATION, "Bearer wrong")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
+    async fn security_bootstrap_sets_session_cookie() {
+        let (state, wd) = security_state("sec-bootstrap", "tok", &["localhost"]);
+        // GET / is the public bootstrap: 200 + an HttpOnly SameSite=Strict
+        // cookie carrying the credential (never in a URL / log / referrer)
+        let req = Request::get("/")
+            .header(HOST, "localhost")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let cookie = resp
+            .headers()
+            .get(SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        assert!(cookie.contains("jack_session=tok"), "{cookie}");
+        assert!(cookie.contains("HttpOnly"), "{cookie}");
+        assert!(cookie.contains("SameSite=Strict"), "{cookie}");
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
+    async fn security_host_validation() {
+        let (state, wd) = security_state("sec-host", "tok", &["localhost", "127.0.0.1"]);
+        // unknown Host (DNS-rebinding) → 403
+        let req = Request::get("/api/tabs")
+            .header(HOST, "evil.example.com")
+            .header(AUTHORIZATION, "Bearer tok")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        // allowed Host (with a port) → passes
+        let req = Request::get("/api/tabs")
+            .header(HOST, "localhost:2424")
+            .header(AUTHORIZATION, "Bearer tok")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
+    async fn security_origin_validation_on_mutation() {
+        let (state, wd) = security_state("sec-origin", "tok", &["localhost"]);
+        // mutation with a foreign Origin → 403
+        let req = Request::post("/api/control")
+            .header(HOST, "localhost")
+            .header(AUTHORIZATION, "Bearer tok")
+            .header(ORIGIN, "http://evil.example.com")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        // mutation with an allowed Origin → passes the layer (not 403)
+        let req = Request::post("/api/control")
+            .header(HOST, "localhost")
+            .header(AUTHORIZATION, "Bearer tok")
+            .header(ORIGIN, "http://localhost:2424")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router(state.clone()).oneshot(req).await.unwrap();
+        assert_ne!(resp.status(), StatusCode::FORBIDDEN);
+        // non-browser mutation (no Origin) with Bearer → passes the layer
+        let req = Request::post("/api/control")
+            .header(HOST, "localhost")
+            .header(AUTHORIZATION, "Bearer tok")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router(state.clone()).oneshot(req).await.unwrap();
+        assert_ne!(resp.status(), StatusCode::FORBIDDEN);
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
+    async fn security_streams_and_sse_are_protected() {
+        let (state, wd) = security_state("sec-streams", "tok", &["localhost"]);
+        // the audio stream and the SSE event feed require the credential too
+        for path in ["/api/track-audio?disc=x&track=1", "/api/events?disc=x"] {
+            let req = Request::get(path)
+                .header(HOST, "localhost")
+                .body(Body::empty())
+                .unwrap();
+            let resp = router(state.clone()).oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "{path} must require a credential"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&wd);
     }
 }

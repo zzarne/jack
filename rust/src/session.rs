@@ -135,6 +135,8 @@ pub enum SessionError {
     Db(String),
     #[error("locked by another Jack instance: {0}")]
     Locked(String),
+    #[error("invalid artifact path: {0}")]
+    Path(String),
 }
 
 /// Errors from settings edits.
@@ -282,6 +284,20 @@ impl SessionManager {
         }
     }
 
+    /// Resolve a stored artifact path for **serving** over HTTP through the
+    /// authorized-root policy: resolve it against the workdir, enforce
+    /// containment (reject `..`/symlink escapes — DB records are not trusted
+    /// path authorities), and require a regular file. A legacy/absolute record
+    /// that escapes the workdir is rejected rather than served.
+    pub fn resolve_serving_path(&self, path: &str) -> Result<PathBuf, SessionError> {
+        let resolved = self.resolve_artifact_path(path);
+        crate::fsafety::assert_contained(&self.workdir(), &resolved)
+            .map_err(|e| SessionError::Path(e.to_string()))?;
+        crate::fsafety::check_regular_file(&resolved)
+            .map_err(|e| SessionError::Path(e.to_string()))?;
+        Ok(resolved)
+    }
+
     /// Add a tab for the disc in `toc`. Dedups by disc id: if a tab for this
     /// disc already exists, returns it (the UI selects it); otherwise creates
     /// one (seeded from the global config) and kicks off the fill stage.
@@ -359,6 +375,9 @@ impl SessionManager {
                 opts.toc_effort.clone(),
             )
         };
+        // validate the (possibly web-supplied) device before it reaches argv /
+        // the drive (argument-injection defense)
+        crate::config::validate_device(&device).map_err(SessionError::Toc)?;
         // read the disc from the drive; fall back to the toc file when there
         // is no drive to query (headless / test setups)
         let device_toc =
@@ -767,8 +786,10 @@ impl SessionManager {
             .rev()
             .find(|r| r.artifact != "wav")
             .or_else(|| live.iter().rev().find(|r| r.artifact == "wav"));
-        // the path is workdir-relative; resolve it so the caller can serve it
-        Ok(pick.map(|r| self.resolve_artifact_path(&r.path)))
+        // resolve + validate the picked artifact for serving (containment +
+        // regular file); an invalid/escaping record degrades to "no servable
+        // artifact" rather than serving an untrusted path
+        Ok(pick.and_then(|r| self.resolve_serving_path(&r.path).ok()))
     }
 
     /// Delete one of a track's artifacts: remove the file from disk and mark it
@@ -948,6 +969,12 @@ impl SessionManager {
         for (key, value) in edits {
             if !keys.contains(&key.as_str()) {
                 errors.push(format!("unknown option '{key}'"));
+                continue;
+            }
+            // write-only secret: the masked placeholder means "unchanged" —
+            // keep the existing secret rather than overwriting it with the
+            // placeholder (so a form round-trip preserves the real token)
+            if SECRET_KEYS.contains(&key.as_str()) && value == SECRET_PLACEHOLDER {
                 continue;
             }
             match new_opts.apply_rc(&RcEntry::new(key.clone(), Some(value.clone()))) {
@@ -1198,11 +1225,25 @@ async fn run_rip(
 }
 
 /// Build the settings JSON object (the given keys → current values).
+/// Keys whose values are credentials: redacted in settings responses (shown
+/// as [`SECRET_PLACEHOLDER`]) and write-only on update (the placeholder means
+/// "unchanged", so a form round-trip never overwrites the real secret).
+pub const SECRET_KEYS: &[&str] = &["discogs_token"];
+/// The placeholder shown for a set secret in a settings response.
+pub const SECRET_PLACEHOLDER: &str = "••••••";
+
 fn settings_map(opts: &Options, keys: &[&str]) -> Map<String, Value> {
     let mut map = Map::new();
     for key in keys {
         if let Some(value) = opts.get(key) {
-            map.insert((*key).to_string(), Value::String(value));
+            // redact credentials: a set secret is shown as a placeholder
+            // (write-only), never its real value
+            let shown = if SECRET_KEYS.contains(key) && !value.is_empty() {
+                SECRET_PLACEHOLDER.to_string()
+            } else {
+                value
+            };
+            map.insert((*key).to_string(), Value::String(shown));
         }
     }
     map
@@ -2152,6 +2193,43 @@ mod tests {
         // the flag-only DB mark still proceeded
         let rows = session.db().track_artifacts(&disc_id, 1).unwrap();
         assert!(rows.iter().any(|r| r.deleted), "DB row marked deleted");
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[test]
+    fn settings_redact_discogs_token() {
+        let (session, wd) = session("redact");
+        // a set secret is redacted in the settings response
+        let edits: HashMap<String, String> =
+            HashMap::from([("discogs_token".to_string(), "sekrit-token-abc".to_string())]);
+        session.set_settings(None, &edits).unwrap();
+        let shown = session.get_settings(None).unwrap();
+        assert_eq!(
+            shown.get("discogs_token").and_then(|v| v.as_str()),
+            Some(SECRET_PLACEHOLDER),
+            "secret is shown as the write-only placeholder"
+        );
+        let json = serde_json::to_string(&shown).unwrap();
+        assert!(
+            !json.contains("sekrit-token-abc"),
+            "the real token never leaks into a response"
+        );
+        // a form round-trip (placeholder + another field) keeps the stored
+        // secret — write-only semantics
+        let edits2: HashMap<String, String> = HashMap::from([
+            ("discogs_token".to_string(), SECRET_PLACEHOLDER.to_string()),
+            ("encoder_name".to_string(), "flac".to_string()),
+        ]);
+        session.set_settings(None, &edits2).unwrap();
+        let rc = std::fs::read_to_string(wd.join("jack4rc")).unwrap();
+        assert!(
+            rc.contains("sekrit-token-abc"),
+            "the real token is preserved in the rc"
+        );
+        assert!(
+            !rc.contains(SECRET_PLACEHOLDER),
+            "the placeholder is never written to the rc"
+        );
         let _ = std::fs::remove_dir_all(&wd);
     }
 }

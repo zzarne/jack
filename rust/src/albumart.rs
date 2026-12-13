@@ -274,21 +274,21 @@ fn url_ext(url: &str) -> String {
 const USER_AGENT: &str = "jack-rs/0.1 (https://github.com/jack-cli-cd-ripper/jack)";
 
 /// GET a URL, returning the response body as text; error on non-success.
+/// SSRF-safe (destination validated) and bounded via [`crate::netfetch`].
 async fn http_get_text(url: &str) -> Result<String, AlbumArtError> {
-    let client = reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .build()
-        .map_err(|e| AlbumArtError::Http(e.to_string()))?;
+    crate::netfetch::validate_url(url).map_err(AlbumArtError::Http)?;
+    let client =
+        crate::netfetch::client(USER_AGENT).map_err(|e| AlbumArtError::Http(e.to_string()))?;
     let resp = client
         .get(url)
         .send()
         .await
         .map_err(|e| AlbumArtError::Http(e.to_string()))?;
     let status = resp.status();
-    let text = resp
-        .text()
+    let bytes = crate::netfetch::read_bounded(resp, crate::netfetch::MAX_TEXT)
         .await
-        .map_err(|e| AlbumArtError::Http(e.to_string()))?;
+        .map_err(AlbumArtError::Http)?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
     if !status.is_success() {
         return Err(AlbumArtError::Http(format!("HTTP {status} for {url}")));
     }
@@ -296,11 +296,12 @@ async fn http_get_text(url: &str) -> Result<String, AlbumArtError> {
 }
 
 /// GET a URL, returning the response body as bytes; error on non-success.
+/// SSRF-safe (destination validated) and bounded (size cap on the streamed
+/// bytes) via [`crate::netfetch`].
 async fn http_get_bytes(url: &str) -> Result<Vec<u8>, AlbumArtError> {
-    let client = reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .build()
-        .map_err(|e| AlbumArtError::Http(e.to_string()))?;
+    crate::netfetch::validate_url(url).map_err(AlbumArtError::Http)?;
+    let client =
+        crate::netfetch::client(USER_AGENT).map_err(|e| AlbumArtError::Http(e.to_string()))?;
     let resp = client
         .get(url)
         .send()
@@ -310,10 +311,33 @@ async fn http_get_bytes(url: &str) -> Result<Vec<u8>, AlbumArtError> {
     if !status.is_success() {
         return Err(AlbumArtError::Http(format!("HTTP {status} for {url}")));
     }
-    resp.bytes()
+    crate::netfetch::read_bounded(resp, crate::netfetch::MAX_DOWNLOAD)
         .await
-        .map(|b| b.to_vec())
-        .map_err(|e| AlbumArtError::Http(e.to_string()))
+        .map_err(AlbumArtError::Http)
+}
+
+/// GET a URL with an `Authorization` header, keeping the credential out of the
+/// URL (so it never reaches logs, referrers or proxies). SSRF-safe (destination
+/// validated) and bounded via [`crate::netfetch`].
+async fn http_get_text_auth(url: &str, auth: &str) -> Result<String, AlbumArtError> {
+    crate::netfetch::validate_url(url).map_err(AlbumArtError::Http)?;
+    let client =
+        crate::netfetch::client(USER_AGENT).map_err(|e| AlbumArtError::Http(e.to_string()))?;
+    let resp = client
+        .get(url)
+        .header("Authorization", auth)
+        .send()
+        .await
+        .map_err(|e| AlbumArtError::Http(e.to_string()))?;
+    let status = resp.status();
+    let bytes = crate::netfetch::read_bounded(resp, crate::netfetch::MAX_TEXT)
+        .await
+        .map_err(AlbumArtError::Http)?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    if !status.is_success() {
+        return Err(AlbumArtError::Http(format!("HTTP {status} for {url}")));
+    }
+    Ok(text)
 }
 
 /// Percent-encode a string for a URL query component (minimal: leaves
@@ -561,10 +585,9 @@ async fn fetch_itunes_files(
 /// after it (falling back to a hash-derived name there; the port falls back
 /// to the image id).
 async fn content_disposition_filename(url: &str) -> Option<String> {
-    let client = reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .build()
-        .ok()?;
+    // SSRF-safe: validate the destination before the HEAD probe
+    crate::netfetch::validate_url(url).ok()?;
+    let client = crate::netfetch::client(USER_AGENT).ok()?;
     let resp = client.head(url).send().await.ok()?;
     let cd = resp.headers().get("content-disposition")?.to_str().ok()?;
     let name = cd
@@ -594,28 +617,26 @@ async fn fetch_discogs_files(
     if token.is_empty() {
         return None;
     }
+    // the token travels in the Authorization header (not a URL query param),
+    // so it never leaks into logs, referrers or proxies
+    let auth = format!("Discogs token {token}");
     // the discogs release ids to fetch: the MB relations when present,
     // otherwise a search for the top match
     let ids: Vec<String> = if release_ids.is_empty() {
         let term = format!("{artist} {album}").trim().to_string();
         let search_url = format!(
-            "https://api.discogs.com/database/search?q={}&type=release&token={}",
-            urlencode(&term),
-            urlencode(token)
+            "https://api.discogs.com/database/search?q={}&type=release",
+            urlencode(&term)
         );
-        let json = http_get_text(&search_url).await.ok()?;
+        let json = http_get_text_auth(&search_url, &auth).await.ok()?;
         vec![parse_discogs_search_id(&json)?]
     } else {
         release_ids.to_vec()
     };
     let mut files = Vec::new();
     for release_id in ids {
-        let release_url = format!(
-            "https://api.discogs.com/releases/{}?token={}",
-            release_id,
-            urlencode(token)
-        );
-        let json = match http_get_text(&release_url).await {
+        let release_url = format!("https://api.discogs.com/releases/{}", release_id);
+        let json = match http_get_text_auth(&release_url, &auth).await {
             Ok(j) => j,
             Err(_) => continue, // best-effort per release
         };

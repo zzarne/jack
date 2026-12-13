@@ -789,7 +789,11 @@ impl Options {
 
         match key {
             "ripper" => self.ripper = need_value(key, value)?.to_string(),
-            "device" => self.device = need_value(key, value)?.to_string(),
+            "device" => {
+                let d = need_value(key, value)?;
+                validate_device(d).map_err(|e| format!("option '{key}': {e}"))?;
+                self.device = d.to_string();
+            }
             "ripper_mode" => {
                 self.ripper_mode = need_value(key, value)?
                     .parse()
@@ -1246,10 +1250,57 @@ pub fn write_rc(path: &Path, entries: &[RcEntry]) -> Result<(), ConfigError> {
             None => text.push_str(&format!("{}\n", entry.key)),
         }
     }
-    std::fs::write(path, text).map_err(|source| ConfigError::Io {
-        path: path.to_path_buf(),
-        source,
-    })
+    // The rc can hold credentials (e.g. discogs_token): write it owner-only
+    // (0600) so other local users cannot read the secret. `mode` applies on
+    // creation; `set_permissions` then enforces 0600 regardless of umask or a
+    // pre-existing looser mode.
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|source| ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    file.write_all(text.as_bytes())
+        .map_err(|source| ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|source| {
+        ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        }
+    })?;
+    Ok(())
+}
+
+/// Validate a (possibly web-supplied) `device` specifier before it reaches
+/// argv / the drive. Defense against argument injection: a value beginning
+/// with `-` would be misread as a flag by the external ripper/encoder, so the
+/// device must be a plausible path/identifier — letters, digits, and the
+/// separators `/ _ - .` (an empty value means "use the default" and is
+/// allowed). Returns a human-readable rejection reason.
+pub fn validate_device(device: &str) -> Result<(), String> {
+    let d = device.trim();
+    if d.is_empty() {
+        return Ok(()); // empty ⇒ use the default device
+    }
+    if d.starts_with('-') {
+        return Err("device must not start with '-'".to_string());
+    }
+    if !d
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '.'))
+    {
+        return Err("device may contain only letters, digits, and / _ - .".to_string());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1709,5 +1760,35 @@ quality: 7
         ];
         let text = format_list(&items);
         assert_eq!(parse_list(&text), items);
+    }
+
+    #[test]
+    fn validate_device_rejects_flag_injection() {
+        // a leading '-' would be misread as a flag by the external program
+        assert!(validate_device("-x").is_err());
+        assert!(validate_device("--foo").is_err());
+        // plausible device paths / identifiers are accepted
+        assert!(validate_device("/dev/sr0").is_ok());
+        assert!(validate_device("/dev/cdrom").is_ok());
+        assert!(validate_device("sr0").is_ok());
+        assert!(validate_device("cd-record_1").is_ok());
+        // empty means "use the default"
+        assert!(validate_device("").is_ok());
+        // invalid characters are rejected
+        assert!(validate_device("/dev/sr 0").is_err()); // space
+        assert!(validate_device("dev;rm").is_err()); // shell metacharacter
+    }
+
+    #[test]
+    fn write_rc_is_owner_only() {
+        // the rc can hold credentials, so it is written 0600 (owner-only)
+        let dir = temp_home("rc-perms");
+        let rc = dir.join("jack4rc");
+        let entries = vec![RcEntry::new("discogs_token", Some("secret".to_string()))];
+        write_rc(&rc, &entries).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&rc).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "rc is owner-only (0600)");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

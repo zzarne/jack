@@ -26,6 +26,7 @@ pub mod library;
 pub mod lock;
 pub mod metadata;
 pub mod naming;
+pub mod netfetch;
 pub mod pipeline;
 pub mod progress;
 pub mod session;
