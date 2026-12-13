@@ -244,7 +244,8 @@ pub fn rename_to_template(
             // Free: place the scratch dir atomically; if a concurrent
             // creator got there first, merge instead of clobbering.
             if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent).map_err(|source| io(parent.to_path_buf(), source))?;
+                std::fs::create_dir_all(parent)
+                    .map_err(|source| io(parent.to_path_buf(), source))?;
             }
             match crate::fsafety::publish_no_clobber(scratch, &target) {
                 Ok(()) => {}
@@ -269,14 +270,9 @@ pub fn rename_to_template(
 /// mismatches are refused with a clear error (the destination is never
 /// deleted to make a rename succeed). On failure the scratch dir is
 /// retained, so no source artifact is lost and a retry converges.
-fn merge_scratch_into(
-    root: &Path,
-    scratch: &Path,
-    target: &Path,
-) -> Result<(), WorkdirError> {
+fn merge_scratch_into(root: &Path, scratch: &Path, target: &Path) -> Result<(), WorkdirError> {
     let io = |path: PathBuf, source: std::io::Error| WorkdirError::Io { path, source };
-    let entries =
-        std::fs::read_dir(scratch).map_err(|source| io(scratch.to_path_buf(), source))?;
+    let entries = std::fs::read_dir(scratch).map_err(|source| io(scratch.to_path_buf(), source))?;
     for entry in entries {
         let entry = entry.map_err(|source| io(scratch.to_path_buf(), source))?;
         merge_entry(&entry.path(), &target.join(entry.file_name()), root)?;
@@ -672,10 +668,7 @@ mod tests {
             assert!(matches!(err, WorkdirError::Conflict { .. }), "{err:?}");
             // ...the pre-existing destination bytes survive ...
             if scratch_is_dir {
-                assert_eq!(
-                    std::fs::read(target.join(collide)).unwrap(),
-                    b"old-file"
-                );
+                assert_eq!(std::fs::read(target.join(collide)).unwrap(), b"old-file");
             } else {
                 assert_eq!(
                     std::fs::read(target.join(collide).join("old.txt")).unwrap(),
@@ -721,8 +714,7 @@ mod tests {
         assert_eq!(got, target);
         // every pre-existing unrelated byte survives, byte-for-byte
         assert_eq!(
-            std::fs::read(target.join("deep").join("a").join("b").join("sentinel.txt"))
-                .unwrap(),
+            std::fs::read(target.join("deep").join("a").join("b").join("sentinel.txt")).unwrap(),
             b"KEEP-ME"
         );
         assert_eq!(
@@ -841,11 +833,8 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(
-                target.join("sub"),
-                std::fs::Permissions::from_mode(0o555),
-            )
-            .unwrap();
+            std::fs::set_permissions(target.join("sub"), std::fs::Permissions::from_mode(0o555))
+                .unwrap();
         }
         let release = crate::metadata::Release {
             artist: "Front 242".into(),
@@ -867,11 +856,8 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(
-                target.join("sub"),
-                std::fs::Permissions::from_mode(0o755),
-            )
-            .unwrap();
+            std::fs::set_permissions(target.join("sub"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
         }
         let got = rename_to_template(&root, &scratch, &opts, &release).unwrap();
         assert_eq!(got, target);
@@ -912,10 +898,7 @@ mod tests {
         // the collision is refused with a clear conflict ...
         assert!(matches!(err, WorkdirError::Conflict { .. }), "{err:?}");
         // ... disc 1's bytes survive byte-for-byte ...
-        assert_eq!(
-            std::fs::read(target.join(TOC_FILE)).unwrap(),
-            b"toc-disc-1"
-        );
+        assert_eq!(std::fs::read(target.join(TOC_FILE)).unwrap(), b"toc-disc-1");
         // ... and disc 2's scratch dir is retained (source artifacts kept).
         assert!(scratch2.join(TOC_FILE).exists());
         let _ = std::fs::remove_dir_all(&home);

@@ -742,14 +742,13 @@ mod tests {
             ..Default::default()
         };
         let parts = dir_parts("%a/%l", &m, 1, &NamingRules::default());
-        assert!(parts
-            .iter()
-            .all(|p| p != ".." && p != "." && !p.contains('/') && !p.is_empty()));
-        // the leading ".." and the folded separator normalise to clean names
-        assert_eq!(
-            parts,
-            vec!["Artist..Name".to_string(), "Album".to_string()]
+        assert!(
+            parts
+                .iter()
+                .all(|p| p != ".." && p != "." && !p.contains('/') && !p.is_empty())
         );
+        // the leading ".." and the folded separator normalise to clean names
+        assert_eq!(parts, vec!["Artist..Name".to_string(), "Album".to_string()]);
     }
 
     #[test]

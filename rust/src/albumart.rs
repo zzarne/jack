@@ -266,9 +266,7 @@ fn safe_art_name(name: &str) -> String {
 fn url_ext(url: &str) -> String {
     let path = url.split(['?', '#']).next().unwrap_or("");
     match path.rsplit_once('.') {
-        Some((_, e)) if !e.is_empty() && e.len() <= 5 => {
-            crate::fsafety::safe_component(e, "jpg")
-        }
+        Some((_, e)) if !e.is_empty() && e.len() <= 5 => crate::fsafety::safe_component(e, "jpg"),
         _ => "jpg".to_string(),
     }
 }
@@ -658,9 +656,8 @@ pub fn save_art_files(dir: &Path, files: &[FetchedArt]) -> std::io::Result<()> {
         let dest = dir.join(&f.filename);
         // Containment: the art filename (a sanitized `jack.*` name) must
         // stay inside the album dir.
-        crate::fsafety::assert_contained(dir, &dest).map_err(|e| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string())
-        })?;
+        crate::fsafety::assert_contained(dir, &dest)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
         // An occupied destination must be a regular file: directories and
         // symlinks at an art name are refused rather than clobbered.
         if let Ok(m) = std::fs::symlink_metadata(&dest) {

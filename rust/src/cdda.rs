@@ -295,10 +295,7 @@ extern "C" fn trampoline(_pos: c_long, code: c_int) {
 }
 
 /// Install `callback` in the thread-local slot, run `read`, then clear it.
-fn with_callback<R>(
-    callback: &mut dyn FnMut(ParanoiaEvent),
-    read: impl FnOnce() -> R,
-) -> R {
+fn with_callback<R>(callback: &mut dyn FnMut(ParanoiaEvent), read: impl FnOnce() -> R) -> R {
     // SAFETY: erasing the closure's lifetime is sound because the slot is
     // cleared before `with_callback` returns, and the trampoline only runs
     // during the synchronous read below (no aliasing across threads).
@@ -449,9 +446,7 @@ impl CddaDrive {
             )
         };
         if ret < 0 {
-            return Err(CddaError::Read(format!(
-                "cdda_read returned {ret}"
-            )));
+            return Err(CddaError::Read(format!("cdda_read returned {ret}")));
         }
         Ok(ret as i64)
     }
@@ -587,9 +582,8 @@ impl CddaParanoia {
     ) -> Result<Vec<i16>, CddaError> {
         with_callback(callback, || {
             // SAFETY: inner is valid; the callback is stashed for the call.
-            let buf = unsafe {
-                sys::paranoia_read_limited(self.inner, Some(trampoline), max_retries)
-            };
+            let buf =
+                unsafe { sys::paranoia_read_limited(self.inner, Some(trampoline), max_retries) };
             Self::copy_sector(buf)
         })
     }

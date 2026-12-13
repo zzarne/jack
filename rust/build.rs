@@ -85,10 +85,7 @@ fn detect() -> Option<Detected> {
         Detected {
             include_dirs: vec![],
             link_search: vec![],
-            link_libs: vec![
-                "cdda_interface".to_string(),
-                "cdda_paranoia".to_string(),
-            ],
+            link_libs: vec!["cdda_interface".to_string(), "cdda_paranoia".to_string()],
         }
     } else {
         return None;

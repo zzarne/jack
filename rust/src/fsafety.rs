@@ -193,7 +193,7 @@ pub fn unique_dir(root: &Path, base: &str) -> Result<PathBuf, FsafetyError> {
                     op: "create_dir",
                     path,
                     source: e,
-                })
+                });
             }
         }
     }
@@ -331,12 +331,10 @@ pub fn publish_no_clobber(temp: &Path, dest: &Path) -> Result<(), FsafetyError> 
 #[cfg(target_os = "linux")]
 fn c_path(p: &Path, op: &'static str) -> Result<std::ffi::CString, FsafetyError> {
     use std::os::unix::ffi::OsStrExt;
-    std::ffi::CString::new(p.as_os_str().as_bytes().to_vec()).map_err(|source| {
-        FsafetyError::Io {
-            op,
-            path: p.to_path_buf(),
-            source: std::io::Error::new(std::io::ErrorKind::InvalidInput, source),
-        }
+    std::ffi::CString::new(p.as_os_str().as_bytes().to_vec()).map_err(|source| FsafetyError::Io {
+        op,
+        path: p.to_path_buf(),
+        source: std::io::Error::new(std::io::ErrorKind::InvalidInput, source),
     })
 }
 
@@ -485,11 +483,12 @@ mod tests {
         let b = unique_dir(&home, "jack-abc").unwrap();
         assert_ne!(b, a);
         assert_eq!(b.parent(), Some(home.as_path()));
-        assert!(b
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .starts_with("jack-abc-"));
+        assert!(
+            b.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("jack-abc-")
+        );
         assert!(a.is_dir() && b.is_dir());
         let _ = std::fs::remove_dir_all(&home);
     }

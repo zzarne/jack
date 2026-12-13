@@ -109,7 +109,10 @@ impl CdTextKind {
 
     /// Whether this kind carries raw binary bytes (vs text).
     fn is_binary(self) -> bool {
-        matches!(self, CdTextKind::Genre | CdTextKind::TocInfo1 | CdTextKind::TocInfo2 | CdTextKind::SizeInfo)
+        matches!(
+            self,
+            CdTextKind::Genre | CdTextKind::TocInfo1 | CdTextKind::TocInfo2 | CdTextKind::SizeInfo
+        )
     }
 
     /// The toc-file keyword. `UpcEanIsrc` renders as `ISRC` on a track and
@@ -654,7 +657,13 @@ fn read_mcn(f: &std::fs::File, device: &str) -> Result<Option<String>, TocError>
     while scanned < MCN_SCAN_LIMIT {
         let n = CHUNK.min(MCN_SCAN_LIMIT - scanned);
         let cdb = read_cd_cdb(scanned as u64, n);
-        let data = sgio(f, device, &cdb, (n as usize) * PQ_BLOCK, "READ CD (MCN scan)")?;
+        let data = sgio(
+            f,
+            device,
+            &cdb,
+            (n as usize) * PQ_BLOCK,
+            "READ CD (MCN scan)",
+        )?;
         for i in 0..n as usize {
             let off = i * PQ_BLOCK + 2352; // skip the audio, point at the PQ block
             let mut block = [0u8; 16];
@@ -748,13 +757,25 @@ fn read_cdtext_packs(
     device: &str,
 ) -> Result<Option<Vec<CdTextPackRaw>>, TocError> {
     // Phase 1: a 4-byte request whose first two bytes give the total length.
-    let req = sgio(f, device, &read_toc_cdtext_cdb(4), 4, "READ TOC (CD-TEXT length)")?;
+    let req = sgio(
+        f,
+        device,
+        &read_toc_cdtext_cdb(4),
+        4,
+        "READ TOC (CD-TEXT length)",
+    )?;
     let len = (((req[0] as usize) << 8) | (req[1] as usize)) + 2;
     if len <= 4 {
         return Ok(None); // no CD-TEXT data
     }
     // Phase 2: the full CD-TEXT read.
-    let data = sgio(f, device, &read_toc_cdtext_cdb(len), len, "READ TOC (CD-TEXT)")?;
+    let data = sgio(
+        f,
+        device,
+        &read_toc_cdtext_cdb(len),
+        len,
+        "READ TOC (CD-TEXT)",
+    )?;
     let n = len.saturating_sub(4) / 18; // 4-byte header, then 18-byte packs
     let mut packs = Vec::with_capacity(n);
     for i in 0..n {
@@ -966,17 +987,17 @@ fn read_pregaps(f: &std::fs::File, device: &str, toc: &mut Toc, warnings: &mut V
         // region start (track 1: the program-area start, rebased block 0)
         let hi = start;
         let lo = prev_region_start;
-        let pregap_start = match scan_pregap_start(f, device, hi, lo, toc.entries[idx].number, CHUNK)
-        {
-            Ok(p) => Some(p),
-            Err(e) => {
-                warnings.push(format!(
-                    "pregap scan for track {}: {e}",
-                    toc.entries[idx].number
-                ));
-                None
-            }
-        };
+        let pregap_start =
+            match scan_pregap_start(f, device, hi, lo, toc.entries[idx].number, CHUNK) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    warnings.push(format!(
+                        "pregap scan for track {}: {e}",
+                        toc.entries[idx].number
+                    ));
+                    None
+                }
+            };
         if let Some(p) = pregap_start {
             let pregap = start.saturating_sub(p);
             if pregap > 0 {
@@ -1024,7 +1045,13 @@ fn scan_pregap_start(
         let n = chunk.min((cur_hi - lo) as u32);
         let chunk_lo = cur_hi - u64::from(n);
         let cdb = read_cd_cdb(chunk_lo, n);
-        let data = sgio(f, device, &cdb, (n as usize) * PQ_BLOCK, "READ CD (pregap scan)")?;
+        let data = sgio(
+            f,
+            device,
+            &cdb,
+            (n as usize) * PQ_BLOCK,
+            "READ CD (pregap scan)",
+        )?;
         // process the chunk's sectors from the end toward its start
         for pos in (chunk_lo..cur_hi).rev() {
             let i = (pos - chunk_lo) as usize;
@@ -1062,9 +1089,7 @@ fn scan_pregap_start(
 /// index 0 (the pre-gap marker): mode nibble 1, track number and index BCD
 /// in bytes 1 and 2 (cdrdao's `PQSubChannel16` layout).
 fn is_qmode1data_pregap(block: &[u8; 16], track: u32) -> bool {
-    block[0] & 0x0f == 1
-        && bcd2int(block[1]) as u32 == track
-        && bcd2int(block[2]) == 0
+    block[0] & 0x0f == 1 && bcd2int(block[1]) as u32 == track && bcd2int(block[2]) == 0
 }
 
 /// Decode a BCD byte (two decimal digits per nibble) to its value, as
@@ -1073,11 +1098,7 @@ fn is_qmode1data_pregap(block: &[u8; 16], track: u32) -> bool {
 fn bcd2int(d: u8) -> u8 {
     let lo = d & 0x0f;
     let hi = d >> 4;
-    if lo <= 9 && hi <= 9 {
-        hi * 10 + lo
-    } else {
-        d
-    }
+    if lo <= 9 && hi <= 9 { hi * 10 + lo } else { d }
 }
 
 /// Infer a TOC for a regular-file device. A raw CDDA file carries no
@@ -1365,8 +1386,7 @@ fn parse_mmc_toc(data: &[u8]) -> Result<Toc, TocError> {
     // in device mode. A drive that anchors track 1 at MSF 00:00:00 (before the
     // 150-block lead-in) falls back to that address as the origin.
     let origin = u64::from(crate::discid::MSF_OFFSET).min(tracks[0].1);
-    let lead_out =
-        lead_out.unwrap_or_else(|| tracks.last().map(|(_, s, _)| s + 1).unwrap_or(0));
+    let lead_out = lead_out.unwrap_or_else(|| tracks.last().map(|(_, s, _)| s + 1).unwrap_or(0));
     let mut entries = Vec::with_capacity(tracks.len());
     for (idx, &(number, start, ctl)) in tracks.iter().enumerate() {
         let start = start.saturating_sub(origin);
@@ -1388,11 +1408,7 @@ fn parse_mmc_toc(data: &[u8]) -> Result<Toc, TocError> {
             copy: ctl & 0x02 != 0,
             preemphasis: is_audio && ctl & 0x01 != 0,
             channels: if is_audio {
-                if ctl & 0x08 != 0 {
-                    4
-                } else {
-                    2
-                }
+                if ctl & 0x08 != 0 { 4 } else { 2 }
             } else {
                 0
             },
@@ -2428,8 +2444,8 @@ FILE "disc.bin" 02:30:00 02:30:00
             // ... continuation: the NUL completes "Rhythm of Time" for track 0
             pack(0x80, 0, 0, b"me"),
             pack(0x87, 0, 0, &[1, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), // album GENRE (binary)
-            pack(0x8f, 0, 0, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), // SIZE_INFO 1/3
-            pack(0x8f, 0, 0, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), // SIZE_INFO 2/3
+            pack(0x8f, 0, 0, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),  // SIZE_INFO 1/3
+            pack(0x8f, 0, 0, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),  // SIZE_INFO 2/3
             // SIZE_INFO 3/3: language codes live at overall bytes 28..36, i.e.
             // this pack's data[4..12]; block 0 -> English (9).
             pack(0x8f, 0, 0, &[0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0]),
@@ -2441,23 +2457,20 @@ FILE "disc.bin" 02:30:00 02:30:00
         // one language block with TITLE (spanning), GENRE and SIZE_INFO
         assert_eq!(album.blocks.len(), 1);
         assert_eq!(album.blocks[0].language, 0);
-        let title = album
-            .blocks[0]
+        let title = album.blocks[0]
             .items
             .iter()
             .find(|i| i.kind == CdTextKind::Title)
             .expect("album TITLE");
         assert_eq!(title.value, CdTextValue::Text("Rhythm of Time".into()));
-        let genre = album
-            .blocks[0]
+        let genre = album.blocks[0]
             .items
             .iter()
             .find(|i| i.kind == CdTextKind::Genre)
             .expect("album GENRE");
         // genre codes only: trailing zero padding is dropped
         assert_eq!(genre.value, CdTextValue::Binary(vec![1, 15]));
-        let size_info = album
-            .blocks[0]
+        let size_info = album.blocks[0]
             .items
             .iter()
             .find(|i| i.kind == CdTextKind::SizeInfo)
@@ -2647,14 +2660,7 @@ FILE "disc.bin" 02:30:00 02:30:00
             0x12, // 1,2
             0x34, // 3,4
             0x50, // 5,(pad)
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
+            0, 0, 0, 0, 0, 0, 0, 0,
         ];
         assert_eq!(decode_q_catalog(&block).as_deref(), Some("0075021012345"));
     }
@@ -2662,11 +2668,15 @@ FILE "disc.bin" 02:30:00 02:30:00
     #[test]
     fn decode_q_catalog_rejects_non_catalog_and_bad_digits() {
         // mode nibble != 2 (e.g. QMODE1DATA) is not a catalog frame
-        let mut block = [0x02, 0x00, 0x75, 0x02, 0x10, 0x12, 0x34, 0x50, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut block = [
+            0x02, 0x00, 0x75, 0x02, 0x10, 0x12, 0x34, 0x50, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
         block[0] = 0x01; // QMODE1DATA
         assert_eq!(decode_q_catalog(&block), None);
         // a nibble above 9 is not a decimal digit -> reject
-        let mut block = [0x02, 0x00, 0x75, 0x02, 0x10, 0x12, 0x34, 0x50, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut block = [
+            0x02, 0x00, 0x75, 0x02, 0x10, 0x12, 0x34, 0x50, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
         block[2] = 0xFF; // high nibble 15 -> not a digit
         assert_eq!(decode_q_catalog(&block), None);
     }
@@ -2700,8 +2710,17 @@ FILE "disc.bin" 02:30:00 02:30:00
         // READ CD (0xBE) at LBA 182, 300 sectors, PQ subchannel (byte 10 = 0x02)
         let cdb = read_cd_cdb(182, 300);
         assert_eq!(cdb[0], 0xbe);
-        assert_eq!(((cdb[2] as u32) << 24) | ((cdb[3] as u32) << 16) | ((cdb[4] as u32) << 8) | cdb[5] as u32, 182);
-        assert_eq!(((cdb[6] as u32) << 16) | ((cdb[7] as u32) << 8) | cdb[8] as u32, 300);
+        assert_eq!(
+            ((cdb[2] as u32) << 24)
+                | ((cdb[3] as u32) << 16)
+                | ((cdb[4] as u32) << 8)
+                | cdb[5] as u32,
+            182
+        );
+        assert_eq!(
+            ((cdb[6] as u32) << 16) | ((cdb[7] as u32) << 8) | cdb[8] as u32,
+            300
+        );
         assert_eq!(cdb[9], 0xf8);
         assert_eq!(cdb[10], 0x02);
     }

@@ -52,10 +52,7 @@ unsafe extern "C" {
         message: *mut *mut c_char,
     ) -> *mut cdrom_drive;
     /// Auto-detect any CD-ROM drive.
-    pub fn cdda_find_a_cdrom(
-        messagedest: c_int,
-        message: *mut *mut c_char,
-    ) -> *mut cdrom_drive;
+    pub fn cdda_find_a_cdrom(messagedest: c_int, message: *mut *mut c_char) -> *mut cdrom_drive;
     /// File-backed drive: treats `filename` as a CD image so the stack can be
     /// exercised without real hardware. Provided by `native/cdda_test_shim.c`
     /// (the system libs are built without `CDDA_TEST`, so they do not export
