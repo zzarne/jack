@@ -154,7 +154,6 @@ impl std::str::FromStr for TocEffort {
 #[command(
     name = "jack-rs",
     bin_name = "jack-rs",
-    version,
     about = "Extract audio from a CD and encode it using 3rd-party software"
 )]
 pub struct Cli {
@@ -349,8 +348,13 @@ pub struct Cli {
     pub start_now: Option<bool>,
 
     // -- misc --
-    /// Suppress the startup build banner (version / git / build metadata)
-    /// [default: false]. Transient: not written to the rc by `--save`.
+    /// Print the full version / build-info banner and exit
+    #[arg(short = 'V', long)]
+    pub version: bool,
+
+    /// Suppress the startup build banner and the informational announcements
+    /// (workdir/output/cache/db) for clean scripted output [default: false].
+    /// Transient: not written to the rc by `--save`.
     #[arg(short = 'q', long)]
     pub quiet: bool,
 

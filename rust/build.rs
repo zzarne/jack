@@ -48,10 +48,7 @@ fn main() {
     println!("cargo:rustc-env=JACK_GIT_REVISION={rev}");
     println!("cargo:rustc-env=JACK_GIT_DIRTY={dirty}");
     println!("cargo:rustc-env=JACK_GIT_BRANCH={branch}");
-    println!(
-        "cargo:rustc-env=JACK_BUILD_TIMESTAMP={}",
-        utc_timestamp()
-    );
+    println!("cargo:rustc-env=JACK_BUILD_TIMESTAMP={}", utc_timestamp());
     println!(
         "cargo:rustc-env=JACK_BUILD_PROFILE={}",
         env::var("PROFILE").unwrap_or_else(|_| "unknown".to_string())
@@ -61,6 +58,13 @@ fn main() {
         env::var("TARGET").unwrap_or_else(|_| "unknown".to_string())
     );
     println!("cargo:rustc-env=JACK_FEATURES={}", feature_list());
+    println!("cargo:rustc-env=JACK_RUSTC_VERSION={}", rustc_version());
+    // copyright year = the year of the last commit (committer date); falls
+    // back to 2026 when git is unavailable or the tree is not a repo
+    let copyright_year = git(&["log", "-1", "--date=format:%Y", "--format=%cd"])
+        .filter(|s| s.len() == 4 && s.chars().all(|c| c.is_ascii_digit()))
+        .unwrap_or_else(|| "2026".to_string());
+    println!("cargo:rustc-env=JACK_COPYRIGHT_YEAR={copyright_year}");
 
     // Declare the custom cfg so `#[cfg(system_paranoia)]` does not warn.
     println!("cargo:rustc-check-cfg=cfg(system_paranoia)");
@@ -286,6 +290,21 @@ fn git(args: &[&str]) -> Option<String> {
         return None;
     }
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// The rustc compiler version (semver + host/date), e.g.
+/// "1.100.1 (abc1234 2026-05-06)", via the compiler cargo is using (`RUSTC`
+/// env) or `rustc` on PATH; best-effort (degrades to "unknown").
+fn rustc_version() -> String {
+    let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+    match Command::new(&rustc).arg("--version").output() {
+        Ok(out) if out.status.success() => {
+            let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            // "rustc 1.100.1 (...)" → "1.100.1 (...)" (avoid a redundant label)
+            v.strip_prefix("rustc ").unwrap_or(&v).to_string()
+        }
+        _ => "unknown".to_string(),
+    }
 }
 
 /// The enabled cargo features (from the `CARGO_FEATURE_*` env vars cargo sets

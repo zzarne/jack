@@ -30,6 +30,13 @@ use jack_rs::{
 async fn main() -> Result<()> {
     let cli = config::Cli::parse();
 
+    // --version: the full verbose build info (build provenance + rustc +
+    // copyright), then exit — an explicit query, independent of --quiet.
+    if cli.version {
+        print_version_info();
+        return Ok(());
+    }
+
     // startup banner: build provenance at a glance (which revision/build is
     // running — no guessing). Printed first; `--quiet` suppresses it.
     if !cli.quiet {
@@ -63,19 +70,48 @@ async fn main() -> Result<()> {
 
     // --serve: a multi-rip web session; otherwise a single rip with a TUI
     if opts.serve.is_some() {
-        serve_mode(opts, paths.user).await
+        serve_mode(opts, paths.user, cli.quiet).await
     } else {
-        terminal_mode(opts).await
+        terminal_mode(opts, cli.quiet).await
     }
 }
 
-/// Print the startup banner: build provenance so it is obvious at a glance
-/// which build is running (version, build type, git revision + dirty flag +
-/// branch, build timestamp, target, enabled features). The values are
-/// captured at compile time by `build.rs`; each degrades to a placeholder
-/// rather than failing, so the banner never breaks a run. Suppressed by
-/// `--quiet`.
+/// Identifying details mirrored from the Python implementation's
+/// `jack/version.py` — the Rust port shares jack's authorship, license and
+/// home; only the version number is the port's own. The copyright *year* is
+/// the year of the last commit (captured by build.rs), falling back to 2026.
+const AUTHORS: &str = "Arne Zellentin, Pim Zandbergen";
+const LICENSE: &str = "GPLv2";
+const URL: &str = "https://github.com/jack-cli-cd-ripper/jack";
+
+/// Print the startup banner: one short line of build provenance so it is
+/// obvious at a glance which build is running — version-revision, dirty
+/// flag, build type and build timestamp. The values are captured at compile
+/// time by `build.rs`; each degrades to a placeholder rather than failing,
+/// so the banner never breaks a run. Suppressed by `--quiet`.
+///
+/// e.g. `jack-rs v0.1.0-839aefeb[+dirty] debug, built 2026-12-13T18:24:40Z`
 fn print_banner() {
+    let rev = option_env!("JACK_GIT_REVISION").unwrap_or("unknown");
+    let dirty = option_env!("JACK_GIT_DIRTY").unwrap_or("unknown");
+    let ts = option_env!("JACK_BUILD_TIMESTAMP").unwrap_or("unknown");
+    let profile = option_env!("JACK_BUILD_PROFILE").unwrap_or("unknown");
+    let dirty_suffix = if dirty == "dirty" { "[+dirty]" } else { "" };
+    println!(
+        "jack-rs v{}-{}{} {}, built {}",
+        env!("CARGO_PKG_VERSION"),
+        rev,
+        dirty_suffix,
+        profile,
+        ts
+    );
+}
+
+/// `--version`: the full verbose build banner (everything the one-line
+/// startup banner omits — branch, target, features) plus the rustc version
+/// and jack's copyright / license / url, mirroring the Python
+/// implementation's version details.
+fn print_version_info() {
     let rev = option_env!("JACK_GIT_REVISION").unwrap_or("unknown");
     let dirty = option_env!("JACK_GIT_DIRTY").unwrap_or("unknown");
     let branch = option_env!("JACK_GIT_BRANCH").unwrap_or("unknown");
@@ -83,42 +119,48 @@ fn print_banner() {
     let profile = option_env!("JACK_BUILD_PROFILE").unwrap_or("unknown");
     let target = option_env!("JACK_BUILD_TARGET").unwrap_or("unknown");
     let features = option_env!("JACK_FEATURES").unwrap_or("none");
-    // append the dirty suffix only when the tree was not clean at build time
-    let rev = if dirty == "dirty" {
-        format!("{rev}-dirty")
-    } else {
-        rev.to_string()
-    };
+    let rustc = option_env!("JACK_RUSTC_VERSION").unwrap_or("unknown");
+    let year = option_env!("JACK_COPYRIGHT_YEAR").unwrap_or("2026");
+    let dirty_suffix = if dirty == "dirty" { "[+dirty]" } else { "" };
     println!("jack-rs v{} ({profile} build)", env!("CARGO_PKG_VERSION"));
-    println!("  git {rev} on {branch} · built {ts}");
-    println!("  {target} · features: {features}");
+    println!("  revision   {rev}{dirty_suffix} on {branch}");
+    println!("  built      {ts}");
+    println!("  target     {target}");
+    println!("  features   {features}");
+    println!("  rustc      {rustc}");
+    println!("  copyright  (C){year} {AUTHORS}");
+    println!("  license    {LICENSE} · {URL}");
 }
 
 /// Serve mode: a multi-rip web session. The session owns the global config
 /// plus a list of rip tabs; the web UI drives it (`+` adds a tab, Start runs a
 /// rip, `x` closes it). With `--start-now`, the first rip is started
 /// immediately instead of booting idle.
-async fn serve_mode(opts: Options, rc_path: PathBuf) -> Result<()> {
+async fn serve_mode(opts: Options, rc_path: PathBuf, quiet: bool) -> Result<()> {
     // startup announcement: where the work goes and which settings influence it
-    let cache = metadata::Cache::xdg();
-    println!(
-        "workdir: {} root — each rip gets its own album dir via dir_template \"{}\"",
-        opts.workdir.display(),
-        opts.dir_template
-    );
-    println!(
-        "output:  artifacts_with_tracks={} — {}",
-        opts.artifacts_with_tracks,
-        if opts.artifacts_with_tracks {
-            "progress/toc/metadata + art jpgs alongside the tracks"
-        } else {
-            "progress/toc at the root, tracks in dir_template subdirs; metadata + art cache-only"
-        }
-    );
-    println!(
-        "cache:   {} — metadata + album art (no re-download after restart)",
-        cache.dir().display()
-    );
+    // (--quiet suppresses the informational announcements for clean scripted
+    // output; the work itself is unaffected)
+    if !quiet {
+        let cache = metadata::Cache::xdg();
+        println!(
+            "workdir: {} root — each rip gets its own album dir via dir_template \"{}\"",
+            opts.workdir.display(),
+            opts.dir_template
+        );
+        println!(
+            "output:  artifacts_with_tracks={} — {}",
+            opts.artifacts_with_tracks,
+            if opts.artifacts_with_tracks {
+                "progress/toc/metadata + art jpgs alongside the tracks"
+            } else {
+                "progress/toc at the root, tracks in dir_template subdirs; metadata + art cache-only"
+            }
+        );
+        println!(
+            "cache:   {} — metadata + album art (no re-download after restart)",
+            cache.dir().display()
+        );
+    }
 
     // provenance database: where each disc/track's artifacts are recorded
     let db_path = db::Db::default_path();
@@ -126,10 +168,12 @@ async fn serve_mode(opts: Options, rc_path: PathBuf) -> Result<()> {
         db::Db::open(&db_path)
             .map_err(|e| anyhow::anyhow!("provenance db {}: {e}", db_path.display()))?,
     );
-    println!(
-        "db:      {} — artifact provenance (per disc/track)",
-        db_path.display()
-    );
+    if !quiet {
+        println!(
+            "db:      {} — artifact provenance (per disc/track)",
+            db_path.display()
+        );
+    }
 
     let session = Arc::new(SessionManager::new(opts.clone(), rc_path, database));
     let addr = web::parse_serve_addr(opts.serve.as_deref().unwrap())?;
@@ -158,7 +202,7 @@ async fn serve_mode(opts: Options, rc_path: PathBuf) -> Result<()> {
 /// Terminal mode: a single rip with a live terminal UI (backend chosen by the
 /// `terminal` option: auto/curses/dumb). Resolves the TOC, queries metadata,
 /// finalizes the workdir, then runs the rip pipeline.
-async fn terminal_mode(opts: Options) -> Result<()> {
+async fn terminal_mode(opts: Options, quiet: bool) -> Result<()> {
     // resolve the TOC: from a cdrdao file, or (device mode) by querying the drive
     let toc = match &opts.from_tocfile {
         Some(path) => toc::parse_cdrdao_toc(path)?,
@@ -253,26 +297,29 @@ async fn terminal_mode(opts: Options) -> Result<()> {
     };
 
     // state where the output goes and which settings influence it
-    println!(
-        "workdir: {}{}",
-        out_dir.display(),
-        if wd.created { " (created)" } else { "" }
-    );
-    println!(
-        "output:  {} root; album dir via dir_template \"{}\"; artifacts_with_tracks={} — {}",
-        opts.workdir.display(),
-        opts.dir_template,
-        opts.artifacts_with_tracks,
-        if opts.artifacts_with_tracks {
-            "progress/toc/metadata + art jpgs alongside the tracks"
-        } else {
-            "progress/toc at the root, tracks in dir_template subdirs; metadata + art cache-only"
-        }
-    );
-    println!(
-        "cache:   {} — metadata + album art (no re-download after restart)",
-        cache.dir().display()
-    );
+    // (--quiet suppresses the informational announcements; the work is unaffected)
+    if !quiet {
+        println!(
+            "workdir: {}{}",
+            out_dir.display(),
+            if wd.created { " (created)" } else { "" }
+        );
+        println!(
+            "output:  {} root; album dir via dir_template \"{}\"; artifacts_with_tracks={} — {}",
+            opts.workdir.display(),
+            opts.dir_template,
+            opts.artifacts_with_tracks,
+            if opts.artifacts_with_tracks {
+                "progress/toc/metadata + art jpgs alongside the tracks"
+            } else {
+                "progress/toc at the root, tracks in dir_template subdirs; metadata + art cache-only"
+            }
+        );
+        println!(
+            "cache:   {} — metadata + album art (no re-download after restart)",
+            cache.dir().display()
+        );
+    }
 
     // shared cover-art state: the pipeline embeds it into tracks and the web
     // UI serves it at GET /cover; a runtime art refresh updates it in place
@@ -283,10 +330,12 @@ async fn terminal_mode(opts: Options) -> Result<()> {
         db::Db::open(&db_path)
             .map_err(|e| anyhow::anyhow!("provenance db {}: {e}", db_path.display()))?,
     );
-    println!(
-        "db:      {} — artifact provenance (per disc/track)",
-        db_path.display()
-    );
+    if !quiet {
+        println!(
+            "db:      {} — artifact provenance (per disc/track)",
+            db_path.display()
+        );
+    }
     // provenance: record the release (a library entry) — mirrors the serve
     // mode's run_rip; `dir` is the album dir relative to the workdir root (so
     // the library is movable), the metadata fields NULL until resolved.
