@@ -24,6 +24,10 @@
 //!   workdir — two instances with *different* workdirs could still target
 //!   the same device. The drive lock name still identifies the device for
 //!   tooling and for a future shared-location lock.
+//! - The per-device gap is covered separately: [`FileLock::lock_blocking`]
+//!   on the device node itself, held for a read's duration in
+//!   [`crate::pipeline::read_track_to_wav`] — advisory, per-fd, and
+//!   device-scoped regardless of workdir.
 
 use std::path::{Path, PathBuf};
 
@@ -43,6 +47,33 @@ pub struct FileLock {
 }
 
 impl FileLock {
+    /// Acquire an exclusive lock on an *existing* file, blocking until it
+    /// is free (small-sleep retry). Used for the device node itself: the
+    /// lock then covers the read's lifetime and excludes any other holder
+    /// of that device — including another workdir, which the workdir-rooted
+    /// namespace/drive locks cannot. `Err` on IO failure (e.g. device gone).
+    pub fn lock_blocking(path: &Path) -> std::io::Result<FileLock> {
+        use std::os::unix::io::AsRawFd;
+        let file = std::fs::OpenOptions::new().read(true).open(path)?;
+        loop {
+            // SAFETY: `file` is a valid open fd; flock(2) LOCK_EX|LOCK_NB
+            // takes the exclusive advisory lock for this open file
+            // description (released on drop/close).
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                return Ok(FileLock {
+                    path: path.to_path_buf(),
+                    file,
+                });
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EAGAIN) {
+                return Err(err);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
     /// Try to acquire an exclusive, non-blocking lock on `path` (creating
     /// the file if needed, without truncating it). Returns `Ok(None)` on
     /// contention (another holder — not an error); `Err` on IO failures
@@ -183,5 +214,20 @@ mod tests {
             e.starts_with(".jack-device-") && e.ends_with(".lock"),
             "{e}"
         );
+    }
+
+    #[test]
+    fn lock_blocking_serializes_holders() {
+        // the device-node lock: a second holder contends until the first
+        // drops (same process, distinct fds — flock is per open file
+        // description)
+        let dir = crate::fsafety::test_temp_dir("lock-blocking");
+        let path = dir.join("devnode");
+        std::fs::write(&path, b"x").unwrap();
+        let held = FileLock::lock_blocking(&path).unwrap();
+        assert!(FileLock::try_lock(&path).unwrap().is_none());
+        drop(held);
+        assert!(FileLock::try_lock(&path).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

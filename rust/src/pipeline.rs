@@ -608,6 +608,20 @@ pub fn read_track_to_wav(
     // access so two readers never fight over the drive
     static DEVICE_GATE: Mutex<()> = Mutex::new(());
     let _gate = DEVICE_GATE.lock().unwrap_or_else(|e| e.into_inner());
+    // interprocess + per-device: flock the device node itself (advisory),
+    // held for the read's duration — the start-time drive lock can be
+    // released while an aborted reader still seeks, and workdir-rooted
+    // locks cannot exclude another workdir targeting the same device.
+    // Best-effort: a missing/unopenable device warns and proceeds under
+    // the in-process gate alone.
+    let dev_flock = match crate::lock::FileLock::lock_blocking(&device_path) {
+        Ok(l) => Some(l),
+        Err(e) => {
+            eprintln!(" *warning* device flock '{}': {e}", device_path.display());
+            None
+        }
+    };
+    let _dev_flock = dev_flock;
     // live progress: the per-sector loop index in read_track (the C callback
     // is atom-based, not per-sector); record the sector fraction for the
     // periodic snapshot overlay
