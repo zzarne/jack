@@ -1287,7 +1287,7 @@ button { background: #1d4d8f; color: #fff; border: 0; padding: .4rem .8rem;
          font: inherit; cursor: pointer; border-radius: .3rem; }
 button:disabled { background: #333; color: #888; cursor: default; }
 #settings-status { margin-left: .6rem; }
-#settings-disclosure summary { font-size: 1rem; font-weight: 600; color: #9cf; cursor: pointer; margin: 2rem 0 1rem; }
+#settings-disclosure summary { font-size: 1rem; font-weight: 600; color: #9cf; cursor: pointer; margin: 2rem 0 1rem; user-select: none; }
 /* targets checklist: wav + encoder rows, uninstalled disabled + hinted */
 .targets-wide { display: flex; flex-direction: column; gap: .25rem; }
 .targets-label { color: #8b949e; font-size: .85rem; }
@@ -2924,6 +2924,8 @@ mod tests {
         assert!(PAGE.contains("<th title=\"select\"></th>"));
         assert!(PAGE.contains("cb.type = 'checkbox'"));
         assert!(PAGE.contains("cb.checked = t.selected"));
+        // the settings collapser is click-to-toggle, not text to select
+        assert!(PAGE.contains("user-select: none"));
         // live DAE progress bar (sector fraction + % beside the badge)
         assert!(PAGE.contains("track-progress-fill"));
         assert!(PAGE.contains("typeof t.progress === 'number'"));
