@@ -543,15 +543,46 @@ pub fn wav_from_pcm(pcm: &[u8]) -> Vec<u8> {
 /// Recorded from the paranoia read callback ([`read_track_to_wav`]) and
 /// overlaid onto snapshots by the periodic progress emitter in [`Pipeline::run`]
 /// while a track is reading.
-pub type ProgressMap = std::collections::HashMap<u32, (usize, usize, Vec<(&'static str, usize)>)>;
+pub type ProgressMap = std::collections::HashMap<u32, (usize, usize)>;
+
+/// Correction-timeline bucket width in sectors (1 s of CDDA audio).
+pub const CORR_BUCKET_SECTORS: u64 = 75;
+
+/// Binned correction timeline: `(bucket, [(label, count), …])`, sorted by
+/// bucket then label. The positional counterpart of the label histogram:
+/// x = track-relative sector (`bucket * 75`), so the UI can show *where*
+/// along the track paranoia corrected, not just how much.
+pub type CorrBuckets = Vec<(u64, Vec<(&'static str, usize)>)>;
+
+/// Raw callback events `(track-relative bucket, label)` → [`CorrBuckets`].
+fn bucketize(events: &[(u64, &'static str)]) -> CorrBuckets {
+    let mut m: std::collections::BTreeMap<u64, std::collections::BTreeMap<&'static str, usize>> =
+        std::collections::BTreeMap::new();
+    for &(b, l) in events {
+        *m.entry(b).or_default().entry(l).or_default() += 1;
+    }
+    m.into_iter()
+        .map(|(b, labels)| (b, labels.into_iter().collect()))
+        .collect()
+}
+
+/// Flat label histogram over all buckets (the share strip + summaries).
+fn flat_counts(buckets: &CorrBuckets) -> Vec<(&'static str, usize)> {
+    let mut m: std::collections::BTreeMap<&'static str, usize> = std::collections::BTreeMap::new();
+    for (_, labels) in buckets {
+        for &(l, c) in labels {
+            *m.entry(l).or_default() += c;
+        }
+    }
+    m.into_iter().collect()
+}
 
 /// Format paranoia correction counts ("read"/"verify" excluded — the fixup
 /// events *are* the corrected reads) as `label=count, …`, sorted by label.
 /// Empty input → empty string (nothing corrected).
-fn fmt_corrections(counts: &[(&str, usize)]) -> String {
-    let mut v: Vec<(&str, usize)> = counts
-        .iter()
-        .copied()
+fn fmt_corrections(buckets: &CorrBuckets) -> String {
+    let mut v: Vec<(&str, usize)> = flat_counts(buckets)
+        .into_iter()
         .filter(|(l, _)| !matches!(*l, "read" | "verify"))
         .collect();
     v.sort_unstable_by_key(|(l, _)| *l);
@@ -559,6 +590,28 @@ fn fmt_corrections(counts: &[(&str, usize)]) -> String {
         .map(|(l, c)| format!("{l}={c}"))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// Sector range (start, end) of the buckets carrying `worst`, clamped to
+/// `total` — the progress line's worst region.
+fn worst_region(buckets: &CorrBuckets, worst: &str, total: u64) -> Option<(u64, u64)> {
+    let bs: Vec<u64> = buckets
+        .iter()
+        .filter(|(_, labels)| labels.iter().any(|(l, _)| *l == worst))
+        .map(|&(b, _)| b)
+        .collect();
+    let first = *bs.iter().min()?;
+    let last = *bs.iter().max()?;
+    Some((
+        first * CORR_BUCKET_SECTORS,
+        ((last + 1) * CORR_BUCKET_SECTORS).min(total),
+    ))
+}
+
+/// CDDA sector → `MM:SS` (75 sectors per second).
+fn mmss(sector: u64) -> String {
+    let s = sector / CORR_BUCKET_SECTORS;
+    format!("{:02}:{:02}", s / 60, s % 60)
 }
 
 pub fn read_device_track_to_wav(
@@ -569,6 +622,7 @@ pub fn read_device_track_to_wav(
     track: u32,
     abort_flag: &Arc<AtomicBool>,
     paranoia_mode: crate::cdda::ParanoiaMode,
+    corr: &Arc<Mutex<Vec<(u64, &'static str)>>>,
 ) -> Result<u64, PipelineError> {
     let device_str = device.to_string_lossy();
     let mut drive = CddaDrive::identify(&device_str, false).map_err(|e| PipelineError::Cdda {
@@ -587,6 +641,7 @@ pub fn read_device_track_to_wav(
         track,
         abort_flag,
         paranoia_mode,
+        corr,
     )
 }
 
@@ -604,6 +659,7 @@ pub fn read_track_to_wav(
     track: u32,
     abort_flag: &Arc<AtomicBool>,
     paranoia_mode: crate::cdda::ParanoiaMode,
+    corr: &Arc<Mutex<Vec<(u64, &'static str)>>>,
 ) -> Result<u64, PipelineError> {
     use crate::cdda::CddaParanoia;
 
@@ -642,25 +698,29 @@ pub fn read_track_to_wav(
     // is atom-based, not per-sector); record the sector fraction for the
     // periodic snapshot overlay
     let prog_cb = prog.clone();
-    // correction histogram (same thread as the callbacks; RefCell is enough)
-    let hist = std::cell::RefCell::new(Vec::<(&'static str, usize)>::new());
+    // correction timeline: the C callback is event-driven (one call per
+    // status event) and carries the event's sector — the only record of what
+    // the disc forced paranoia to correct *and where*. Bucketed at 1 s,
+    // track-relative (the read seeks to `region_start`). Cleared per track.
+    corr.lock().unwrap().clear();
+    let corr_cb = corr.clone();
     let samples = paranoia
         .read_track(
             entry.region_start() as i64,
             entry.region_length() as i64,
-            &mut |ev| {
-                // correction histogram: the C callback is event-driven (one
-                // call per status event), so this is the only record of what
-                // the disc forced paranoia to correct
-                let mut h = hist.borrow_mut();
-                match h.iter_mut().find(|(l, _)| *l == ev.label()) {
-                    Some(e) => e.1 += 1,
-                    None => h.push((ev.label(), 1)),
-                }
+            &mut |ev, pos| {
+                // libparanoia reports event positions in samples (sector ×
+                // CD_FRAMEWORDS), including its own lookbehind before the
+                // region: convert to track-relative sectors, then bucket
+                let sec = (pos as u64) / crate::cdda_sys::CD_FRAMEWORDS as u64;
+                let rel = sec.saturating_sub(entry.region_start());
+                corr_cb
+                    .lock()
+                    .unwrap()
+                    .push((rel / CORR_BUCKET_SECTORS, ev.label()));
             },
             &mut |done, total| {
-                let counts = hist.borrow().clone();
-                prog_cb.lock().unwrap().insert(track, (done, total, counts));
+                prog_cb.lock().unwrap().insert(track, (done, total));
                 // an abort stops the device read mid-track instead of
                 // waiting it out (the read runs in spawn_blocking, where the
                 // watch race cannot cancel it)
@@ -721,6 +781,15 @@ pub struct TrackStatus {
     /// strip's data (read included: the plain-read base). Same lifecycle as
     /// `corrections`; the library aggregates the persisted rows instead.
     pub correction_counts: Option<Vec<(&'static str, usize)>>,
+    /// Binned correction timeline (`[[bucket, [[label, count], …]], …]`):
+    /// where along the track each class happened (bucket × 75 sectors, the
+    /// read's own callback positions). Same lifecycle as `correction_counts`;
+    /// the live strip and the post-rip modal render it.
+    pub correction_timeline: Option<CorrBuckets>,
+    /// Worst correction class for this track's read (severity order,
+    /// [`crate::cdda::SEVERITY`]) — colors the track's circle. `None` when
+    /// nothing was recorded.
+    pub worst: Option<&'static str>,
     /// The most recent stage failure reason for this track (e.g. "encoder
     /// failed for track 1: exit status: 127"), so the UI can show *why* it
     /// failed, not just that it did. `None` while no stage has failed.
@@ -781,6 +850,8 @@ pub fn build_track_statuses(
                 progress: None,
                 corrections: None,
                 correction_counts: None,
+                correction_timeline: None,
+                worst: None,
                 selected: item.is_some(),
                 error: None,
                 path: None,
@@ -1296,9 +1367,13 @@ impl<'a> Pipeline<'a> {
         // shared snapshot while a track is reading (stage-transition emits
         // carry no progress). Stops when the run returns.
         let prog = Arc::new(Mutex::new(ProgressMap::new()));
+        // live correction timeline: (bucket, label) events recorded by the
+        // read callback, overlaid onto snapshots like `prog`
+        let corr = Arc::new(Mutex::new(Vec::<(u64, &'static str)>::new()));
         let progress_stop = Arc::new(AtomicBool::new(false));
         {
             let prog = prog.clone();
+            let corr = corr.clone();
             let shared = shared.clone();
             let status_tx = self.status_tx.clone();
             let stop = progress_stop.clone();
@@ -1314,18 +1389,26 @@ impl<'a> Pipeline<'a> {
                             continue;
                         }
                         let m = prog.lock().unwrap();
+                        let buckets = bucketize(&corr.lock().unwrap().clone());
+                        let flat = flat_counts(&buckets);
                         for t in s.tracks.iter_mut() {
                             if t.dae == DaeStatus::Reading {
-                                if let Some(&(r, tot, ref c)) = m.get(&t.number) {
+                                if let Some(&(r, tot)) = m.get(&t.number) {
                                     t.progress = (tot > 0).then_some(r as f64 / tot as f64);
-                                    // live correction counts while reading;
-                                    // never cleared, so the note stays after
-                                    // the track finishes
-                                    let s = fmt_corrections(c);
-                                    if !s.is_empty() {
-                                        t.corrections = Some(s);
-                                    }
-                                    t.correction_counts = Some(c.clone());
+                                }
+                                // live correction timeline while reading;
+                                // never cleared, so the strip and note stay
+                                // after the track finishes
+                                let s = fmt_corrections(&buckets);
+                                if !s.is_empty() {
+                                    t.corrections = Some(s);
+                                }
+                                t.correction_counts = Some(flat.clone());
+                                if !buckets.is_empty() {
+                                    t.correction_timeline = Some(buckets.clone());
+                                    t.worst = crate::cdda::worst_label(
+                                        buckets.iter().flat_map(|(_, l)| l.iter().map(|(x, _)| *x)),
+                                    );
                                 }
                             }
                         }
@@ -1433,6 +1516,7 @@ impl<'a> Pipeline<'a> {
             let status_tx = self.status_tx.clone();
             let shared = shared.clone();
             let prog = prog.clone();
+            let corr = corr.clone();
             let abort_flag = abort.flag();
             let art_shared = self.art_shared.clone();
             let source_path = source_path.clone();
@@ -1540,6 +1624,7 @@ impl<'a> Pipeline<'a> {
                                     &opts,
                                     &workdir,
                                     &prog,
+                                    &corr,
                                     &abort_flag,
                                 )
                                 .await
@@ -1552,23 +1637,28 @@ impl<'a> Pipeline<'a> {
                             report.dae = DaeStatus::Done;
                             let _ = progress::append(&progress_path, &ev(What::DaE, "done"));
                             // persist + display the paranoia corrections this
-                            // read needed: a progress line (the durable record)
-                            // and the live snapshot track field (the UI note,
-                            // kept sticky after the track finishes)
-                            let counts = prog
-                                .lock()
-                                .unwrap()
-                                .get(&item.number)
-                                .map(|x| x.2.clone());
-                            if let Some(c) = counts.filter(|c| !c.is_empty()) {
-                                // durable record: the full histogram (read
-                                // included — the green base of the strip),
+                            // read needed: a progress line (the durable record,
+                            // share summary + worst region), the persisted
+                            // timeline (library + post-rip modal) and the live
+                            // snapshot track fields (sticky after the track
+                            // finishes)
+                            let buckets = bucketize(&corr.lock().unwrap().clone());
+                            if !buckets.is_empty() {
+                                let flat = flat_counts(&buckets);
+                                // durable record: the histogram (read included
+                                // — the green base) + the positional timeline,
                                 // queryable by the library view
                                 if let Some(db) = db.as_ref() {
-                                    if let Ok(j) = serde_json::to_string(&c) {
-                                        let _ = db.set_corrections(&disc_id, item.number, &j);
+                                    if let (Ok(cj), Ok(tj)) = (
+                                        serde_json::to_string(&flat),
+                                        serde_json::to_string(&buckets),
+                                    ) {
+                                        let _ =
+                                            db.set_corrections(&disc_id, item.number, &cj, &tj);
                                     }
                                 }
+                                let worst =
+                                    crate::cdda::worst_label(flat.iter().map(|(l, _)| *l));
                                 // live/snapshot strips (rip view + library)
                                 let mut sh = shared.lock().unwrap();
                                 if let Some(t) = sh
@@ -1576,15 +1666,27 @@ impl<'a> Pipeline<'a> {
                                     .iter_mut()
                                     .find(|t| t.number == item.number)
                                 {
-                                    t.corrections = Some(fmt_corrections(&c));
-                                    t.correction_counts = Some(c.clone());
+                                    t.corrections = Some(fmt_corrections(&buckets));
+                                    t.correction_counts = Some(flat.clone());
+                                    t.correction_timeline = Some(buckets.clone());
+                                    t.worst = worst;
                                 }
                                 drop(sh);
-                                let s = fmt_corrections(&c);
+                                let s = fmt_corrections(&buckets);
                                 if !s.is_empty() {
+                                    let mut line = format!("corrections: {s}");
+                                    let region = worst
+                                        .and_then(|w| worst_region(&buckets, w, entry.region_length()));
+                                    if let (Some(w), Some((a, b))) = (worst, region) {
+                                        line += &format!(
+                                            " | worst {w} @ sector {a}–{b} ({}–{})",
+                                            mmss(a),
+                                            mmss(b)
+                                        );
+                                    }
                                     let _ = progress::append(
                                         &progress_path,
-                                        &ev(What::DaE, &format!("corrections: {s}")),
+                                        &ev(What::DaE, &line),
                                     );
                                 }
                             }
@@ -2094,6 +2196,7 @@ async fn do_dae(
     opts: &Options,
     workdir: &Path,
     prog: &Arc<Mutex<ProgressMap>>,
+    corr: &Arc<Mutex<Vec<(u64, &'static str)>>>,
     abort_flag: &Arc<AtomicBool>,
 ) -> Result<(), PipelineError> {
     // only the lib backend reports live read progress (the per-sector read
@@ -2121,6 +2224,7 @@ async fn do_dae(
                     let entry = entry.clone();
                     let tw = temp_wav.clone();
                     let prog_cb = prog.clone();
+                    let corr_cb = corr.clone();
                     let track_no = item.number;
                     let abort_cb = abort_flag.clone();
                     let paranoia_mode = match opts.paranoia {
@@ -2136,6 +2240,7 @@ async fn do_dae(
                             track_no,
                             &abort_cb,
                             paranoia_mode,
+                            &corr_cb,
                         )
                     })
                     .await
@@ -2753,9 +2858,37 @@ mod tests {
     fn fmt_corrections_filters_and_sorts() {
         // read/verify are the plain passes; the fixup events are the
         // corrected reads
-        let c = vec![("verify", 3), ("read", 9), ("scratch", 1), ("repair", 2)];
-        assert_eq!(fmt_corrections(&c), "repair=2, scratch=1");
-        assert_eq!(fmt_corrections(&[("read", 5)]), "");
+        let b: CorrBuckets = vec![
+            (1, vec![("read", 9), ("verify", 3)]),
+            (2, vec![("scratch", 1), ("repair", 2)]),
+        ];
+        assert_eq!(fmt_corrections(&b), "repair=2, scratch=1");
+        let clean: CorrBuckets = vec![(0, vec![("read", 5)])];
+        assert_eq!(fmt_corrections(&clean), "");
+    }
+
+    #[test]
+    fn bucketize_worst_region_and_time() {
+        let events = vec![
+            (4u64, "overlap"),
+            (4u64, "overlap"),
+            (7u64, "read"),
+            (100u64, "scratch"),
+        ];
+        let b = bucketize(&events);
+        assert_eq!(b[0], (4, vec![("overlap", 2)]));
+        assert_eq!(
+            flat_counts(&b),
+            vec![("overlap", 2), ("read", 1), ("scratch", 1)]
+        );
+        // scratch (rank 4) outranks overlap (rank 5) in SEVERITY
+        assert_eq!(
+            crate::cdda::worst_label(flat_counts(&b).iter().map(|(l, _)| *l)),
+            Some("scratch")
+        );
+        assert_eq!(worst_region(&b, "overlap", 10_000), Some((300, 375)));
+        assert_eq!(mmss(300), "00:04");
+        assert_eq!(mmss(3_600), "00:48");
     }
 
     #[test]
@@ -3009,6 +3142,7 @@ mod tests {
         let mut drive = crate::cdda::CddaDrive::identify_test(&device.to_string_lossy()).unwrap();
         drive.open().unwrap();
         let prog = Arc::new(Mutex::new(ProgressMap::new()));
+        let corr = Arc::new(Mutex::new(Vec::<(u64, &'static str)>::new()));
         let written = read_track_to_wav(
             &mut drive,
             &entry,
@@ -3017,15 +3151,25 @@ mod tests {
             1,
             &Arc::new(AtomicBool::new(false)),
             crate::cdda::ParanoiaMode::FULL,
+            &corr,
         )
         .unwrap();
         // the read callback recorded live progress (all sectors read) and
-        // the correction histogram (read events at minimum)
-        let (reads, total, counts) = prog.lock().unwrap().get(&1).expect("recorded").clone();
+        // the correction timeline (read events at minimum, bucketed)
+        let (reads, total) = *prog.lock().unwrap().get(&1).expect("recorded");
         assert!(reads > 0 && reads <= total, "progress {reads}/{total}");
+        let events = corr.lock().unwrap().clone();
         assert!(
-            counts.iter().any(|(l, _)| *l == "read"),
-            "histogram has read"
+            events.iter().any(|(_, l)| *l == "read"),
+            "timeline has read"
+        );
+        // buckets are track-relative: an absolute-pos read would push the
+        // tail of the region (start 100 + 115 blocks) into bucket 2+
+        assert!(
+            events
+                .iter()
+                .all(|&(b, _)| b < region_blocks / CORR_BUCKET_SECTORS + 1),
+            "buckets stay track-relative"
         );
         assert_eq!(written, region_blocks * 2352);
         let data = std::fs::read(&wav).unwrap();
@@ -3083,7 +3227,7 @@ mod tests {
             .read_track(
                 entry.region_start() as i64,
                 entry.region_length() as i64,
-                &mut |_| {},
+                &mut |_, _| {},
                 &mut |done, _total| {
                     last = done;
                     done < 50
@@ -4171,6 +4315,7 @@ mod tests {
             &Options::default(),
             &dir,
             &Arc::new(Mutex::new(ProgressMap::new())),
+            &Arc::new(Mutex::new(Vec::<(u64, &'static str)>::new())),
             &Arc::new(AtomicBool::new(false)),
         )
         .await

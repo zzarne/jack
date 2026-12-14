@@ -31,8 +31,9 @@
 //!     .read_track(
 //!         0,
 //!         17540,
-//!         &mut |ev| {
-//!             // ev is a ParanoiaEvent: Read / Verify / Skip / Scratch / ...
+//!         &mut |ev, pos| {
+//!             // ev is a ParanoiaEvent: Read / Verify / Skip / Scratch / ...;
+//!             // pos is the event's position in samples (sector × 1176)
 //!         },
 //!         &mut |done, total| {
 //!             // per-sector progress: done/total; return false to stop early
@@ -277,6 +278,36 @@ impl ParanoiaEvent {
     }
 }
 
+/// Severity order, worst first: the worst class present in a read colors its
+/// circle (track + album level) and heads the progress line's worst region.
+/// Labels outside the list (unmapped callback codes) rank worst.
+pub const SEVERITY: &[&str] = &[
+    "transport error",
+    "skip",
+    "cache error",
+    "scratch repair",
+    "scratch",
+    "overlap",
+    "correction",
+    "jitter",
+    "dropped",
+    "duped",
+    "drift",
+    "backoff",
+    "verify",
+    "read",
+];
+
+/// Severity rank of a label (0 = worst; unmapped labels rank worst).
+pub fn severity_rank(label: &str) -> usize {
+    SEVERITY.iter().position(|&l| l == label).unwrap_or(0)
+}
+
+/// The worst label among `labels` by [`SEVERITY`]; `None` when empty.
+pub fn worst_label<'a>(labels: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    labels.min_by_key(|l| severity_rank(l))
+}
+
 // ---------------------------------------------------------------------------
 // callback plumbing: the C callback has no user-data pointer, so we stash the
 // Rust closure in a thread-local for the synchronous duration of a read.
@@ -307,9 +338,9 @@ thread_local! {
 /// across threads. `Clone`/`Copy` are safe (the sole field is a raw pointer,
 /// which is `Copy` regardless of the pointee).
 #[derive(Clone, Copy)]
-struct ErasedCallback(*mut (dyn FnMut(ParanoiaEvent) + 'static));
+struct ErasedCallback(*mut (dyn FnMut(ParanoiaEvent, c_long) + 'static));
 
-extern "C" fn trampoline(_pos: c_long, code: c_int) {
+extern "C" fn trampoline(pos: c_long, code: c_int) {
     let event = ParanoiaEvent::from_code(code);
     // Copy the callback out and release the slot borrow BEFORE invoking, so a
     // re-entrant callback (one that starts another read) cannot conflict with
@@ -323,7 +354,7 @@ extern "C" fn trampoline(_pos: c_long, code: c_int) {
             // of the synchronous read that invoked this callback (same
             // thread); the borrow was released above, so the callback may
             // re-enter without aliasing the slot.
-            unsafe { (*ptr)(event) };
+            unsafe { (*ptr)(event, pos) };
         }));
         if let Err(payload) = result {
             CALLBACK_PANIC.with(|slot| *slot.borrow_mut() = Some(payload));
@@ -345,7 +376,10 @@ impl Drop for CallbackGuard {
 /// Install `callback` in the thread-local slot, run `read`, then restore the
 /// slot (RAII: even if `read` panics). A callback panic caught by the
 /// trampoline is re-raised here, after the C call completes.
-fn with_callback<R>(callback: &mut dyn FnMut(ParanoiaEvent), read: impl FnOnce() -> R) -> R {
+fn with_callback<R>(
+    callback: &mut dyn FnMut(ParanoiaEvent, c_long),
+    read: impl FnOnce() -> R,
+) -> R {
     // SAFETY: erasing the closure's lifetime is sound because the slot is
     // restored before `with_callback` returns (the guard drops at scope end,
     // also during unwinding), and the trampoline only runs during the
@@ -671,7 +705,10 @@ impl CddaParanoia {
 
     /// Read a single CDDA sector with error correction; returns 1176 `i16`
     /// samples (one 2352-byte frame). `callback` receives each status event.
-    pub fn read(&mut self, callback: &mut dyn FnMut(ParanoiaEvent)) -> Result<Vec<i16>, CddaError> {
+    pub fn read(
+        &mut self,
+        callback: &mut dyn FnMut(ParanoiaEvent, c_long),
+    ) -> Result<Vec<i16>, CddaError> {
         with_callback(callback, || {
             // SAFETY: inner is valid; the callback is stashed in the
             // thread-local for the synchronous duration of this call.
@@ -683,7 +720,7 @@ impl CddaParanoia {
     /// Like [`read`](Self::read), but caps skip retries at `max_retries`.
     pub fn read_limited(
         &mut self,
-        callback: &mut dyn FnMut(ParanoiaEvent),
+        callback: &mut dyn FnMut(ParanoiaEvent, c_long),
         max_retries: i32,
     ) -> Result<Vec<i16>, CddaError> {
         with_callback(callback, || {
@@ -706,7 +743,7 @@ impl CddaParanoia {
         &mut self,
         start_sector: i64,
         nsectors: i64,
-        callback: &mut dyn FnMut(ParanoiaEvent),
+        callback: &mut dyn FnMut(ParanoiaEvent, c_long),
         on_progress: &mut dyn FnMut(usize, usize) -> bool,
     ) -> Result<Vec<i16>, CddaError> {
         self.seek(start_sector, SeekMode::Set);
@@ -792,6 +829,20 @@ mod tests {
     }
 
     #[test]
+    fn severity_order_worst_first() {
+        assert!(severity_rank("skip") < severity_rank("scratch"));
+        assert!(severity_rank("scratch") < severity_rank("overlap"));
+        assert!(severity_rank("overlap") < severity_rank("read"));
+        // unmapped labels rank worst (an unknown code is suspicious)
+        assert!(severity_rank("weird") < severity_rank("skip"));
+        assert_eq!(
+            worst_label(["overlap", "scratch", "read"].into_iter()),
+            Some("scratch")
+        );
+        assert_eq!(worst_label(std::iter::empty()), None);
+    }
+
+    #[test]
     fn paranoia_mode_bitops() {
         let m = ParanoiaMode::VERIFY | ParanoiaMode::SCRATCH;
         assert!(m.contains(ParanoiaMode::VERIFY));
@@ -851,7 +902,9 @@ mod tests {
         // a read that panics must not leave a stale callback installed (the
         // RAII guard restores the slot during unwinding).
         let result = std::panic::catch_unwind(|| {
-            with_callback(&mut |_e: ParanoiaEvent| {}, || panic!("read blew up"));
+            with_callback(&mut |_e: ParanoiaEvent, _pos: c_long| {}, || {
+                panic!("read blew up")
+            });
         });
         assert!(result.is_err(), "the read panic propagates out");
         assert!(callback_slot_empty(), "slot restored after the panic");
@@ -862,10 +915,13 @@ mod tests {
         // a panicking callback is caught in the trampoline (never unwinds
         // across the C ABI) and re-raised after the C call completes.
         let result = std::panic::catch_unwind(|| {
-            with_callback(&mut |_e: ParanoiaEvent| panic!("callback blew up"), || {
-                // simulate the C read invoking the trampoline
-                trampoline(0, sys::PARANOIA_CB_READ as c_int);
-            });
+            with_callback(
+                &mut |_e: ParanoiaEvent, _pos: c_long| panic!("callback blew up"),
+                || {
+                    // simulate the C read invoking the trampoline
+                    trampoline(0, sys::PARANOIA_CB_READ as c_int);
+                },
+            );
         });
         assert!(
             result.is_err(),
@@ -881,21 +937,31 @@ mod tests {
         // on completion — no RefCell borrow conflict (the trampoline releases
         // the borrow before invoking).
         let mut outer = Vec::new();
+        let mut outer_pos = Vec::new();
         let mut inner = Vec::new();
         with_callback(
-            &mut |e: ParanoiaEvent| {
+            &mut |e: ParanoiaEvent, pos: c_long| {
                 outer.push(e);
+                outer_pos.push(pos);
                 // nested read from within the callback
-                with_callback(&mut |e2: ParanoiaEvent| inner.push(e2), || {
-                    trampoline(0, sys::PARANOIA_CB_READ as c_int);
-                    42u8
-                });
+                with_callback(
+                    &mut |e2: ParanoiaEvent, _pos2: c_long| inner.push(e2),
+                    || {
+                        trampoline(0, sys::PARANOIA_CB_READ as c_int);
+                        42u8
+                    },
+                );
             },
             || {
-                trampoline(0, sys::PARANOIA_CB_VERIFY as c_int);
+                trampoline(7, sys::PARANOIA_CB_VERIFY as c_int);
             },
         );
         assert_eq!(outer, vec![ParanoiaEvent::Verify]);
+        assert_eq!(
+            outer_pos,
+            vec![7],
+            "the trampoline passes the event position"
+        );
         assert_eq!(inner, vec![ParanoiaEvent::Read]);
         assert!(callback_slot_empty(), "slot cleared after the outer read");
     }

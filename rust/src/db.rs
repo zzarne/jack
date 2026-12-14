@@ -84,6 +84,19 @@ pub struct ReleaseRow {
     pub last_changed: String,
 }
 
+/// A stored track-correction row: the durable histogram + positional
+/// timeline (JSON) of one track's read, plus when it was written (the
+/// staleness marker for the library modal — a row older than the disc's
+/// newest artifact means that rip left the track alone).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CorrRow {
+    pub disc_id: String,
+    pub track: i64,
+    pub counts: String,
+    pub timeline: Option<String>,
+    pub last_changed: Option<String>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
     #[error("database error at {path}: {source}")]
@@ -194,10 +207,32 @@ impl Db {
                  disc_id      TEXT NOT NULL,
                  track_number INTEGER NOT NULL,
                  counts       TEXT NOT NULL,
+                 timeline     TEXT,
+                 last_changed TEXT,
                  PRIMARY KEY (disc_id, track_number)
              );",
         )
         .map_err(|e| self.sqlite_err(e))?;
+        // migration for dbs created before the timeline columns: add them
+        // when missing (idempotent; CREATE TABLE IF NOT EXISTS covers fresh
+        // dbs)
+        for col in ["timeline", "last_changed"] {
+            let present: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('track_corrections')
+                     WHERE name = ?1",
+                    params![col],
+                    |r| r.get(0),
+                )
+                .map_err(|e| self.sqlite_err(e))?;
+            if present == 0 {
+                conn.execute(
+                    &format!("ALTER TABLE track_corrections ADD COLUMN {col} TEXT"),
+                    [],
+                )
+                .map_err(|e| self.sqlite_err(e))?;
+            }
+        }
         Ok(())
     }
 
@@ -439,31 +474,44 @@ impl Db {
     /// Upsert a track's paranoia correction histogram (JSON `[[label,
     /// count], …]`) — the durable record behind the library correction
     /// strips.
-    pub fn set_corrections(&self, disc_id: &str, track: u32, counts: &str) -> Result<(), DbError> {
+    pub fn set_corrections(
+        &self,
+        disc_id: &str,
+        track: u32,
+        counts: &str,
+        timeline: &str,
+    ) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO track_corrections (disc_id, track_number, counts)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(disc_id, track_number) DO UPDATE SET counts = ?3",
-            (disc_id, track as i64, counts),
+            "INSERT INTO track_corrections
+                 (disc_id, track_number, counts, timeline, last_changed)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(disc_id, track_number) DO UPDATE SET
+                 counts = ?3, timeline = ?4, last_changed = ?5",
+            (disc_id, track as i64, counts, timeline, Db::now_rfc3339()),
         )
         .map_err(|e| self.sqlite_err(e))?;
         Ok(())
     }
 
-    /// All correction rows as `(disc_id, track_number, counts_json)`.
-    pub fn all_corrections(&self) -> Result<Vec<(String, i64, String)>, DbError> {
+    /// All correction rows (durable histogram + positional timeline).
+    pub fn all_corrections(&self) -> Result<Vec<CorrRow>, DbError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
-            .prepare("SELECT disc_id, track_number, counts FROM track_corrections")
+            .prepare(
+                "SELECT disc_id, track_number, counts, timeline, last_changed
+                 FROM track_corrections",
+            )
             .map_err(|e| self.sqlite_err(e))?;
         let rows = stmt
             .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
+                Ok(CorrRow {
+                    disc_id: r.get(0)?,
+                    track: r.get(1)?,
+                    counts: r.get(2)?,
+                    timeline: r.get(3)?,
+                    last_changed: r.get(4)?,
+                })
             })
             .map_err(|e| self.sqlite_err(e))?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -699,15 +747,25 @@ mod tests {
     fn corrections_round_trip() {
         let (db, dir) = temp_db("corrections");
         let _ = &dir;
-        db.set_corrections("p1.D", 1, "[[\"read\",9]]").unwrap();
-        db.set_corrections("p1.D", 1, "[[\"read\",9],[\"scratch\",2]]")
-            .unwrap(); // upsert
-        db.set_corrections("p1.D", 2, "[[\"read\",4]]").unwrap();
+        db.set_corrections("p1.D", 1, "[[\"read\",9]]", "[[0,[[\"read\",9]]]]")
+            .unwrap();
+        db.set_corrections(
+            "p1.D",
+            1,
+            "[[\"read\",9],[\"scratch\",2]]",
+            "[[0,[[\"read\",9]]],[[3,[[\"scratch\",2]]]]]",
+        )
+        .unwrap(); // upsert
+        db.set_corrections("p1.D", 2, "[[\"read\",4]]", "[[0,[[\"read\",4]]]]")
+            .unwrap();
         let mut rows = db.all_corrections().unwrap();
         rows.sort();
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].0, "p1.D");
-        assert!(rows[0].2.contains("scratch"));
+        assert_eq!(rows[0].disc_id, "p1.D");
+        assert!(rows[0].counts.contains("scratch"));
+        // upsert replaced the timeline and stamped last_changed
+        assert!(rows[0].timeline.as_deref().unwrap().contains("scratch"));
+        assert!(rows[0].last_changed.as_deref().unwrap().ends_with('Z'));
     }
 
     #[test]

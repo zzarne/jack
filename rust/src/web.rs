@@ -535,29 +535,53 @@ async fn get_library(
     let db = state.session.db().clone();
     // the DB read + filesystem scan are blocking; keep them off the async runtime
     let workdir_scan = workdir.clone();
-    let (releases, snap, corr_rows) = tokio::task::spawn_blocking(move || {
+    let (releases, snap, corr_rows, tocs) = tokio::task::spawn_blocking(move || {
         let releases = db.all_releases().map_err(|e| e.to_string())?;
         let snap = crate::library::ScanCache::xdg().ensure(&workdir_scan, force);
         // correction strips: best-effort (a missing table on an old db just
         // means no strips)
         let corr_rows = db.all_corrections().unwrap_or_default();
+        // per-disc track list (number, start, length) from each row's
+        // jack.toc: the modal's axis + the gray rule for never-ripped tracks
+        let tocs: HashMap<String, Vec<(u32, u64, u64)>> = releases
+            .iter()
+            .map(|r| {
+                let toc = crate::toc::parse_cdrdao_toc(
+                    &std::path::Path::new(&r.record.dir).join(crate::workdir::TOC_FILE),
+                )
+                .ok()
+                .map(|t| {
+                    t.audio_tracks()
+                        .map(|e| (e.number, e.start, e.length))
+                        .collect()
+                });
+                (r.record.disc_id.clone(), toc.unwrap_or_default())
+            })
+            .collect();
         Ok::<
             (
                 Vec<crate::db::ReleaseRow>,
                 crate::library::ScanSnapshot,
-                Vec<(String, i64, String)>,
+                Vec<crate::db::CorrRow>,
+                HashMap<String, Vec<(u32, u64, u64)>>,
             ),
             String,
-        >((releases, snap, corr_rows))
+        >((releases, snap, corr_rows, tocs))
     })
     .await
     .map_err(|e| internal_err(&e.to_string()))?
     .map_err(|e| internal_err(&e))?;
-    // aggregate per disc: [[label, count], …] rows summed per label
+    // aggregate per disc: [[label, count], …] rows summed per label; the
+    // per-(disc, track) rows drive the modal (timeline + worst + staleness)
     let mut corr_by_disc: HashMap<String, HashMap<String, usize>> = HashMap::new();
-    for (disc, _track, counts) in &corr_rows {
-        if let Ok(pairs) = serde_json::from_str::<Vec<(String, usize)>>(&counts.clone()) {
-            let e = corr_by_disc.entry(disc.clone()).or_default();
+    let mut corr_by_track: HashMap<String, HashMap<i64, &crate::db::CorrRow>> = HashMap::new();
+    for row in &corr_rows {
+        corr_by_track
+            .entry(row.disc_id.clone())
+            .or_default()
+            .insert(row.track, row);
+        if let Ok(pairs) = serde_json::from_str::<Vec<(String, usize)>>(&row.counts.clone()) {
+            let e = corr_by_disc.entry(row.disc_id.clone()).or_default();
             for (label, n) in pairs {
                 *e.entry(label).or_default() += n;
             }
@@ -579,6 +603,48 @@ async fn get_library(
         // from `dir` (/api/library/art?dir=…)
         let cover =
             crate::library::pick_cover(&crate::library::album_images(&snap, &row_dir)).is_some();
+        // modal data: per-track timeline/worst/staleness from the persisted
+        // rows; the track list from the disc's jack.toc (a track with no row
+        // was never ripped — the UI grays it)
+        let tracks_json: Vec<Value> = tocs
+            .get(&r.disc_id)
+            .map(|tl| {
+                tl.iter()
+                    .map(|&(num, start, length)| {
+                        let corr = corr_by_track
+                            .get(&r.disc_id)
+                            .and_then(|m| m.get(&(num as i64)));
+                        json!({
+                            "number": num,
+                            "start": start,
+                            "length": length,
+                            "worst": corr.and_then(|c| {
+                                serde_json::from_str::<Vec<(String, usize)>>(&c.counts)
+                                    .ok()
+                                    .and_then(|p| {
+                                        crate::cdda::worst_label(p.iter().map(|(l, _)| l.as_str()))
+                                            .map(|w| w.to_string())
+                                    })
+                            }),
+                            "last_changed": corr.and_then(|c| c.last_changed.clone()),
+                            "timeline": corr
+                                .and_then(|c| c.timeline.as_deref())
+                                .and_then(|t| serde_json::from_str::<Value>(t).ok()),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let disc_worst = tracks_json.iter().filter_map(|t| t["worst"].as_str()).fold(
+            None,
+            |acc: Option<&str>, w| {
+                Some(match acc {
+                    None => w,
+                    Some(a) if crate::cdda::severity_rank(w) < crate::cdda::severity_rank(a) => w,
+                    Some(a) => a,
+                })
+            },
+        );
         let entry = json!({
             "disc_id": r.disc_id,
             "artist": r.artist,
@@ -589,6 +655,8 @@ async fn get_library(
             "last_changed": row.last_changed,
             "cover": cover,
             "corrections": corr_by_disc.get(&r.disc_id).cloned().unwrap_or_default(),
+            "worst": disc_worst,
+            "tracks": tracks_json,
         });
         if live {
             tracked.push(entry);
@@ -4110,6 +4178,8 @@ mod tests {
                 progress: None,
                 corrections: None,
                 correction_counts: None,
+                correction_timeline: None,
+                worst: None,
                 selected: true,
                 error: Some("encoder failed for track 1: exit status: 127".into()),
                 path: None,
@@ -4127,6 +4197,9 @@ mod tests {
         // corrections summary is serialized (null when nothing corrected)
         assert!(json.contains("\"corrections\":null"));
         assert!(json.contains("\"correction_counts\":null"));
+        // positional timeline + worst class serialize (null when no read)
+        assert!(json.contains("\"correction_timeline\":null"));
+        assert!(json.contains("\"worst\":null"));
         // the no-paranoia flag rides the snapshot for the UI hint
         assert!(json.contains("\"no_paranoia\":false"));
         // the per-track failure reason serialises (drives the UI error rows)
