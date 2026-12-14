@@ -251,6 +251,14 @@ pub struct SessionManager {
     db: Arc<Db>,
 }
 
+/// Outcome of a Start request: the rip spawned, or a stale-tab disc
+/// guard confirmation the page resolves (switch/add + start) first.
+#[derive(Debug)]
+pub enum StartOutcome {
+    Started(Arc<RipTab>),
+    Confirm(serde_json::Value),
+}
+
 impl SessionManager {
     /// A new session: `global` is the default config (seeded into every tab at
     /// creation), `rc_path` is the user rc that global edits persist to, and
@@ -535,6 +543,83 @@ impl SessionManager {
     /// Start the rip for `disc_id`. Gates on one active rip at a time: the tab
     /// must be startable (Ready/Finished/Failed) and no other tab may be
     /// running. Sets the tab Running and spawns the rip task.
+    /// Start with the stale-tab disc guard: the drive may hold a different
+    /// disc than the tab's TOC (swapped between + and Start), which would
+    /// mis-rip at the old offsets. Device-mode tabs only; image-mode tabs
+    /// and an unreadable drive (empty tray) skip the check.
+    pub fn start_checked(&self, disc_id: &str) -> Result<StartOutcome, SessionError> {
+        let tab = self.find(disc_id)?;
+        if let Some(confirm) = self.disc_guard(&tab)? {
+            return Ok(StartOutcome::Confirm(confirm));
+        }
+        Ok(StartOutcome::Started(self.start(disc_id)?))
+    }
+
+    /// Disc identity for the guard: layout only (track numbers, starts,
+    /// lengths, pregaps, leadout). `to_cdrdao` round-trips a Cd TOC through
+    /// `jack.toc` as image mode (`media`/`image_name` flip), so raw
+    /// `PartialEq` would miss matches between drive reads and stored TOCs.
+    fn toc_layout_eq(a: &Toc, b: &Toc) -> bool {
+        a.end_pos == b.end_pos
+            && a.entries.len() == b.entries.len()
+            && a.entries.iter().zip(b.entries.iter()).all(|(x, y)| {
+                x.number == y.number
+                    && x.start == y.start
+                    && x.length == y.length
+                    && x.pregap == y.pregap
+            })
+    }
+
+    /// The guard's confirm payload when the drive disc ≠ this tab's TOC:
+    /// another open tab holds it (`known`), a DB release's `jack.toc` matches
+    /// (`db`), or nothing does (`unknown`). `None` when the disc matches.
+    fn disc_guard(&self, tab: &Arc<RipTab>) -> Result<Option<serde_json::Value>, SessionError> {
+        let opts = tab.opts.lock().unwrap().clone();
+        if opts.from_image.is_some() || opts.from_tocfile.is_some() {
+            return Ok(None);
+        }
+        let drive = match toc::read_device_toc(&opts.device, opts.toc_effort.clone()) {
+            Ok(t) => t,
+            Err(_) => return Ok(None),
+        };
+        if Self::toc_layout_eq(&drive, &tab.toc) {
+            return Ok(None);
+        }
+        {
+            let tabs = self.tabs.lock().unwrap();
+            if let Some(other) = tabs
+                .iter()
+                .find(|t| !Arc::ptr_eq(t, &tab) && Self::toc_layout_eq(&drive, &t.toc))
+            {
+                return Ok(Some(serde_json::json!({
+                    "kind": "known",
+                    "disc_id": other.disc_id,
+                    "label": other.label(),
+                })));
+            }
+        }
+        for r in self.db().all_releases().unwrap_or_default() {
+            let path = std::path::Path::new(&r.record.dir).join(crate::workdir::TOC_FILE);
+            if toc::parse_cdrdao_toc(&path)
+                .map(|t| Self::toc_layout_eq(&t, &drive))
+                .unwrap_or(false)
+            {
+                return Ok(Some(serde_json::json!({
+                    "kind": "db",
+                    "disc_id": r.record.disc_id,
+                    "artist": r.record.artist,
+                    "album": r.record.album,
+                    "last_changed": r.last_changed,
+                })));
+            }
+        }
+        Ok(Some(serde_json::json!({
+            "kind": "unknown",
+            "disc_id": discid::from_toc(&drive).musicbrainz,
+            "detail": format!("{} tracks, leadout {}", drive.entries.len(), drive.end_pos),
+        })))
+    }
+
     pub fn start(&self, disc_id: &str) -> Result<Arc<RipTab>, SessionError> {
         let tab = self.find(disc_id)?;
         {
@@ -1289,6 +1374,91 @@ fn persist_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn start_checked_disc_guard_cases() {
+        // the stale-tab footgun: + binds the tab to the drive TOC at that
+        // moment; swap the disc and Start would mis-rip at the old offsets.
+        // The guard compares the drive TOC against the tab's and every open
+        // tab's / every release's jack.toc.
+        let wd = temp_workdir("guard");
+        let imgA = wd.join("a.bin");
+        let imgB = wd.join("b.bin");
+        for (path, blocks) in [(&imgA, 500u64), (&imgB, 700u64)] {
+            let raw: Vec<u8> = (0..blocks * 2352).map(|i| ((i * 37) % 256) as u8).collect();
+            std::fs::write(path, raw).unwrap();
+        }
+        let effort = Options::default().toc_effort;
+        let tocA = crate::toc::read_device_toc(imgA.to_str().unwrap(), effort.clone()).unwrap();
+        let tocB = crate::toc::read_device_toc(imgB.to_str().unwrap(), effort).unwrap();
+        let db = Arc::new(crate::db::Db::open(&wd.join("jack.db")).unwrap());
+        let mut opts = Options::default();
+        opts.device = imgA.to_string_lossy().into_owned();
+        let session = SessionManager::new(opts, wd.join("rc"), db.clone());
+        let tab = session.add_tab(tocA.clone()).unwrap();
+        // simulate the swap: the tab still holds A, the drive now holds B
+        {
+            let mut o = tab.opts.lock().unwrap();
+            o.device = imgB.to_string_lossy().into_owned();
+            o.from_image = None;
+            o.from_tocfile = None;
+        }
+        // unknown: no open tab and no db row holds B
+        match session.start_checked(&tab.disc_id).unwrap() {
+            StartOutcome::Confirm(c) => {
+                assert_eq!(c["kind"], "unknown");
+                assert_eq!(c["disc_id"], crate::discid::from_toc(&tocB).musicbrainz);
+            }
+            other => panic!("expected a confirm, got {other:?}"),
+        }
+        // known: another open tab holds B
+        let t2 = session.add_tab(tocB.clone()).unwrap();
+        match session.start_checked(&tab.disc_id).unwrap() {
+            StartOutcome::Confirm(c) => {
+                assert_eq!(c["kind"], "known");
+                assert_eq!(c["disc_id"], t2.disc_id);
+            }
+            other => panic!("expected a confirm, got {other:?}"),
+        }
+        // db: no open tab holds B, but a release's jack.toc matches
+        session.close(&t2.disc_id).await.unwrap();
+        let dir = wd.join("ripped");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(crate::workdir::TOC_FILE), tocB.to_cdrdao()).unwrap();
+        assert!(
+            SessionManager::toc_layout_eq(
+                &crate::toc::parse_cdrdao_toc(&dir.join(crate::workdir::TOC_FILE)).unwrap(),
+                &tocB,
+            ),
+            "jack.toc round-trip preserves the layout"
+        );
+        db.upsert_release(&crate::db::ReleaseRecord {
+            disc_id: "rel1".into(),
+            artist: Some("Front 242".into()),
+            album: Some("Rhythm of Time".into()),
+            year: None,
+            genre: None,
+            dir: dir.to_string_lossy().into_owned(),
+            art_path: None,
+        })
+        .unwrap();
+        match session.start_checked(&tab.disc_id).unwrap() {
+            StartOutcome::Confirm(c) => {
+                assert_eq!(c["kind"], "db");
+                assert_eq!(c["album"], "Rhythm of Time");
+            }
+            other => panic!("expected a confirm, got {other:?}"),
+        }
+        // matching disc (drive back to A): no guard, the rip starts
+        {
+            let mut o = tab.opts.lock().unwrap();
+            o.device = imgA.to_string_lossy().into_owned();
+        }
+        match session.start_checked(&tab.disc_id).unwrap() {
+            StartOutcome::Started(t) => assert!(Arc::ptr_eq(&t, &tab)),
+            other => panic!("expected Started, got {other:?}"),
+        }
+    }
 
     fn sample_toc() -> Toc {
         // `cdparanoia -Q` table: per track "N. length begin" (the [MM:SS.cc]

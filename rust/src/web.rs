@@ -901,8 +901,23 @@ async fn post_control(
     }
     let cmd = match action {
         "start" => {
-            state.session.start(disc).map_err(session_err)?;
-            return Ok(Json(json!({ "ok": true, "action": action })));
+            // the disc guard reads the drive (blocking); keep it off the
+            // async runtime
+            let st = state.clone();
+            let disc_owned = disc.to_string();
+            let outcome =
+                tokio::task::spawn_blocking(move || st.session.start_checked(&disc_owned))
+                    .await
+                    .map_err(|e| internal_err(&e.to_string()))?
+                    .map_err(session_err)?;
+            return Ok(Json(match outcome {
+                crate::session::StartOutcome::Confirm(c) => {
+                    json!({ "ok": true, "action": action, "confirm": c })
+                }
+                crate::session::StartOutcome::Started(_) => {
+                    json!({ "ok": true, "action": action })
+                }
+            }));
         }
         "abort" => Control::Abort,
         "refresh_meta" => Control::RefreshMeta,
@@ -2588,13 +2603,59 @@ function ripAction(action) {
     .then(async (r) => {
       // surface control errors (Locked/Busy while a previous run winds
       // down): spamming abort/resume otherwise looks like a dead button
+      const j = await r.json().catch(() => ({}));
       if (!r.ok) {
-        const b = await r.json().catch(() => ({}));
-        showBanner((b.errors || ['control failed for track action ' + action])[0]);
+        showBanner((j.errors || ['control failed for track action ' + action])[0]);
+      } else if (j.confirm) {
+        handleStartConfirm(j.confirm);
       }
       refreshTabs();
     })
     .catch(() => {});
+}
+
+// stale-tab disc guard: the drive holds a different disc than this tab's
+// TOC. `known` = another open tab holds it (switch + start there); `db` = a
+// ripped release matches (open + start/resume there, resuming in place);
+// `unknown` = nothing open (add + start there). Decline = banner, no start.
+function handleStartConfirm(c) {
+  const msg =
+    c.kind === 'known'
+      ? 'The drive holds a different disc — already open as "' + (c.label || c.disc_id) + '". Switch to it and start/resume there?'
+      : c.kind === 'db'
+      ? 'The drive holds a disc jack has ripped before: ' +
+          [c.artist, c.album].filter(Boolean).join(' — ') +
+          (c.last_changed ? ' (' + c.last_changed.slice(0, 10) + ')' : '') +
+          '. Open it and start/resume there?'
+      : 'The drive holds ' + (c.detail || 'a disc') + ' that jack has not opened. Add it and start there?';
+  if (!confirm(msg)) {
+    showBanner('disc guard: start from a tab matching the drive (or press + )');
+    return;
+  }
+  const go = d =>
+    fetch('/api/control', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'start', disc: d }),
+    }).then(async r => {
+      if (!r.ok) {
+        const b = await r.json().catch(() => ({}));
+        showBanner((b.errors || ['start failed'])[0]);
+      }
+      refreshTabs();
+    });
+  if (c.kind === 'known') {
+    selectTab(c.disc_id);
+    go(c.disc_id);
+    return;
+  }
+  // add-tab flow identifies the drive and selects the new tab; poll for it
+  addTab();
+  const tryGo = () => {
+    if (tabs.some(t => t.disc_id === c.disc_id)) go(c.disc_id);
+    else setTimeout(tryGo, 400);
+  };
+  tryGo();
 }
 
 // --- track selection (a checkbox to the left of each track) ---
@@ -3331,6 +3392,9 @@ mod tests {
         assert!(PAGE.contains("corrTimeline"));
         assert!(PAGE.contains("CORR_BUCKET"));
         assert!(PAGE.contains("corr-modal"));
+        // stale-tab disc guard: confirm wording + switch/add-and-start paths
+        assert!(PAGE.contains("handleStartConfirm"));
+        assert!(PAGE.contains("disc guard"));
         assert!(PAGE.contains("typeof t.progress === 'number'"));
         assert!(PAGE.contains("function selectTrack"));
         assert!(PAGE.contains("/api/select"));
@@ -3471,6 +3535,8 @@ mod tests {
         });
         let tab = session.add_tab(sample_toc()).unwrap();
         *tab.state.lock().unwrap() = RipState::Ready;
+        // no drive in the test env: the disc guard skips (read fails)
+        tab.opts.lock().unwrap().device = String::new();
         // start → spawns the rip (state → Running)
         let Json(v) = post_control(
             State(state.clone()),
