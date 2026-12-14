@@ -2257,7 +2257,17 @@ function ripAction(action) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ action, disc: selected }),
-  }).then(() => refreshTabs()).catch(() => {});
+  })
+    .then(async (r) => {
+      // surface control errors (Locked/Busy while a previous run winds
+      // down): spamming abort/resume otherwise looks like a dead button
+      if (!r.ok) {
+        const b = await r.json().catch(() => ({}));
+        showBanner((b.errors || ['control failed for track action ' + action])[0]);
+      }
+      refreshTabs();
+    })
+    .catch(() => {});
 }
 
 // --- track selection (a checkbox to the left of each track) ---
@@ -2955,6 +2965,8 @@ mod tests {
         assert!(PAGE.contains("cb.checked = t.selected"));
         // the settings collapser is click-to-toggle, not text to select
         assert!(PAGE.contains("user-select: none"));
+        // control errors surface (spam-clicked abort/resume is not silent)
+        assert!(PAGE.contains("control failed for track action"));
         // paranoia select + degraded-quality hints (settings hint + rip chip)
         assert!(PAGE.contains("f-paranoia"));
         assert!(PAGE.contains("updateParanoiaHint"));
