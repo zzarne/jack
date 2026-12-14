@@ -107,8 +107,10 @@ pub enum DaeStatus {
     Reading,
     Done,
     Failed,
-    /// The rip was aborted mid-read (the partial WAV is kept; a later run
-    /// re-rips the track because the partial file fails the size check).
+    /// The rip was aborted mid-read: the lib read loop stops at the abort
+    /// (the partial temp is discarded before publishing) and the binary
+    /// ripper's child is killed, so the working WAV is absent and a later
+    /// run re-rips the track from scratch.
     Aborted,
 }
 

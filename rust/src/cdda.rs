@@ -35,7 +35,9 @@
 //!             // ev is a ParanoiaEvent: Read / Verify / Skip / Scratch / ...
 //!         },
 //!         &mut |done, total| {
-//!             // per-sector progress: done/total
+//!             // per-sector progress: done/total; return false to stop early
+//!             let _ = (done, total);
+//!             true
 //!         },
 //!     )
 //!     .unwrap();
@@ -696,13 +698,16 @@ impl CddaParanoia {
     /// seeks first), with error correction. `callback` receives each status
     /// event across the whole read; `on_progress` is called once per sector
     /// with (sectors done, total) — the per-sector loop index is the true
-    /// progress signal: the C callback is atom-based, not per-sector.
+    /// progress signal: the C callback is atom-based, not per-sector. It
+    /// returns whether to continue: `false` stops the read early (the
+    /// samples read so far are returned `Ok`), so a caller racing an abort
+    /// can interrupt the device read mid-track instead of waiting it out.
     pub fn read_track(
         &mut self,
         start_sector: i64,
         nsectors: i64,
         callback: &mut dyn FnMut(ParanoiaEvent),
-        on_progress: &mut dyn FnMut(usize, usize),
+        on_progress: &mut dyn FnMut(usize, usize) -> bool,
     ) -> Result<Vec<i16>, CddaError> {
         self.seek(start_sector, SeekMode::Set);
         let mut out = Vec::with_capacity((nsectors * sys::CD_FRAMEWORDS as i64) as usize);
@@ -710,7 +715,9 @@ impl CddaParanoia {
         for i in 0..total {
             let sector = self.read_limited(callback, sys::MAX_RETRIES)?;
             out.extend_from_slice(&sector);
-            on_progress(i + 1, total);
+            if !on_progress(i + 1, total) {
+                break;
+            }
         }
         Ok(out)
     }

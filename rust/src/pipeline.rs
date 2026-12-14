@@ -543,6 +543,7 @@ pub fn read_device_track_to_wav(
     wav: &Path,
     prog: &Arc<Mutex<ProgressMap>>,
     track: u32,
+    abort_flag: &Arc<AtomicBool>,
 ) -> Result<u64, PipelineError> {
     let device_str = device.to_string_lossy();
     let mut drive = CddaDrive::identify(&device_str, false).map_err(|e| PipelineError::Cdda {
@@ -553,7 +554,7 @@ pub fn read_device_track_to_wav(
         device: device.to_path_buf(),
         message: e.to_string(),
     })?;
-    read_track_to_wav(&mut drive, entry, wav, prog, track)
+    read_track_to_wav(&mut drive, entry, wav, prog, track, abort_flag)
 }
 
 /// Read `entry`'s region from an already-opened `drive` with full paranoia
@@ -568,6 +569,7 @@ pub fn read_track_to_wav(
     wav: &Path,
     prog: &Arc<Mutex<ProgressMap>>,
     track: u32,
+    abort_flag: &Arc<AtomicBool>,
 ) -> Result<u64, PipelineError> {
     use crate::cdda::{CddaParanoia, ParanoiaMode};
 
@@ -592,6 +594,10 @@ pub fn read_track_to_wav(
             &mut |_| {},
             &mut |done, total| {
                 prog_cb.lock().unwrap().insert(track, (done, total));
+                // an abort stops the device read mid-track instead of
+                // waiting it out (the read runs in spawn_blocking, where the
+                // watch race cannot cancel it)
+                !abort_flag.load(Ordering::Relaxed)
             },
         )
         .map_err(|e| cdda_err(e.to_string()))?;
@@ -813,21 +819,33 @@ pub enum Control {
 #[derive(Clone)]
 pub struct AbortState {
     tx: watch::Sender<bool>,
+    /// Mirror of the watch flag as an AtomicBool: sync code (the device read
+    /// loop, which races the abort inside `spawn_blocking` where a watch
+    /// receiver is not practical) polls this instead.
+    flag: Arc<AtomicBool>,
 }
 
 impl AbortState {
     pub fn new() -> Self {
         let (tx, _) = watch::channel(false);
-        Self { tx }
+        Self {
+            tx,
+            flag: Arc::new(AtomicBool::new(false)),
+        }
     }
     /// Trigger the abort (cancels in-flight and queued track work). Uses
     /// `send_replace` so the value updates even before any subscriber exists.
     pub fn abort(&self) {
+        self.flag.store(true, Ordering::Relaxed);
         self.tx.send_replace(true);
     }
     /// Whether the abort has been triggered.
     pub fn is_aborted(&self) -> bool {
-        *self.tx.borrow()
+        self.flag.load(Ordering::Relaxed)
+    }
+    /// A shared flag for sync code that cannot await a watch receiver.
+    pub fn flag(&self) -> Arc<AtomicBool> {
+        self.flag.clone()
     }
     /// A receiver to race against (one per task).
     pub fn subscribe(&self) -> watch::Receiver<bool> {
@@ -1325,6 +1343,7 @@ impl<'a> Pipeline<'a> {
             let status_tx = self.status_tx.clone();
             let shared = shared.clone();
             let prog = prog.clone();
+            let abort_flag = abort.flag();
             let art_shared = self.art_shared.clone();
             let source_path = source_path.clone();
             let db = db.clone();
@@ -1424,8 +1443,16 @@ impl<'a> Pipeline<'a> {
                                 )
                                 .await
                             } else {
-                                do_dae(&item, &entry, image.as_deref(), &opts, &workdir, &prog)
-                                    .await
+                                do_dae(
+                                    &item,
+                                    &entry,
+                                    image.as_deref(),
+                                    &opts,
+                                    &workdir,
+                                    &prog,
+                                    &abort_flag,
+                                )
+                                .await
                             }
                         } => r,
                         _ = wait_abort(abort_rx.clone()) => Err(PipelineError::Aborted),
@@ -1940,8 +1967,10 @@ async fn do_dae(
     opts: &Options,
     workdir: &Path,
     prog: &Arc<Mutex<ProgressMap>>,
+    abort_flag: &Arc<AtomicBool>,
 ) -> Result<(), PipelineError> {
-    // only the lib backend reports live read progress (the paranoia callback)
+    // only the lib backend reports live read progress (the per-sector read
+    // loop); the abort flag stops that read mid-track
     let _ = prog;
     let wav = item.wav_path(workdir);
     let temp_wav = crate::fsafety::temp_path(workdir, &format!("{}.wav", item.name));
@@ -1966,12 +1995,24 @@ async fn do_dae(
                     let tw = temp_wav.clone();
                     let prog_cb = prog.clone();
                     let track_no = item.number;
+                    let abort_cb = abort_flag.clone();
                     let lib = tokio::task::spawn_blocking(move || {
-                        read_device_track_to_wav(&device, &entry, &tw, &prog_cb, track_no)
+                        read_device_track_to_wav(
+                            &device, &entry, &tw, &prog_cb, track_no, &abort_cb,
+                        )
                     })
                     .await
                     .map_err(|e| PipelineError::Join(e.to_string()))?;
                     match lib {
+                        // the read loop stopped mid-track on abort: the partial
+                        // temp never publishes (a later run re-rips from
+                        // scratch); the select already marked the track
+                        // Aborted, so report the abort rather than the
+                        // (guaranteed-failing) validation
+                        Ok(_) if abort_flag.load(Ordering::Relaxed) => {
+                            let _ = crate::fsafety::remove(&temp_wav);
+                            Err(PipelineError::Aborted)
+                        }
                         Ok(_) => Ok(()),
                         // libparanoia could not read the disc in-process — fall
                         // back to the external ripper (cdparanoia) as a safety
@@ -2815,7 +2856,15 @@ mod tests {
         let mut drive = crate::cdda::CddaDrive::identify_test(&device.to_string_lossy()).unwrap();
         drive.open().unwrap();
         let prog = Arc::new(Mutex::new(ProgressMap::new()));
-        let written = read_track_to_wav(&mut drive, &entry, &wav, &prog, 1).unwrap();
+        let written = read_track_to_wav(
+            &mut drive,
+            &entry,
+            &wav,
+            &prog,
+            1,
+            &Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
         // the read callback recorded live progress (all sectors read)
         let (reads, total) = *prog.lock().unwrap().get(&1).expect("progress recorded");
         assert!(reads > 0 && reads <= total, "progress {reads}/{total}");
@@ -2831,6 +2880,59 @@ mod tests {
         // 0x812C, byte-swapped BE→LE so the WAV holds the LE bytes [0x2C,0x81]
         let first = u16::from_le_bytes([data[44], data[45]]);
         assert_eq!(first, 0x812C);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_track_stops_when_progress_returns_false() {
+        // an abort interrupts the device read mid-track: on_progress returning
+        // false stops the loop and the partial samples come back Ok
+        let dir = crate::fsafety::test_temp_dir("pipeline-abort");
+        let entry = TocEntry {
+            number: 2,
+            track_type: TrackType::Audio,
+            copy: true,
+            preemphasis: false,
+            channels: 2,
+            media: Media::Cd,
+            image_name: None,
+            image_offset: 0,
+            start: 115,
+            length: 100,
+            pregap: 15,
+            mcn: None,
+            isrc: None,
+            cdtext: CdText::default(),
+        };
+        let region_start = entry.region_start();
+        let region_blocks = entry.region_length();
+        let mut dev = Vec::new();
+        for i in 0..(region_start + region_blocks) {
+            for s in 0..1176u32 {
+                let value = ((i as u32 * 3 + s) as u16) | 0x8000;
+                dev.extend_from_slice(&value.to_be_bytes());
+            }
+        }
+        let device = dir.join("fake_device");
+        std::fs::write(&device, &dev).unwrap();
+        let mut drive = crate::cdda::CddaDrive::identify_test(&device.to_string_lossy()).unwrap();
+        drive.open().unwrap();
+        let mut paranoia = crate::cdda::CddaParanoia::init(&drive).unwrap();
+        paranoia.modeset(crate::cdda::ParanoiaMode::FULL);
+        let mut last = 0usize;
+        let samples = paranoia
+            .read_track(
+                entry.region_start() as i64,
+                entry.region_length() as i64,
+                &mut |_| {},
+                &mut |done, _total| {
+                    last = done;
+                    done < 50
+                },
+            )
+            .unwrap();
+        assert_eq!(last, 50, "the loop stopped at the abort point");
+        assert_eq!(samples.len(), 50 * 1176, "only the read sectors came back");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3910,6 +4012,7 @@ mod tests {
             &Options::default(),
             &dir,
             &Arc::new(Mutex::new(ProgressMap::new())),
+            &Arc::new(AtomicBool::new(false)),
         )
         .await
         .unwrap();
