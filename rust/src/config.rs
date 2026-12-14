@@ -103,6 +103,31 @@ impl std::str::FromStr for RipperMode {
     }
 }
 
+/// Paranoia error correction while reading: full correction (the default —
+/// accurate rips on scratched discs) vs disabled (no correction at all,
+/// roughly 3x faster; meant for testing, since scratched discs then rip
+/// imperfectly). Applies to the lib backend (paranoia modeset) and to the
+/// binary ripper (cdparanoia `-Z`).
+#[derive(Clone, Debug, PartialEq, Eq, Default, ValueEnum)]
+pub enum ParanoiaMode {
+    /// Full paranoia correction (read + verify + fixup).
+    #[default]
+    Full,
+    /// No correction: the fast testing mode.
+    Disable,
+}
+
+impl std::str::FromStr for ParanoiaMode {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "full" => Ok(Self::Full),
+            "disable" | "none" => Ok(Self::Disable),
+            other => Err(format!("unknown paranoia mode '{other}' (full, disable)")),
+        }
+    }
+}
+
 /// TOC generation effort: how much metadata to read from the drive when
 /// querying a real device. Levels are **cumulative** — each includes the ones
 /// below it (`Toc` ⊂ `CatalogIsrc` ⊂ `CdText` ⊂ `Pregaps`) — so the variant
@@ -169,6 +194,11 @@ pub struct Cli {
     /// Ripper backend: lib (in-process, default) or binary (external program)
     #[arg(long, value_enum)]
     pub ripper_mode: Option<RipperMode>,
+
+    /// Paranoia correction: full (default) or disable (fast testing mode —
+    /// imperfect rips on scratched discs)
+    #[arg(long, value_enum)]
+    pub paranoia: Option<ParanoiaMode>,
 
     /// TOC generation effort — how much metadata to read from the drive in
     /// device mode (cumulative: toc < catalog-isrc < cd-text < pregaps)
@@ -620,6 +650,8 @@ pub struct Options {
     pub device: String,
     /// Ripper backend: lib (in-process) or binary (external program).
     pub ripper_mode: RipperMode,
+    /// Paranoia correction level (full = default; disable = fast testing).
+    pub paranoia: ParanoiaMode,
     /// TOC generation effort (cumulative): how much metadata to read from the
     /// drive in device mode (toc < catalog-isrc < cd-text < pregaps).
     pub toc_effort: TocEffort,
@@ -705,6 +737,7 @@ impl Default for Options {
             ripper: "cdparanoia".to_string(),
             device: "/dev/cdrom".to_string(),
             ripper_mode: RipperMode::Lib,
+            paranoia: ParanoiaMode::Full,
             toc_effort: TocEffort::CatalogIsrc,
             encoder_name: "oggenc".to_string(),
             targets: vec![],
@@ -809,6 +842,11 @@ impl Options {
             }
             "ripper_mode" => {
                 self.ripper_mode = need_value(key, value)?
+                    .parse()
+                    .map_err(|e| format!("option '{key}': {e}"))?
+            }
+            "paranoia" => {
+                self.paranoia = need_value(key, value)?
                     .parse()
                     .map_err(|e| format!("option '{key}': {e}"))?
             }
@@ -938,6 +976,9 @@ impl Options {
         }
         if let Some(v) = &cli.ripper_mode {
             self.ripper_mode = v.clone();
+        }
+        if let Some(v) = &cli.paranoia {
+            self.paranoia = v.clone();
         }
         if let Some(v) = &cli.toc_effort {
             self.toc_effort = v.clone();
@@ -1093,6 +1134,7 @@ impl Options {
             "ripper_mode",
             format!("{:?}", self.ripper_mode).to_lowercase(),
         );
+        add("paranoia", format!("{:?}", self.paranoia).to_lowercase());
         add("toc_effort", self.toc_effort.as_str().to_string());
         add("encoder_name", self.encoder_name.clone());
         add("targets", self.targets.join(","));
@@ -1452,6 +1494,28 @@ quality: 7
         assert_eq!("lib".parse::<RipperMode>().unwrap(), RipperMode::Lib);
         assert_eq!("BINARY".parse::<RipperMode>().unwrap(), RipperMode::Binary);
         assert!("bogus".parse::<RipperMode>().is_err());
+    }
+
+    #[test]
+    #[test]
+    fn paranoia_default_and_round_trip() {
+        assert_eq!(Options::default().paranoia, ParanoiaMode::Full);
+        assert_eq!(format!("{:?}", ParanoiaMode::Full).to_lowercase(), "full");
+        assert_eq!(
+            "disable".parse::<ParanoiaMode>().unwrap(),
+            ParanoiaMode::Disable
+        );
+        assert_eq!(
+            "none".parse::<ParanoiaMode>().unwrap(),
+            ParanoiaMode::Disable
+        );
+        let mut opts = Options::default();
+        opts.apply_rc(&RcEntry::new("paranoia", Some("disable".into())))
+            .unwrap();
+        assert_eq!(opts.paranoia, ParanoiaMode::Disable);
+        assert_eq!(opts.get("paranoia").as_deref(), Some("disable"));
+        opts.apply_rc(&RcEntry::new("paranoia", Some("bogus".into())))
+            .unwrap_err();
     }
 
     #[test]

@@ -56,6 +56,7 @@ pub const EDITABLE: &[&str] = &[
     "bitrate",
     "encoders",
     "ripper_mode",
+    "paranoia",
     "read_ahead",
     "nice",
     "max_load",
@@ -1088,6 +1089,7 @@ impl SessionManager {
             disc_id,
             release,
             tracks,
+            no_paranoia: opts.paranoia == crate::config::ParanoiaMode::Disable,
             last_error: None,
         };
         let _ = tab.status_tx.send(snap);
@@ -1134,6 +1136,7 @@ async fn run_rip(
                 disc_id: ids.musicbrainz.clone(),
                 release: None,
                 tracks: Vec::new(),
+                no_paranoia: opts.paranoia == crate::config::ParanoiaMode::Disable,
                 last_error: Some(e.to_string()),
             };
             let _ = status_tx.send(snap);

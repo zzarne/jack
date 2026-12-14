@@ -58,10 +58,14 @@ impl DumbUi {
     /// per track, and a bottom summary.
     pub fn render(&self, snapshot: &StatusSnapshot) -> String {
         let mut lines = Vec::new();
-        let header = match &snapshot.release {
+        let mut header = match &snapshot.release {
             Some(r) => format!("{} - {} [{}]", r.artist, r.album, snapshot.disc_id),
             None => format!("jack [{}]", snapshot.disc_id),
         };
+        if snapshot.no_paranoia {
+            // degraded-quality mode marker in the curses header too
+            header.push_str(" [no-paranoia]");
+        }
         lines.push(header);
         for t in &snapshot.tracks {
             lines.push(track_line(t));
@@ -534,6 +538,7 @@ mod tests {
         StatusSnapshot {
             workdir: "/w".into(),
             disc_id: "p1.XXX".into(),
+            no_paranoia: false,
             release: Some(Release {
                 id: "rel".into(),
                 artist: "Artist".into(),

@@ -1304,6 +1304,9 @@ button:disabled { background: #333; color: #888; cursor: default; }
 .tui-header, .tui-footer { background: #ccc; color: #111; padding: .25rem .6rem;
           white-space: pre; font-weight: 600; }
 .tui-sub { background: #1a1a1a; color: #999; padding: .15rem .6rem; white-space: pre; }
+/* summary row + no-paranoia warning chip (amber = degraded quality mode) */
+#sumrow { display: flex; align-items: center; gap: .6rem; }
+.chip-warn { background: #d29922; color: #1a1a1a; border-radius: .6rem; padding: .1rem .55rem; font-size: .8rem; font-weight: 600; }
 .tui-pad { background: #111; color: #ddd; padding: .4rem .6rem; white-space: pre;
           min-height: 9rem; overflow-x: auto; }
 .tui-pad .active { color: #ffd75e; }
@@ -1468,7 +1471,7 @@ tr.track-details > td { background: #1a1a1a; border-bottom: 1px solid #333;
 
   <div id="view-progress">
     <h1 id="hdr">jack</h1>
-    <div id="sum"></div>
+    <div id="sumrow"><div id="sum"></div><span id="paranoia-chip" class="chip-warn" style="display:none" title="paranoia correction disabled (fast testing mode): scratched discs rip imperfectly">⚠ no-paranoia — fast testing mode, imperfect rips on scratched discs</span></div>
     <img id="cover" src="" alt="cover art">
     <table>
     <thead><tr><th title="select"></th><th>#</th><th title="play"></th><th>track</th><th title="length">length</th><th>DAE</th><th>ENC</th><th></th></tr></thead>
@@ -1558,6 +1561,12 @@ tr.track-details > td { background: #1a1a1a; border-bottom: 1px solid #333;
     <option value="lib">lib (in-process)</option>
     <option value="binary">binary (external program)</option>
   </select>
+  <label for="f-paranoia">paranoia</label>
+  <select id="f-paranoia" name="paranoia">
+    <option value="full">full (accurate; scratched discs ok)</option>
+    <option value="disable">disable (fast testing; imperfect on scratches)</option>
+  </select>
+  <span id="hint-paranoia" class="targets-hint"></span>
   <label for="f-nice">nice level</label>
   <input id="f-nice" name="nice" type="number">
   <label for="f-max_load">max load</label>
@@ -1768,7 +1777,20 @@ function applySettings(s) {
   document.querySelectorAll('#settings-form [name="targets"]').forEach((el) => {
     el.checked = snapTargets.includes(el.value);
   });
+  updateParanoiaHint();
 }
+
+// the paranoia select's degraded-quality hint (shown when disable is on)
+function updateParanoiaHint() {
+  const sel = document.getElementById('f-paranoia');
+  const hint = document.getElementById('hint-paranoia');
+  if (!sel || !hint) return;
+  hint.textContent =
+    sel.value === 'disable'
+      ? '⚠ no correction: ~3x faster testing mode — scratched discs rip imperfectly'
+      : '';
+}
+document.getElementById('f-paranoia').addEventListener('change', updateParanoiaHint);
 
 // disable uninstalled encoder targets + show the package-manager install hint
 async function renderTargetHints() {
@@ -2169,6 +2191,8 @@ function renderProgress(s) {
   document.getElementById('sum').textContent =
     'DAE ' + dae + '/' + s.tracks.length + ' · ENC ' + enc + '/' + s.tracks.length +
     ' · errors ' + err + (aborted ? ' · aborted ' + aborted : '');
+  // clear visual hint while no-paranoia (fast testing mode) is on
+  document.getElementById('paranoia-chip').style.display = s.no_paranoia ? '' : 'none';
   // the button label is owned by updateRipButton (the single writer: lifecycle
   // state + resume-awareness from lastSnapshot, which render() set above);
   // a second writer here fought it — Resume on every snapshot vs Abort while
@@ -2186,8 +2210,10 @@ function renderTui(s) {
     sub = ' ' + s.tracks.length + ' tracks';
     if (s.release.year) sub += ' · ' + s.release.year;
     if (s.release.genre) sub += ' · ' + s.release.genre;
+    if (s.no_paranoia) sub += ' · no-paranoia';
   } else {
     sub = ' workdir: ' + s.workdir;
+    if (s.no_paranoia) sub += ' · no-paranoia';
   }
   document.getElementById('tui-sub').textContent = sub;
   // track pad: one monospace line per track (curses column layout)
@@ -2926,6 +2952,10 @@ mod tests {
         assert!(PAGE.contains("cb.checked = t.selected"));
         // the settings collapser is click-to-toggle, not text to select
         assert!(PAGE.contains("user-select: none"));
+        // paranoia select + degraded-quality hints (settings hint + rip chip)
+        assert!(PAGE.contains("f-paranoia"));
+        assert!(PAGE.contains("updateParanoiaHint"));
+        assert!(PAGE.contains("paranoia-chip"));
         // live DAE progress bar (sector fraction + % beside the badge)
         assert!(PAGE.contains("track-progress-fill"));
         assert!(PAGE.contains("typeof t.progress === 'number'"));
@@ -3992,6 +4022,7 @@ mod tests {
                 error: Some("encoder failed for track 1: exit status: 127".into()),
                 path: None,
             }],
+            no_paranoia: false,
             last_error: None,
         };
         let json = serde_json::to_string(&snap).unwrap();
@@ -4001,6 +4032,8 @@ mod tests {
         assert!(json.contains("\"length\":\"04:19.06\""));
         // progress is serialized (null when not reading) for the UI
         assert!(json.contains("\"progress\":null"));
+        // the no-paranoia flag rides the snapshot for the UI hint
+        assert!(json.contains("\"no_paranoia\":false"));
         // the per-track failure reason serialises (drives the UI error rows)
         assert!(json.contains("encoder failed for track 1: exit status: 127"));
         // the unused imports keep the test honest about the types involved

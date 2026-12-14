@@ -406,11 +406,19 @@ pub fn build_command(
 /// path (`%o`); the OTF template pipes the ripper's stdout into the encoder
 /// (no `%o`), so `out` is unused there.
 pub fn rip_command(opts: &Options, item: &TodoItem, out: &Path, otf: bool) -> Vec<String> {
+    // -Z disables all paranoia checking (the binary mirror of the lib
+    // backend's DISABLE mode)
+    let disable = if opts.paranoia == crate::config::ParanoiaMode::Disable {
+        " -Z"
+    } else {
+        ""
+    };
     let template = if otf {
         "cdparanoia --abort-on-skip -e -d %d %n -R -"
     } else {
         "cdparanoia --abort-on-skip -d %d %n %o"
     };
+    let template = format!("{template}{disable}");
     template
         .split_whitespace()
         .map(|token| {
@@ -544,6 +552,7 @@ pub fn read_device_track_to_wav(
     prog: &Arc<Mutex<ProgressMap>>,
     track: u32,
     abort_flag: &Arc<AtomicBool>,
+    paranoia_mode: crate::cdda::ParanoiaMode,
 ) -> Result<u64, PipelineError> {
     let device_str = device.to_string_lossy();
     let mut drive = CddaDrive::identify(&device_str, false).map_err(|e| PipelineError::Cdda {
@@ -554,7 +563,15 @@ pub fn read_device_track_to_wav(
         device: device.to_path_buf(),
         message: e.to_string(),
     })?;
-    read_track_to_wav(&mut drive, entry, wav, prog, track, abort_flag)
+    read_track_to_wav(
+        &mut drive,
+        entry,
+        wav,
+        prog,
+        track,
+        abort_flag,
+        paranoia_mode,
+    )
 }
 
 /// Read `entry`'s region from an already-opened `drive` with full paranoia
@@ -570,8 +587,9 @@ pub fn read_track_to_wav(
     prog: &Arc<Mutex<ProgressMap>>,
     track: u32,
     abort_flag: &Arc<AtomicBool>,
+    paranoia_mode: crate::cdda::ParanoiaMode,
 ) -> Result<u64, PipelineError> {
-    use crate::cdda::{CddaParanoia, ParanoiaMode};
+    use crate::cdda::CddaParanoia;
 
     let device_path = drive.device().to_path_buf();
     let cdda_err = |message: String| PipelineError::Cdda {
@@ -579,10 +597,10 @@ pub fn read_track_to_wav(
         message,
     };
 
-    // run full paranoia correction over the track's region
-    // (start block → length blocks)
+    // run paranoia correction over the track's region (start block → length
+    // blocks) at the configured level (full = default; disable = fast testing)
     let mut paranoia = CddaParanoia::init(drive).map_err(|e| cdda_err(e.to_string()))?;
-    paranoia.modeset(ParanoiaMode::FULL);
+    paranoia.modeset(paranoia_mode);
     // live progress: the per-sector loop index in read_track (the C callback
     // is atom-based, not per-sector); record the sector fraction for the
     // periodic snapshot overlay
@@ -665,6 +683,10 @@ pub struct StatusSnapshot {
     pub disc_id: String,
     pub release: Option<Release>,
     pub tracks: Vec<TrackStatus>,
+    /// Whether the paranoia correction is disabled (fast testing mode): the
+    /// UI shows a clear visual hint while it is on, because scratched discs
+    /// then rip imperfectly.
+    pub no_paranoia: bool,
     /// The most recent refresh/control error, if any (rendered as a
     /// dismissible banner by the web UI). `None` when the last operation
     /// succeeded (or nothing has failed yet).
@@ -1205,6 +1227,7 @@ impl<'a> Pipeline<'a> {
             disc_id: disc_id.clone(),
             release: release.clone(),
             tracks: build_track_statuses(&self.toc, &items, release.as_ref(), &disc_id),
+            no_paranoia: self.opts.paranoia == crate::config::ParanoiaMode::Disable,
             last_error: None,
         }));
         let _ = self.status_tx.send(shared.lock().unwrap().clone());
@@ -1996,9 +2019,19 @@ async fn do_dae(
                     let prog_cb = prog.clone();
                     let track_no = item.number;
                     let abort_cb = abort_flag.clone();
+                    let paranoia_mode = match opts.paranoia {
+                        crate::config::ParanoiaMode::Full => crate::cdda::ParanoiaMode::FULL,
+                        crate::config::ParanoiaMode::Disable => crate::cdda::ParanoiaMode::DISABLE,
+                    };
                     let lib = tokio::task::spawn_blocking(move || {
                         read_device_track_to_wav(
-                            &device, &entry, &tw, &prog_cb, track_no, &abort_cb,
+                            &device,
+                            &entry,
+                            &tw,
+                            &prog_cb,
+                            track_no,
+                            &abort_cb,
+                            paranoia_mode,
                         )
                     })
                     .await
@@ -2733,6 +2766,13 @@ mod tests {
         assert!(args.contains(&"/dev/cdrom".to_string()));
         assert!(args.contains(&"2".to_string()));
         assert!(args.contains(&"/w/track_02.wav".to_string()));
+        // full paranoia (default): no disable flag
+        assert!(!args.contains(&"-Z".to_string()));
+        // disable: the binary mirror of the lib DISABLE mode
+        let mut o = opts.clone();
+        o.paranoia = crate::config::ParanoiaMode::Disable;
+        let args = rip_command(&o, &item(2), Path::new("/w/track_02.wav"), false);
+        assert!(args.contains(&"-Z".to_string()));
     }
 
     #[test]
@@ -2863,6 +2903,7 @@ mod tests {
             &prog,
             1,
             &Arc::new(AtomicBool::new(false)),
+            crate::cdda::ParanoiaMode::FULL,
         )
         .unwrap();
         // the read callback recorded live progress (all sectors read)
