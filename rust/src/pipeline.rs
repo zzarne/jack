@@ -601,6 +601,13 @@ pub fn read_track_to_wav(
     // blocks) at the configured level (full = default; disable = fast testing)
     let mut paranoia = CddaParanoia::init(drive).map_err(|e| cdda_err(e.to_string()))?;
     paranoia.modeset(paranoia_mode);
+    // device gate: reads run on spawn_blocking threads and track tasks race
+    // them against aborts, so an aborted run's reader can outlive its track
+    // task (state Ready, locks released) and the next run's reader starts
+    // seeking while the previous one still reads — the gate serializes disc
+    // access so two readers never fight over the drive
+    static DEVICE_GATE: Mutex<()> = Mutex::new(());
+    let _gate = DEVICE_GATE.lock().unwrap_or_else(|e| e.into_inner());
     // live progress: the per-sector loop index in read_track (the C callback
     // is atom-based, not per-sector); record the sector fraction for the
     // periodic snapshot overlay
