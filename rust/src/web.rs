@@ -1217,6 +1217,8 @@ td, th { padding: .3rem .5rem; border-bottom: 1px solid #333; text-align: left; 
 .track-progress { display: inline-block; width: 90px; height: 4px; margin-left: .45rem; background: #21324a; border-radius: 2px; overflow: hidden; vertical-align: middle; }
 .track-progress-fill { display: block; height: 100%; background: #58a6ff; }
 .track-progress-pct { margin-left: .35rem; font-size: .75rem; color: #8b949e; }
+/* paranoia correction note beside the DAE badge (what the disc corrected) */
+.corr-note { margin-left: .45rem; font-size: .75rem; color: #6e7681; }
 /* failed-stage reason: inline next to the badge + in the track details */
 .stage-error { color: #ff7b72; font-size: .85em; margin-left: .4rem; }
 .details-error { color: #ff7b72; margin: .3rem 0; }
@@ -2163,6 +2165,15 @@ function renderProgress(s) {
       daeCell.appendChild(label);
     }
     if (t.dae === 'failed' && t.error) daeCell.appendChild(stageError(t.error));
+    // paranoia corrections this read needed (what the disc forced paranoia
+    // to correct); sticky after the track finishes
+    if (t.corrections) {
+      const corr = document.createElement('span');
+      corr.className = 'corr-note';
+      corr.textContent = t.corrections;
+      corr.title = t.corrections;
+      daeCell.appendChild(corr);
+    }
     if (artifactExists(t.number, 'dae')) daeCell.appendChild(deleteButton(s.disc_id, t.number, 'dae'));
     // ENC (badge + inline failure reason + delete the encoded file, when it exists)
     const encCell = tr.insertCell();
@@ -2973,6 +2984,8 @@ mod tests {
         assert!(PAGE.contains("paranoia-chip"));
         // live DAE progress bar (sector fraction + % beside the badge)
         assert!(PAGE.contains("track-progress-fill"));
+        // paranoia correction note beside the DAE badge
+        assert!(PAGE.contains("corr-note"));
         assert!(PAGE.contains("typeof t.progress === 'number'"));
         assert!(PAGE.contains("function selectTrack"));
         assert!(PAGE.contains("/api/select"));
@@ -4033,6 +4046,7 @@ mod tests {
                 dae: DaeStatus::Reading,
                 enc: EncStatus::Pending,
                 progress: None,
+                corrections: None,
                 selected: true,
                 error: Some("encoder failed for track 1: exit status: 127".into()),
                 path: None,
@@ -4047,6 +4061,8 @@ mod tests {
         assert!(json.contains("\"length\":\"04:19.06\""));
         // progress is serialized (null when not reading) for the UI
         assert!(json.contains("\"progress\":null"));
+        // corrections summary is serialized (null when nothing corrected)
+        assert!(json.contains("\"corrections\":null"));
         // the no-paranoia flag rides the snapshot for the UI hint
         assert!(json.contains("\"no_paranoia\":false"));
         // the per-track failure reason serialises (drives the UI error rows)

@@ -543,7 +543,23 @@ pub fn wav_from_pcm(pcm: &[u8]) -> Vec<u8> {
 /// Recorded from the paranoia read callback ([`read_track_to_wav`]) and
 /// overlaid onto snapshots by the periodic progress emitter in [`Pipeline::run`]
 /// while a track is reading.
-pub type ProgressMap = std::collections::HashMap<u32, (usize, usize)>;
+pub type ProgressMap = std::collections::HashMap<u32, (usize, usize, Vec<(&'static str, usize)>)>;
+
+/// Format paranoia correction counts ("read"/"verify" excluded — the fixup
+/// events *are* the corrected reads) as `label=count, …`, sorted by label.
+/// Empty input → empty string (nothing corrected).
+fn fmt_corrections(counts: &[(&str, usize)]) -> String {
+    let mut v: Vec<(&str, usize)> = counts
+        .iter()
+        .copied()
+        .filter(|(l, _)| !matches!(*l, "read" | "verify"))
+        .collect();
+    v.sort_unstable_by_key(|(l, _)| *l);
+    v.iter()
+        .map(|(l, c)| format!("{l}={c}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 pub fn read_device_track_to_wav(
     device: &Path,
@@ -626,13 +642,25 @@ pub fn read_track_to_wav(
     // is atom-based, not per-sector); record the sector fraction for the
     // periodic snapshot overlay
     let prog_cb = prog.clone();
+    // correction histogram (same thread as the callbacks; RefCell is enough)
+    let hist = std::cell::RefCell::new(Vec::<(&'static str, usize)>::new());
     let samples = paranoia
         .read_track(
             entry.region_start() as i64,
             entry.region_length() as i64,
-            &mut |_| {},
+            &mut |ev| {
+                // correction histogram: the C callback is event-driven (one
+                // call per status event), so this is the only record of what
+                // the disc forced paranoia to correct
+                let mut h = hist.borrow_mut();
+                match h.iter_mut().find(|(l, _)| *l == ev.label()) {
+                    Some(e) => e.1 += 1,
+                    None => h.push((ev.label(), 1)),
+                }
+            },
             &mut |done, total| {
-                prog_cb.lock().unwrap().insert(track, (done, total));
+                let counts = hist.borrow().clone();
+                prog_cb.lock().unwrap().insert(track, (done, total, counts));
                 // an abort stops the device read mid-track instead of
                 // waiting it out (the read runs in spawn_blocking, where the
                 // watch race cannot cancel it)
@@ -685,6 +713,10 @@ pub struct TrackStatus {
     /// Live DAE progress (0.0..=1.0, the sector fraction reported by the
     /// paranoia read callback) while the track is reading; `None` otherwise.
     pub progress: Option<f64>,
+    /// Paranoia correction summary for this track's read (fixup-event counts,
+    /// `label=count, …`): what the disc forced paranoia to correct. Set while
+    /// reading and kept once done; `None` when nothing was corrected.
+    pub corrections: Option<String>,
     /// The most recent stage failure reason for this track (e.g. "encoder
     /// failed for track 1: exit status: 127"), so the UI can show *why* it
     /// failed, not just that it did. `None` while no stage has failed.
@@ -743,6 +775,7 @@ pub fn build_track_statuses(
                 dae: item.map(|i| i.dae).unwrap_or_default(),
                 enc: item.map(|i| i.enc).unwrap_or_default(),
                 progress: None,
+                corrections: None,
                 selected: item.is_some(),
                 error: None,
                 path: None,
@@ -1278,9 +1311,16 @@ impl<'a> Pipeline<'a> {
                         let m = prog.lock().unwrap();
                         for t in s.tracks.iter_mut() {
                             if t.dae == DaeStatus::Reading {
-                                t.progress = m.get(&t.number).and_then(|&(r, tot)| {
-                                    (tot > 0).then_some(r as f64 / tot as f64)
-                                });
+                                if let Some(&(r, tot, ref c)) = m.get(&t.number) {
+                                    t.progress = (tot > 0).then_some(r as f64 / tot as f64);
+                                    // live correction counts while reading;
+                                    // never cleared, so the note stays after
+                                    // the track finishes
+                                    let s = fmt_corrections(c);
+                                    if !s.is_empty() {
+                                        t.corrections = Some(s);
+                                    }
+                                }
                             }
                         }
                         s.clone()
@@ -1505,6 +1545,32 @@ impl<'a> Pipeline<'a> {
                         Ok(()) => {
                             report.dae = DaeStatus::Done;
                             let _ = progress::append(&progress_path, &ev(What::DaE, "done"));
+                            // persist + display the paranoia corrections this
+                            // read needed: a progress line (the durable record)
+                            // and the live snapshot track field (the UI note,
+                            // kept sticky after the track finishes)
+                            let counts = prog
+                                .lock()
+                                .unwrap()
+                                .get(&item.number)
+                                .map(|x| x.2.clone());
+                            if let Some(c) = counts.filter(|c| !c.is_empty()) {
+                                let s = fmt_corrections(&c);
+                                if !s.is_empty() {
+                                    let _ = progress::append(
+                                        &progress_path,
+                                        &ev(What::DaE, &format!("corrections: {s}")),
+                                    );
+                                    let mut sh = shared.lock().unwrap();
+                                    if let Some(t) = sh
+                                        .tracks
+                                        .iter_mut()
+                                        .find(|t| t.number == item.number)
+                                    {
+                                        t.corrections = Some(s);
+                                    }
+                                }
+                            }
                             // provenance: record the artifact the DAE stage
                             // produced. OTF encodes straight from the ripper
                             // (no WAV); the two-step path writes the WAV here
@@ -2667,6 +2733,15 @@ mod tests {
     }
 
     #[test]
+    fn fmt_corrections_filters_and_sorts() {
+        // read/verify are the plain passes; the fixup events are the
+        // corrected reads
+        let c = vec![("verify", 3), ("read", 9), ("scratch", 1), ("repair", 2)];
+        assert_eq!(fmt_corrections(&c), "repair=2, scratch=1");
+        assert_eq!(fmt_corrections(&[("read", 5)]), "");
+    }
+
+    #[test]
     fn encoder_targets_probe_shapes() {
         let t = crate::pipeline::encoder_targets();
         assert_eq!(t.len(), 4, "the four built-in encoder targets");
@@ -2927,9 +3002,14 @@ mod tests {
             crate::cdda::ParanoiaMode::FULL,
         )
         .unwrap();
-        // the read callback recorded live progress (all sectors read)
-        let (reads, total) = *prog.lock().unwrap().get(&1).expect("progress recorded");
+        // the read callback recorded live progress (all sectors read) and
+        // the correction histogram (read events at minimum)
+        let (reads, total, counts) = prog.lock().unwrap().get(&1).expect("recorded").clone();
         assert!(reads > 0 && reads <= total, "progress {reads}/{total}");
+        assert!(
+            counts.iter().any(|(l, _)| *l == "read"),
+            "histogram has read"
+        );
         assert_eq!(written, region_blocks * 2352);
         let data = std::fs::read(&wav).unwrap();
         assert_eq!(&data[0..4], b"RIFF");
