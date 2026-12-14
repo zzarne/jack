@@ -153,6 +153,8 @@ async fn serve_mode(opts: Options, rc_path: PathBuf, quiet: bool) -> Result<()> 
     }
 
     let session = Arc::new(SessionManager::new(opts.clone(), rc_path, database));
+    // drive watcher: uevent-driven tray-state probes (+ auto_read)
+    jack_rs::drive::spawn_monitor(session.clone());
     let addr = web::parse_serve_addr(opts.serve.as_deref().unwrap())?;
     web::spawn(addr, session.clone())?;
 

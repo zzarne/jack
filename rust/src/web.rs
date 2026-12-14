@@ -185,6 +185,7 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/health", get(health))
         .route("/api/tabs", get(list_tabs).post(add_tab))
         .route("/api/tabs/{disc}", delete(close_tab))
+        .route("/api/drive", get(get_drive).post(post_drive))
         .route("/api/status", get(get_status))
         .route("/api/events", get(events))
         .route("/cover", get(cover))
@@ -932,6 +933,57 @@ async fn post_control(
     Ok(Json(json!({ "ok": true, "action": action })))
 }
 
+/// `GET /api/drive` — the cached drive state (the watcher refreshes it on
+/// media uevents; polling never touches the drive). `running` reflects any
+/// tab's active rip (the drive button's Stop role).
+async fn get_drive(State(state): State<Arc<WebState>>) -> Json<Value> {
+    let d = state.session.drive();
+    Json(json!({
+        "device": d.device,
+        "media": d.media,
+        "disc_id": d.disc_id,
+        "running": state.session.any_running(),
+    }))
+}
+
+/// `POST /api/drive` — `{"action": "stop"|"eject"|"load"}`:
+/// - `stop`: abort the running rip (the button's role while a tab runs)
+/// - `eject`/`load`: tray ioctls (the ioctl may queue behind a running
+///   read; the watcher's uevent re-probe refreshes the cached state)
+async fn post_drive(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let action = body.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    match action {
+        "stop" => {
+            let disc = state
+                .session
+                .running_disc()
+                .ok_or_else(|| bad_request("no rip is running"))?;
+            let st = state.clone();
+            tokio::task::spawn_blocking(move || st.session.control(&disc, Control::Abort))
+                .await
+                .map_err(|e| internal_err(&e.to_string()))?
+                .map_err(session_err)?;
+        }
+        "eject" | "load" => {
+            // the configured device (the cached state's device only fills
+            // after the first probe)
+            let device = state.session.drive_source().0;
+            let eject = action == "eject";
+            let r = tokio::task::spawn_blocking(move || crate::drive::tray(&device, eject))
+                .await
+                .map_err(|e| internal_err(&e.to_string()))?;
+            r.map_err(|e| internal_err(&format!("tray {action}: {e}")))?;
+        }
+        _ => {
+            return Err(bad_request("action must be 'stop', 'eject', or 'load'"));
+        }
+    }
+    Ok(Json(json!({ "ok": true, "action": action })))
+}
+
 /// Toggle a track's selection: `{"disc": …, "track": N, "selected": bool}`.
 /// Rewrites the tab's `tracks` spec (the selection source of truth), records
 /// the choice to the provenance DB, and refreshes the live snapshot (the
@@ -1466,6 +1518,16 @@ button:disabled { background: #333; color: #888; cursor: default; }
 #btn-add { background: #1d4d1d; color: #7ee787; border: 1px solid #444;
           padding: .3rem .8rem; cursor: pointer; border-radius: .3rem; font: inherit;
           font-weight: 700; }
+/* the tab with an active rip: amber ring (the drive button's Stop role
+   mirrors the same state) */
+.tab.tab-running { border-color: #d29922; box-shadow: inset 0 0 0 1px #d29922; }
+.tab.tab-running .tab-label { color: #ffd75e; }
+/* drive button: role-switches Stop > Eject > Load (the cached /api/drive
+   state; the watcher's uevent probe refreshes it) */
+#btn-drive { background: #222; color: #bbb; border: 1px solid #444;
+          padding: .3rem .7rem; cursor: pointer; border-radius: .3rem; font: inherit; }
+#btn-drive:hover { background: #2d2d2d; color: #fff; }
+#btn-drive[data-role="stop"] { background: #6e2b2b; color: #ffd7d7; border-color: #d29922; }
 /* per-track row controls: play (primary), collapse toggle (subtle), delete */
 .track-play { background: #1d4d8f; color: #fff; border: 0; border-radius: .3rem;
           padding: 0; width: 1.7rem; height: 1.5rem; cursor: pointer; display: inline-flex;
@@ -1562,6 +1624,7 @@ tr.track-details > td { background: #1a1a1a; border-bottom: 1px solid #333;
     <button class="tab" id="tab-global" type="button">Settings</button>
     <button class="tab active" id="tab-library" type="button">Library</button>
     <button id="btn-add" type="button" title="Add a rip — reads the drive's TOC">+</button>
+    <button id="btn-drive" type="button" data-role="" title="Drive">…</button>
   </div>
   <div id="now-playing" style="display:none">
     <span id="np-title"></span>
@@ -1679,6 +1742,8 @@ tr.track-details > td { background: #1a1a1a; border-bottom: 1px solid #333;
 <form id="settings-form">
   <label for="f-device" class="wide">device (cdrom drive or disc image; the + button reads this)</label>
   <input id="f-device" name="device" type="text" class="wide">
+  <label for="f-auto_read" class="wide">auto-read (a disc closing in the drive runs the + flow automatically — adds/refreshes its tab; an already-open tab is just selected)</label>
+  <input id="f-auto_read" name="auto_read" type="checkbox">
   <div class="wide targets-wide">
     <span class="targets-label">targets (what this rip produces; uninstalled encoders are disabled)</span>
     <div class="targets-row"><label for="f-keep_wavs">keep WAV (.wav)</label><input id="f-keep_wavs" name="keep_wavs" type="checkbox"><span class="targets-hint" id="hint-wav"></span></div>
@@ -1799,6 +1864,9 @@ function renderTabBar() {
     btn.querySelector('.tab-label').textContent = t.label || t.disc_id;
     btn.classList.toggle('active', selected === t.disc_id);
     btn.dataset.state = t.state;
+    // the tab with an active rip: amber ring (the drive button's Stop role
+    // mirrors the same state)
+    btn.classList.toggle('tab-running', t.state === 'running');
   }
   document.getElementById('tab-global').classList.toggle('active', selected === 'global');
   document.getElementById('tab-library').classList.toggle('active', selected === 'library');
@@ -1880,12 +1948,48 @@ function closeTab(disc) {
   }).catch(() => {});
 }
 
-// the tab bar's static buttons (Settings, Library, +) are not created by
-// renderTabBar, so wire their clicks here; the script runs after the tabbar
-// markup, so they exist
+// the tab bar's static buttons (Settings, Library, +, drive) are not created
+// by renderTabBar, so wire their clicks here; the script runs after the
+// tabbar markup, so they exist
 document.getElementById('tab-global').addEventListener('click', () => selectTab('global'));
 document.getElementById('tab-library').addEventListener('click', () => selectTab('library'));
 document.getElementById('btn-add').addEventListener('click', () => addTab());
+
+// --- drive button: Stop > Eject > Load (the cached /api/drive state; the
+// watcher's uevent probe refreshes it — polling never touches the drive) ---
+async function refreshDrive() {
+  let d;
+  try {
+    d = await (await fetch('/api/drive')).json();
+  } catch (e) {
+    return;
+  }
+  const b = document.getElementById('btn-drive');
+  if (d.running) {
+    b.dataset.role = 'stop';
+    b.textContent = '■ Stop';
+    b.title = 'Stop the running rip (the disc stays until eject)';
+  } else if (d.media) {
+    b.dataset.role = 'eject';
+    b.textContent = '⏏ Eject';
+    b.title = 'Eject ' + (d.device || 'the drive');
+  } else {
+    b.dataset.role = 'load';
+    b.textContent = '⏏ Load';
+    b.title = 'Close the tray' + (d.device ? ' (' + d.device + ')' : '');
+  }
+}
+document.getElementById('btn-drive').addEventListener('click', () => {
+  const role = document.getElementById('btn-drive').dataset.role || 'load';
+  const action = role === 'stop' ? 'stop' : role; // 'eject' | 'load'
+  fetch('/api/drive', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action }),
+  })
+    .then(() => refreshDrive())
+    .catch(() => {});
+});
 
 // --- settings ---
 function loadSettings(disc) {
@@ -3257,6 +3361,9 @@ setView(viewMode); // restore the persisted view mode on load
 refreshTabs().then(() => selectTab('library'));
 // keep the tab bar fresh while backgrounds run (fill / rip transitions)
 setInterval(refreshTabs, 2000);
+// keep the drive button's role fresh (tray changes + rip transitions)
+refreshDrive();
+setInterval(refreshDrive, 2000);
 </script>
 </body>
 </html>
@@ -3481,6 +3588,13 @@ mod tests {
         assert!(PAGE.contains("/api/settings?disc="));
         // the tabs endpoints (list / add / close)
         assert!(PAGE.contains("/api/tabs"));
+        // the drive button: role machine (Stop > Eject > Load) over the
+        // cached /api/drive state, the active-rip tab highlight, auto-read
+        assert!(PAGE.contains("id=\"btn-drive\""));
+        assert!(PAGE.contains("function refreshDrive"));
+        assert!(PAGE.contains("/api/drive"));
+        assert!(PAGE.contains("tab-running"));
+        assert!(PAGE.contains("id=\"f-auto_read\""));
     }
 
     // -- endpoint tests (handlers called directly, no server) --
@@ -3570,6 +3684,54 @@ mod tests {
         {
             Err((status, _)) => assert_eq!(status, StatusCode::BAD_REQUEST),
             Ok(_) => panic!("unknown action should be rejected"),
+        }
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[tokio::test]
+    async fn drive_endpoint_shape() {
+        let (session, wd) = web_session("drive");
+        let state = Arc::new(WebState {
+            allow_any_host: false,
+            instance: "test-instance".to_string(),
+            started: std::time::Instant::now(),
+            session: session.clone(),
+            token: "test-token".to_string(),
+            allowed_hosts: vec![
+                "localhost".to_string(),
+                "127.0.0.1".to_string(),
+                "::1".to_string(),
+            ],
+        });
+        // GET: the cached state + the running flag (nothing probed/open yet)
+        let Json(v) = get_drive(State(state.clone())).await;
+        assert!(v.get("device").is_some());
+        assert_eq!(v["media"], false);
+        assert!(v.get("disc_id").is_some());
+        assert_eq!(v["running"], false);
+        // POST stop with nothing running → 400; unknown action → 400
+        match post_drive(State(state.clone()), Json(json!({ "action": "stop" }))).await {
+            Err((status, _)) => assert_eq!(status, StatusCode::BAD_REQUEST),
+            Ok(_) => panic!("stop without a running rip should be rejected"),
+        }
+        match post_drive(State(state.clone()), Json(json!({ "action": "bogus" }))).await {
+            Err((status, _)) => assert_eq!(status, StatusCode::BAD_REQUEST),
+            Ok(_) => panic!("unknown action should be rejected"),
+        }
+        // eject/load through a file device (the no-tray test seam): ok
+        let img = wd.join("drive.bin");
+        std::fs::write(&img, [0u8; 16]).unwrap();
+        session
+            .set_settings(
+                None,
+                &HashMap::from([("device".to_string(), img.to_string_lossy().into_owned())]),
+            )
+            .unwrap();
+        for action in ["eject", "load"] {
+            let Json(v) = post_drive(State(state.clone()), Json(json!({ "action": action })))
+                .await
+                .unwrap();
+            assert_eq!(v["action"], action);
         }
         let _ = std::fs::remove_dir_all(&wd);
     }

@@ -21,6 +21,7 @@ pub mod cdtime;
 pub mod config;
 pub mod db;
 pub mod discid;
+pub mod drive;
 pub mod fsafety;
 pub mod genre;
 pub mod library;

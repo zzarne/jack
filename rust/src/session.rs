@@ -49,6 +49,7 @@ use crate::workdir;
 /// The global tab edits the full set; the CD tab edits [`CD_EDITABLE`].
 pub const EDITABLE: &[&str] = &[
     "device",
+    "auto_read",
     "encoder_name",
     "targets",
     "vbr",
@@ -249,6 +250,9 @@ pub struct SessionManager {
     tabs: Mutex<Vec<Arc<RipTab>>>,
     /// Provenance database (shared by every tab's rip).
     db: Arc<Db>,
+    /// Cached drive state (the uevent watcher's probes refresh it;
+    /// `GET /api/drive` reads it — cheap, never touches the drive).
+    drive: Mutex<crate::drive::DriveState>,
 }
 
 /// Outcome of a Start request: the rip spawned, or a stale-tab disc
@@ -269,7 +273,42 @@ impl SessionManager {
             rc_path,
             tabs: Mutex::new(Vec::new()),
             db,
+            drive: Mutex::new(crate::drive::DriveState::default()),
         }
+    }
+
+    /// The cached drive state (cheap read — never touches the drive).
+    pub fn drive(&self) -> crate::drive::DriveState {
+        self.drive.lock().unwrap().clone()
+    }
+
+    /// Replace the cached drive state (the watcher's probe results).
+    pub fn set_drive(&self, state: crate::drive::DriveState) {
+        *self.drive.lock().unwrap() = state;
+    }
+
+    /// The drive source for probes: the configured device, TOC effort and
+    /// the auto_read flag. The watcher re-reads these per probe, so
+    /// settings edits take effect without a restart.
+    pub fn drive_source(&self) -> (String, crate::config::TocEffort, bool) {
+        let opts = self.global.lock().unwrap();
+        (opts.device.clone(), opts.toc_effort.clone(), opts.auto_read)
+    }
+
+    /// Whether any tab has an active rip (the watcher defers its probes;
+    /// the drive button offers Stop).
+    pub fn any_running(&self) -> bool {
+        self.running_disc().is_some()
+    }
+
+    /// The disc id of the running tab (the global Stop target), if any.
+    pub fn running_disc(&self) -> Option<String> {
+        self.tabs
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|t| t.state.lock().unwrap().is_active())
+            .map(|t| t.disc_id.clone())
     }
 
     /// The provenance database shared by every tab's rip (read access for
@@ -1382,24 +1421,24 @@ mod tests {
         // The guard compares the drive TOC against the tab's and every open
         // tab's / every release's jack.toc.
         let wd = temp_workdir("guard");
-        let imgA = wd.join("a.bin");
-        let imgB = wd.join("b.bin");
-        for (path, blocks) in [(&imgA, 500u64), (&imgB, 700u64)] {
+        let img_a = wd.join("a.bin");
+        let img_b = wd.join("b.bin");
+        for (path, blocks) in [(&img_a, 500u64), (&img_b, 700u64)] {
             let raw: Vec<u8> = (0..blocks * 2352).map(|i| ((i * 37) % 256) as u8).collect();
             std::fs::write(path, raw).unwrap();
         }
         let effort = Options::default().toc_effort;
-        let tocA = crate::toc::read_device_toc(imgA.to_str().unwrap(), effort.clone()).unwrap();
-        let tocB = crate::toc::read_device_toc(imgB.to_str().unwrap(), effort).unwrap();
+        let toc_a = crate::toc::read_device_toc(img_a.to_str().unwrap(), effort.clone()).unwrap();
+        let toc_b = crate::toc::read_device_toc(img_b.to_str().unwrap(), effort).unwrap();
         let db = Arc::new(crate::db::Db::open(&wd.join("jack.db")).unwrap());
         let mut opts = Options::default();
-        opts.device = imgA.to_string_lossy().into_owned();
+        opts.device = img_a.to_string_lossy().into_owned();
         let session = SessionManager::new(opts, wd.join("rc"), db.clone());
-        let tab = session.add_tab(tocA.clone()).unwrap();
+        let tab = session.add_tab(toc_a.clone()).unwrap();
         // simulate the swap: the tab still holds A, the drive now holds B
         {
             let mut o = tab.opts.lock().unwrap();
-            o.device = imgB.to_string_lossy().into_owned();
+            o.device = img_b.to_string_lossy().into_owned();
             o.from_image = None;
             o.from_tocfile = None;
         }
@@ -1407,12 +1446,12 @@ mod tests {
         match session.start_checked(&tab.disc_id).unwrap() {
             StartOutcome::Confirm(c) => {
                 assert_eq!(c["kind"], "unknown");
-                assert_eq!(c["disc_id"], crate::discid::from_toc(&tocB).musicbrainz);
+                assert_eq!(c["disc_id"], crate::discid::from_toc(&toc_b).musicbrainz);
             }
             other => panic!("expected a confirm, got {other:?}"),
         }
         // known: another open tab holds B
-        let t2 = session.add_tab(tocB.clone()).unwrap();
+        let t2 = session.add_tab(toc_b.clone()).unwrap();
         match session.start_checked(&tab.disc_id).unwrap() {
             StartOutcome::Confirm(c) => {
                 assert_eq!(c["kind"], "known");
@@ -1424,11 +1463,11 @@ mod tests {
         session.close(&t2.disc_id).await.unwrap();
         let dir = wd.join("ripped");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(crate::workdir::TOC_FILE), tocB.to_cdrdao()).unwrap();
+        std::fs::write(dir.join(crate::workdir::TOC_FILE), toc_b.to_cdrdao()).unwrap();
         assert!(
             SessionManager::toc_layout_eq(
                 &crate::toc::parse_cdrdao_toc(&dir.join(crate::workdir::TOC_FILE)).unwrap(),
-                &tocB,
+                &toc_b,
             ),
             "jack.toc round-trip preserves the layout"
         );
@@ -1449,10 +1488,12 @@ mod tests {
             }
             other => panic!("expected a confirm, got {other:?}"),
         }
-        // matching disc (drive back to A): no guard, the rip starts
+        // matching disc (drive back to A): no guard, the rip starts. Wait
+        // for the fill stage first (a Filling tab rejects Start: Preparing)
+        session.wait_filled(&tab.disc_id).await.ok();
         {
             let mut o = tab.opts.lock().unwrap();
-            o.device = imgA.to_string_lossy().into_owned();
+            o.device = img_a.to_string_lossy().into_owned();
         }
         match session.start_checked(&tab.disc_id).unwrap() {
             StartOutcome::Started(t) => assert!(Arc::ptr_eq(&t, &tab)),

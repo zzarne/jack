@@ -377,6 +377,13 @@ pub struct Cli {
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     pub start_now: Option<bool>,
 
+    /// Serve mode: when a disc closes in the drive's tray (and at startup
+    /// with a disc seated), run the `+` flow automatically — add a tab for
+    /// the disc (dedup: an already-open tab is just selected).
+    /// [default: false]
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub auto_read: Option<bool>,
+
     // -- misc --
     /// Print the full version / build-info banner and exit
     #[arg(short = 'V', long)]
@@ -725,6 +732,10 @@ pub struct Options {
     /// (read the drive's TOC and begin) instead of booting idle. Transient —
     /// not persisted to rc by `--save`.
     pub start_now: bool,
+    /// Serve-mode behavior: a disc closing in the tray (and a boot with a
+    /// disc seated) runs the `+` flow automatically (add a tab, dedup by
+    /// disc id). Persisted to rc.
+    pub auto_read: bool,
     // misc
     pub debug: bool,
     pub force: bool,
@@ -784,6 +795,7 @@ impl Default for Options {
             terminal: TerminalBackend::default(),
             serve: None,
             start_now: false,
+            auto_read: false,
             debug: false,
             force: false,
             overwrite: false,
@@ -956,6 +968,7 @@ impl Options {
             }
             "serve" => self.serve = Some(need_value(key, value)?.to_string()),
             "start_now" => self.start_now = need_bool(key, value)?,
+            "auto_read" => self.auto_read = need_bool(key, value)?,
             "debug" => self.debug = need_bool(key, value)?,
             "force" => self.force = need_bool(key, value)?,
             "overwrite" => self.overwrite = need_bool(key, value)?,
@@ -1098,6 +1111,9 @@ impl Options {
         if let Some(v) = cli.start_now {
             self.start_now = v;
         }
+        if let Some(v) = cli.auto_read {
+            self.auto_read = v;
+        }
         if let Some(v) = cli.debug {
             self.debug = v;
         }
@@ -1185,6 +1201,7 @@ impl Options {
         add("server", format!("{:?}", self.server).to_lowercase());
         add("non_interactive", self.non_interactive.to_string());
         add("terminal", format!("{:?}", self.terminal).to_lowercase());
+        add("auto_read", self.auto_read.to_string());
         if let Some(v) = self.serve.clone() {
             add("serve", v);
         }
@@ -1677,6 +1694,32 @@ quality: 7
         assert_eq!(opts.get("vbr").as_deref(), Some("true"));
         assert_eq!(opts.get("tracks"), None); // unset option omitted
         assert_eq!(opts.get("nope"), None);
+    }
+
+    #[test]
+    fn auto_read_flag_and_roundtrip() {
+        // default off; the flag turns it on (bare or with a value)
+        let cli = Cli::parse_from(["jack-rs"]);
+        let (opts, _) = Options::from_parts(&cli, &[], &[]);
+        assert!(!opts.auto_read);
+        for args in [
+            vec!["jack-rs", "--auto-read"],
+            vec!["jack-rs", "--auto-read", "true"],
+        ] {
+            let cli = Cli::parse_from(&args);
+            let (opts, w) = Options::from_parts(&cli, &[], &[]);
+            assert!(w.is_empty());
+            assert!(opts.auto_read);
+        }
+        // rc: bare key = true, explicit false; persisted via rc_entries (`get`)
+        let mut o = Options::default();
+        o.apply_rc(&RcEntry::new("auto_read", None)).unwrap();
+        assert!(o.auto_read);
+        assert_eq!(o.get("auto_read").as_deref(), Some("true"));
+        o.apply_rc(&RcEntry::new("auto_read", Some("false".into())))
+            .unwrap();
+        assert!(!o.auto_read);
+        assert_eq!(o.get("auto_read").as_deref(), Some("false"));
     }
 
     #[test]
