@@ -1293,6 +1293,9 @@ button:disabled { background: #333; color: #888; cursor: default; }
 .targets-label { color: #8b949e; font-size: .85rem; }
 .targets-row { display: flex; align-items: center; gap: .5rem; }
 .targets-hint { color: #d29922; font-size: .8rem; }
+/* the paranoia hint is a bare span: give it its own full-width grid row so
+   it does not shift every following label/field pair by one cell */
+#hint-paranoia { grid-column: 1 / -1; }
 .topbar { display: flex; justify-content: space-between; align-items: center;
           flex-wrap: wrap; gap: .6rem; margin-bottom: .8rem; }
 .view-toggle { display: inline-flex; border: 1px solid #444; border-radius: .3rem;
