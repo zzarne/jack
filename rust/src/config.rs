@@ -1497,7 +1497,6 @@ quality: 7
     }
 
     #[test]
-    #[test]
     fn paranoia_default_and_round_trip() {
         assert_eq!(Options::default().paranoia, ParanoiaMode::Full);
         assert_eq!(format!("{:?}", ParanoiaMode::Full).to_lowercase(), "full");
