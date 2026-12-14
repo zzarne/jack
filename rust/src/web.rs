@@ -2169,21 +2169,11 @@ function renderProgress(s) {
   document.getElementById('sum').textContent =
     'DAE ' + dae + '/' + s.tracks.length + ' · ENC ' + enc + '/' + s.tracks.length +
     ' · errors ' + err + (aborted ? ' · aborted ' + aborted : '');
-  // contextual Start/Resume: once some track has progressed, the button says
-  // Resume and reports what a restart will do (resume N · skip M)
-  const ripBtn = document.getElementById('btn-rip');
-  if (ripBtn) {
-    const someDone = s.tracks.some((t) => t.dae === 'done' || t.enc === 'done');
-    const fullyDone = s.tracks.filter((t) => t.enc === 'done').length;
-    const resumeN = s.tracks.filter((t) => t.selected && t.enc !== 'done').length;
-    if (someDone) {
-      ripBtn.textContent = 'Resume';
-      ripBtn.title = 'resume ' + resumeN + ' · skip ' + fullyDone;
-    } else {
-      ripBtn.textContent = 'Start';
-      ripBtn.title = '';
-    }
-  }
+  // the button label is owned by updateRipButton (the single writer: lifecycle
+  // state + resume-awareness from lastSnapshot, which render() set above);
+  // a second writer here fought it — Resume on every snapshot vs Abort while
+  // running — toggling the label mid-rip
+  updateRipButton();
 }
 function renderTui(s) {
   // header bar (mirrors the curses reverse-video header)
@@ -2486,10 +2476,11 @@ function updateRipButton() {
   const t = tabs.find(t => t.disc_id === selected);
   if (selected === 'global' || !t) { btn.textContent = 'Start'; btn.title = ''; btn.disabled = true; return; }
   btn.disabled = false;
-  // contextual Start/Resume (same rule as the snapshot render): once a
-  // track has progressed (DAE/ENC done), the button says Resume and
-  // reports what a restart will do (resume N · skip M). Without this the
-  // lifecycle switch below would clobber the Resume label set by render.
+  // contextual Start/Resume: once a track has progressed (DAE/ENC done) and
+  // the tab is not running, the button says Resume and reports what a
+  // restart will do (resume N · skip M). This is the single writer for the
+  // label (renderProgress delegates here); the lifecycle switch below only
+  // runs when the resume rule does not apply.
   const tracks = lastSnapshot && lastSnapshot.tracks;
   if (t.state !== 'running' && tracks && tracks.some(x => x.dae === 'done' || x.enc === 'done')) {
     const fullyDone = tracks.filter(x => x.enc === 'done').length;
