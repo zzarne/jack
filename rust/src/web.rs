@@ -1213,6 +1213,10 @@ h2 { font-size: 1rem; font-weight: 600; color: #9cf; margin-top: 2rem; }
 table { border-collapse: collapse; width: 100%; margin: 1rem 0; }
 td, th { padding: .3rem .5rem; border-bottom: 1px solid #333; text-align: left; }
 .badge { padding: .1rem .5rem; border-radius: .6rem; font-size: .8rem; }
+/* live DAE progress: thin bar + % beside the badge while the track reads */
+.track-progress { display: inline-block; width: 90px; height: 4px; margin-left: .45rem; background: #21324a; border-radius: 2px; overflow: hidden; vertical-align: middle; }
+.track-progress-fill { display: block; height: 100%; background: #58a6ff; }
+.track-progress-pct { margin-left: .35rem; font-size: .75rem; color: #8b949e; }
 /* failed-stage reason: inline next to the badge + in the track details */
 .stage-error { color: #ff7b72; font-size: .85em; margin-left: .4rem; }
 .details-error { color: #ff7b72; margin: .3rem 0; }
@@ -2118,6 +2122,21 @@ function renderProgress(s) {
     // DAE (badge + inline failure reason + delete the wav, when it exists)
     const daeCell = tr.insertCell();
     daeCell.appendChild(badge(t.dae, t.error));
+    // live DAE progress (sector fraction from the read callback) while reading
+    if (t.dae === 'reading' && typeof t.progress === 'number') {
+      const pct = Math.round(t.progress * 100);
+      const bar = document.createElement('span');
+      bar.className = 'track-progress';
+      const fill = document.createElement('span');
+      fill.className = 'track-progress-fill';
+      fill.style.width = pct + '%';
+      bar.appendChild(fill);
+      daeCell.appendChild(bar);
+      const label = document.createElement('span');
+      label.className = 'track-progress-pct';
+      label.textContent = pct + '%';
+      daeCell.appendChild(label);
+    }
     if (t.dae === 'failed' && t.error) daeCell.appendChild(stageError(t.error));
     if (artifactExists(t.number, 'dae')) daeCell.appendChild(deleteButton(s.disc_id, t.number, 'dae'));
     // ENC (badge + inline failure reason + delete the encoded file, when it exists)
@@ -2914,6 +2933,9 @@ mod tests {
         assert!(PAGE.contains("<th title=\"select\"></th>"));
         assert!(PAGE.contains("cb.type = 'checkbox'"));
         assert!(PAGE.contains("cb.checked = t.selected"));
+        // live DAE progress bar (sector fraction + % beside the badge)
+        assert!(PAGE.contains("track-progress-fill"));
+        assert!(PAGE.contains("typeof t.progress === 'number'"));
         assert!(PAGE.contains("function selectTrack"));
         assert!(PAGE.contains("/api/select"));
     }
@@ -3972,6 +3994,7 @@ mod tests {
                 length: "04:19.06".into(),
                 dae: DaeStatus::Reading,
                 enc: EncStatus::Pending,
+                progress: None,
                 selected: true,
                 error: Some("encoder failed for track 1: exit status: 127".into()),
                 path: None,
@@ -3983,6 +4006,8 @@ mod tests {
         assert!(json.contains("\"dae\":\"reading\""));
         assert!(json.contains("\"selected\":true"));
         assert!(json.contains("\"length\":\"04:19.06\""));
+        // progress is serialized (null when not reading) for the UI
+        assert!(json.contains("\"progress\":null"));
         // the per-track failure reason serialises (drives the UI error rows)
         assert!(json.contains("encoder failed for track 1: exit status: 127"));
         // the unused imports keep the test honest about the types involved

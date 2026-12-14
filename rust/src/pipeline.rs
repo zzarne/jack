@@ -19,6 +19,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -530,10 +531,18 @@ pub fn wav_from_pcm(pcm: &[u8]) -> Vec<u8> {
 /// reader. Only available with the `system-paranoia` feature; without it,
 /// device reads use the external ripper binary.
 #[cfg(system_paranoia)]
+/// Per-track live DAE progress: track number → (sectors read, total sectors).
+/// Recorded from the paranoia read callback ([`read_track_to_wav`]) and
+/// overlaid onto snapshots by the periodic progress emitter in [`Pipeline::run`]
+/// while a track is reading.
+pub type ProgressMap = std::collections::HashMap<u32, (usize, usize)>;
+
 pub fn read_device_track_to_wav(
     device: &Path,
     entry: &TocEntry,
     wav: &Path,
+    prog: &Arc<Mutex<ProgressMap>>,
+    track: u32,
 ) -> Result<u64, PipelineError> {
     let device_str = device.to_string_lossy();
     let mut drive = CddaDrive::identify(&device_str, false).map_err(|e| PipelineError::Cdda {
@@ -544,7 +553,7 @@ pub fn read_device_track_to_wav(
         device: device.to_path_buf(),
         message: e.to_string(),
     })?;
-    read_track_to_wav(&mut drive, entry, wav)
+    read_track_to_wav(&mut drive, entry, wav, prog, track)
 }
 
 /// Read `entry`'s region from an already-opened `drive` with full paranoia
@@ -557,8 +566,10 @@ pub fn read_track_to_wav(
     drive: &mut CddaDrive,
     entry: &TocEntry,
     wav: &Path,
+    prog: &Arc<Mutex<ProgressMap>>,
+    track: u32,
 ) -> Result<u64, PipelineError> {
-    use crate::cdda::{CddaParanoia, ParanoiaMode};
+    use crate::cdda::{CddaParanoia, ParanoiaEvent, ParanoiaMode};
 
     let device_path = drive.device().to_path_buf();
     let cdda_err = |message: String| PipelineError::Cdda {
@@ -570,11 +581,24 @@ pub fn read_track_to_wav(
     // (start block → length blocks)
     let mut paranoia = CddaParanoia::init(drive).map_err(|e| cdda_err(e.to_string()))?;
     paranoia.modeset(ParanoiaMode::FULL);
+    // live progress: one READ callback event per sector read; record the
+    // sector fraction for the periodic snapshot overlay
+    let total = entry.region_length() as usize;
+    let mut reads = 0usize;
+    let prog_cb = prog.clone();
     let samples = paranoia
         .read_track(
             entry.region_start() as i64,
             entry.region_length() as i64,
-            &mut |_| {},
+            &mut |ev| {
+                if matches!(ev, ParanoiaEvent::Read) {
+                    reads += 1;
+                    prog_cb
+                        .lock()
+                        .unwrap()
+                        .insert(track, (reads.min(total), total));
+                }
+            },
         )
         .map_err(|e| cdda_err(e.to_string()))?;
 
@@ -619,6 +643,9 @@ pub struct TrackStatus {
     pub length: String,
     pub dae: DaeStatus,
     pub enc: EncStatus,
+    /// Live DAE progress (0.0..=1.0, the sector fraction reported by the
+    /// paranoia read callback) while the track is reading; `None` otherwise.
+    pub progress: Option<f64>,
     /// The most recent stage failure reason for this track (e.g. "encoder
     /// failed for track 1: exit status: 127"), so the UI can show *why* it
     /// failed, not just that it did. `None` while no stage has failed.
@@ -672,6 +699,7 @@ pub fn build_track_statuses(
                 length: CDTime::from_blocks(e.length).to_display_string(),
                 dae: item.map(|i| i.dae).unwrap_or_default(),
                 enc: item.map(|i| i.enc).unwrap_or_default(),
+                progress: None,
                 selected: item.is_some(),
                 error: None,
                 path: None,
@@ -1169,6 +1197,43 @@ impl<'a> Pipeline<'a> {
         }));
         let _ = self.status_tx.send(shared.lock().unwrap().clone());
 
+        // live DAE progress: the paranoia read callback records per-track
+        // sector fractions in `prog`; a periodic task overlays them onto the
+        // shared snapshot while a track is reading (stage-transition emits
+        // carry no progress). Stops when the run returns.
+        let prog = Arc::new(Mutex::new(ProgressMap::new()));
+        let progress_stop = Arc::new(AtomicBool::new(false));
+        {
+            let prog = prog.clone();
+            let shared = shared.clone();
+            let status_tx = self.status_tx.clone();
+            let stop = progress_stop.clone();
+            tokio::spawn(async move {
+                loop {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    let snap = {
+                        let mut s = shared.lock().unwrap();
+                        if !s.tracks.iter().any(|t| t.dae == DaeStatus::Reading) {
+                            continue;
+                        }
+                        let m = prog.lock().unwrap();
+                        for t in s.tracks.iter_mut() {
+                            if t.dae == DaeStatus::Reading {
+                                t.progress = m.get(&t.number).and_then(|&(r, tot)| {
+                                    (tot > 0).then_some(r as f64 / tot as f64)
+                                });
+                            }
+                        }
+                        s.clone()
+                    };
+                    let _ = status_tx.send(snap);
+                }
+            });
+        }
+
         // pipeline control (curses keys / web controls): a handler task applies
         // UI commands — abort cancels the track work; the refresh commands
         // re-query / re-fetch (bypassing the caches), update the live shared
@@ -1265,6 +1330,7 @@ impl<'a> Pipeline<'a> {
             let disc_id = disc_id.clone();
             let status_tx = self.status_tx.clone();
             let shared = shared.clone();
+            let prog = prog.clone();
             let art_shared = self.art_shared.clone();
             let source_path = source_path.clone();
             let db = db.clone();
@@ -1364,7 +1430,8 @@ impl<'a> Pipeline<'a> {
                                 )
                                 .await
                             } else {
-                                do_dae(&item, &entry, image.as_deref(), &opts, &workdir).await
+                                do_dae(&item, &entry, image.as_deref(), &opts, &workdir, &prog)
+                                    .await
                             }
                         } => r,
                         _ = wait_abort(abort_rx.clone()) => Err(PipelineError::Aborted),
@@ -1689,6 +1756,7 @@ impl<'a> Pipeline<'a> {
             &progress_path,
             &ProgressEvent::new(TrackKey::All, What::AllDone, "all done"),
         );
+        progress_stop.store(true, Ordering::Relaxed);
         Ok(Report {
             workdir: self.workdir.to_path_buf(),
             tracks,
@@ -1877,7 +1945,10 @@ async fn do_dae(
     image: Option<&Path>,
     opts: &Options,
     workdir: &Path,
+    prog: &Arc<Mutex<ProgressMap>>,
 ) -> Result<(), PipelineError> {
+    // only the lib backend reports live read progress (the paranoia callback)
+    let _ = prog;
     let wav = item.wav_path(workdir);
     let temp_wav = crate::fsafety::temp_path(workdir, &format!("{}.wav", item.name));
     let extracted = async {
@@ -1899,8 +1970,10 @@ async fn do_dae(
                     let device = PathBuf::from(&opts.device);
                     let entry = entry.clone();
                     let tw = temp_wav.clone();
+                    let prog_cb = prog.clone();
+                    let track_no = item.number;
                     let lib = tokio::task::spawn_blocking(move || {
-                        read_device_track_to_wav(&device, &entry, &tw)
+                        read_device_track_to_wav(&device, &entry, &tw, &prog_cb, track_no)
                     })
                     .await
                     .map_err(|e| PipelineError::Join(e.to_string()))?;
@@ -2747,7 +2820,11 @@ mod tests {
         // test interface (no real hardware needed)
         let mut drive = crate::cdda::CddaDrive::identify_test(&device.to_string_lossy()).unwrap();
         drive.open().unwrap();
-        let written = read_track_to_wav(&mut drive, &entry, &wav).unwrap();
+        let prog = Arc::new(Mutex::new(ProgressMap::new()));
+        let written = read_track_to_wav(&mut drive, &entry, &wav, &prog, 1).unwrap();
+        // the read callback recorded live progress (all sectors read)
+        let (reads, total) = *prog.lock().unwrap().get(&1).expect("progress recorded");
+        assert!(reads > 0 && reads <= total, "progress {reads}/{total}");
         assert_eq!(written, region_blocks * 2352);
         let data = std::fs::read(&wav).unwrap();
         assert_eq!(&data[0..4], b"RIFF");
@@ -3838,6 +3915,7 @@ mod tests {
             Some(image.as_path()),
             &Options::default(),
             &dir,
+            &Arc::new(Mutex::new(ProgressMap::new())),
         )
         .await
         .unwrap();
