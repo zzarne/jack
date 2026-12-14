@@ -569,7 +569,7 @@ pub fn read_track_to_wav(
     prog: &Arc<Mutex<ProgressMap>>,
     track: u32,
 ) -> Result<u64, PipelineError> {
-    use crate::cdda::{CddaParanoia, ParanoiaEvent, ParanoiaMode};
+    use crate::cdda::{CddaParanoia, ParanoiaMode};
 
     let device_path = drive.device().to_path_buf();
     let cdda_err = |message: String| PipelineError::Cdda {
@@ -581,23 +581,17 @@ pub fn read_track_to_wav(
     // (start block → length blocks)
     let mut paranoia = CddaParanoia::init(drive).map_err(|e| cdda_err(e.to_string()))?;
     paranoia.modeset(ParanoiaMode::FULL);
-    // live progress: one READ callback event per sector read; record the
-    // sector fraction for the periodic snapshot overlay
-    let total = entry.region_length() as usize;
-    let mut reads = 0usize;
+    // live progress: the per-sector loop index in read_track (the C callback
+    // is atom-based, not per-sector); record the sector fraction for the
+    // periodic snapshot overlay
     let prog_cb = prog.clone();
     let samples = paranoia
         .read_track(
             entry.region_start() as i64,
             entry.region_length() as i64,
-            &mut |ev| {
-                if matches!(ev, ParanoiaEvent::Read) {
-                    reads += 1;
-                    prog_cb
-                        .lock()
-                        .unwrap()
-                        .insert(track, (reads.min(total), total));
-                }
+            &mut |_| {},
+            &mut |done, total| {
+                prog_cb.lock().unwrap().insert(track, (done, total));
             },
         )
         .map_err(|e| cdda_err(e.to_string()))?;

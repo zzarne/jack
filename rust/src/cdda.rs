@@ -28,9 +28,16 @@
 //! paranoia.modeset(ParanoiaMode::FULL);
 //! // read track 1 (starts at sector 0 after a rebased TOC), 17540 sectors
 //! let samples = paranoia
-//!     .read_track(0, 17540, &mut |ev| {
-//!         // ev is a ParanoiaEvent: Read / Verify / Skip / Scratch / ...
-//!     })
+//!     .read_track(
+//!         0,
+//!         17540,
+//!         &mut |ev| {
+//!             // ev is a ParanoiaEvent: Read / Verify / Skip / Scratch / ...
+//!         },
+//!         &mut |done, total| {
+//!             // per-sector progress: done/total
+//!         },
+//!     )
 //!     .unwrap();
 //! ```
 #![allow(clippy::needless_doctest_main)]
@@ -686,19 +693,24 @@ impl CddaParanoia {
     }
 
     /// Read `nsectors` consecutive sectors starting at `start_sector` (it
-    /// seeks first), with error correction. Returns `nsectors * 1176` `i16`
-    /// samples. `callback` receives each status event across the whole read.
+    /// seeks first), with error correction. `callback` receives each status
+    /// event across the whole read; `on_progress` is called once per sector
+    /// with (sectors done, total) — the per-sector loop index is the true
+    /// progress signal: the C callback is atom-based, not per-sector.
     pub fn read_track(
         &mut self,
         start_sector: i64,
         nsectors: i64,
         callback: &mut dyn FnMut(ParanoiaEvent),
+        on_progress: &mut dyn FnMut(usize, usize),
     ) -> Result<Vec<i16>, CddaError> {
         self.seek(start_sector, SeekMode::Set);
         let mut out = Vec::with_capacity((nsectors * sys::CD_FRAMEWORDS as i64) as usize);
-        for _ in 0..nsectors {
+        let total = nsectors as usize;
+        for i in 0..total {
             let sector = self.read_limited(callback, sys::MAX_RETRIES)?;
             out.extend_from_slice(&sector);
+            on_progress(i + 1, total);
         }
         Ok(out)
     }
