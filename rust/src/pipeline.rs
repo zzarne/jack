@@ -717,6 +717,10 @@ pub struct TrackStatus {
     /// `label=count, …`): what the disc forced paranoia to correct. Set while
     /// reading and kept once done; `None` when nothing was corrected.
     pub corrections: Option<String>,
+    /// The full correction histogram as `[[label, count], …]` — the graphical
+    /// strip's data (read included: the plain-read base). Same lifecycle as
+    /// `corrections`; the library aggregates the persisted rows instead.
+    pub correction_counts: Option<Vec<(&'static str, usize)>>,
     /// The most recent stage failure reason for this track (e.g. "encoder
     /// failed for track 1: exit status: 127"), so the UI can show *why* it
     /// failed, not just that it did. `None` while no stage has failed.
@@ -776,6 +780,7 @@ pub fn build_track_statuses(
                 enc: item.map(|i| i.enc).unwrap_or_default(),
                 progress: None,
                 corrections: None,
+                correction_counts: None,
                 selected: item.is_some(),
                 error: None,
                 path: None,
@@ -1320,6 +1325,7 @@ impl<'a> Pipeline<'a> {
                                     if !s.is_empty() {
                                         t.corrections = Some(s);
                                     }
+                                    t.correction_counts = Some(c.clone());
                                 }
                             }
                         }
@@ -1555,20 +1561,31 @@ impl<'a> Pipeline<'a> {
                                 .get(&item.number)
                                 .map(|x| x.2.clone());
                             if let Some(c) = counts.filter(|c| !c.is_empty()) {
+                                // durable record: the full histogram (read
+                                // included — the green base of the strip),
+                                // queryable by the library view
+                                if let Some(db) = db.as_ref() {
+                                    if let Ok(j) = serde_json::to_string(&c) {
+                                        let _ = db.set_corrections(&disc_id, item.number, &j);
+                                    }
+                                }
+                                // live/snapshot strips (rip view + library)
+                                let mut sh = shared.lock().unwrap();
+                                if let Some(t) = sh
+                                    .tracks
+                                    .iter_mut()
+                                    .find(|t| t.number == item.number)
+                                {
+                                    t.corrections = Some(fmt_corrections(&c));
+                                    t.correction_counts = Some(c.clone());
+                                }
+                                drop(sh);
                                 let s = fmt_corrections(&c);
                                 if !s.is_empty() {
                                     let _ = progress::append(
                                         &progress_path,
                                         &ev(What::DaE, &format!("corrections: {s}")),
                                     );
-                                    let mut sh = shared.lock().unwrap();
-                                    if let Some(t) = sh
-                                        .tracks
-                                        .iter_mut()
-                                        .find(|t| t.number == item.number)
-                                    {
-                                        t.corrections = Some(s);
-                                    }
                                 }
                             }
                             // provenance: record the artifact the DAE stage

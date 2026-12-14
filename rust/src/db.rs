@@ -189,6 +189,12 @@ impl Db {
                  dir          TEXT NOT NULL,
                  art_path     TEXT,
                  last_changed TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS track_corrections (
+                 disc_id      TEXT NOT NULL,
+                 track_number INTEGER NOT NULL,
+                 counts       TEXT NOT NULL,
+                 PRIMARY KEY (disc_id, track_number)
              );",
         )
         .map_err(|e| self.sqlite_err(e))?;
@@ -430,6 +436,40 @@ impl Db {
             .map_err(|e| self.sqlite_err(e))
     }
 
+    /// Upsert a track's paranoia correction histogram (JSON `[[label,
+    /// count], …]`) — the durable record behind the library correction
+    /// strips.
+    pub fn set_corrections(&self, disc_id: &str, track: u32, counts: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO track_corrections (disc_id, track_number, counts)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(disc_id, track_number) DO UPDATE SET counts = ?3",
+            (disc_id, track as i64, counts),
+        )
+        .map_err(|e| self.sqlite_err(e))?;
+        Ok(())
+    }
+
+    /// All correction rows as `(disc_id, track_number, counts_json)`.
+    pub fn all_corrections(&self) -> Result<Vec<(String, i64, String)>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT disc_id, track_number, counts FROM track_corrections")
+            .map_err(|e| self.sqlite_err(e))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| self.sqlite_err(e))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| self.sqlite_err(e))
+    }
+
     /// The release for one disc, if present.
     pub fn release_for(&self, disc_id: &str) -> Result<Option<ReleaseRow>, DbError> {
         let conn = self.conn.lock().unwrap();
@@ -653,6 +693,21 @@ mod tests {
         assert_eq!(rows[0].path, "/w/track_01.flac");
         assert!(!rows[0].deleted);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrections_round_trip() {
+        let (db, dir) = temp_db("corrections");
+        let _ = &dir;
+        db.set_corrections("p1.D", 1, "[[\"read\",9]]").unwrap();
+        db.set_corrections("p1.D", 1, "[[\"read\",9],[\"scratch\",2]]")
+            .unwrap(); // upsert
+        db.set_corrections("p1.D", 2, "[[\"read\",4]]").unwrap();
+        let mut rows = db.all_corrections().unwrap();
+        rows.sort();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, "p1.D");
+        assert!(rows[0].2.contains("scratch"));
     }
 
     #[test]

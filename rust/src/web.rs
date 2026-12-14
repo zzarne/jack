@@ -535,14 +535,34 @@ async fn get_library(
     let db = state.session.db().clone();
     // the DB read + filesystem scan are blocking; keep them off the async runtime
     let workdir_scan = workdir.clone();
-    let (releases, snap) = tokio::task::spawn_blocking(move || {
+    let (releases, snap, corr_rows) = tokio::task::spawn_blocking(move || {
         let releases = db.all_releases().map_err(|e| e.to_string())?;
         let snap = crate::library::ScanCache::xdg().ensure(&workdir_scan, force);
-        Ok::<(Vec<crate::db::ReleaseRow>, crate::library::ScanSnapshot), String>((releases, snap))
+        // correction strips: best-effort (a missing table on an old db just
+        // means no strips)
+        let corr_rows = db.all_corrections().unwrap_or_default();
+        Ok::<
+            (
+                Vec<crate::db::ReleaseRow>,
+                crate::library::ScanSnapshot,
+                Vec<(String, i64, String)>,
+            ),
+            String,
+        >((releases, snap, corr_rows))
     })
     .await
     .map_err(|e| internal_err(&e.to_string()))?
     .map_err(|e| internal_err(&e))?;
+    // aggregate per disc: [[label, count], …] rows summed per label
+    let mut corr_by_disc: HashMap<String, HashMap<String, usize>> = HashMap::new();
+    for (disc, _track, counts) in &corr_rows {
+        if let Ok(pairs) = serde_json::from_str::<Vec<(String, usize)>>(&counts.clone()) {
+            let e = corr_by_disc.entry(disc.clone()).or_default();
+            for (label, n) in pairs {
+                *e.entry(label).or_default() += n;
+            }
+        }
+    }
 
     let mut tracked: Vec<Value> = Vec::new();
     let mut history: Vec<Value> = Vec::new();
@@ -550,11 +570,15 @@ async fn get_library(
     for row in &releases {
         let r = &row.record;
         tracked_dirs.insert(r.dir.clone());
-        let live = crate::library::album_has_files(&snap, &r.dir);
+        // rows may store absolute dirs (the pipeline persists resolved
+        // paths); the scan is workdir-relative — relativize so the live
+        // check and cover resolution match either form
+        let row_dir = crate::library::rel_to_workdir(&r.dir, &workdir);
+        let live = crate::library::album_has_files(&snap, &row_dir);
         // cover = whether a cover image resolved; the page builds the art URL
         // from `dir` (/api/library/art?dir=…)
         let cover =
-            crate::library::pick_cover(&crate::library::album_images(&snap, &r.dir)).is_some();
+            crate::library::pick_cover(&crate::library::album_images(&snap, &row_dir)).is_some();
         let entry = json!({
             "disc_id": r.disc_id,
             "artist": r.artist,
@@ -564,6 +588,7 @@ async fn get_library(
             "dir": r.dir,
             "last_changed": row.last_changed,
             "cover": cover,
+            "corrections": corr_by_disc.get(&r.disc_id).cloned().unwrap_or_default(),
         });
         if live {
             tracked.push(entry);
@@ -629,6 +654,8 @@ async fn get_library_art(
         }
     };
     let workdir = state.session.workdir();
+    // the row dir may be absolute; the scan is workdir-relative
+    let dir = crate::library::rel_to_workdir(&dir, &workdir);
     // resolve the dir's cover image (scan only) off the async runtime; the
     // scan yields a workdir-relative path
     let img = tokio::task::spawn_blocking(move || -> Option<String> {
@@ -1217,8 +1244,10 @@ td, th { padding: .3rem .5rem; border-bottom: 1px solid #333; text-align: left; 
 .track-progress { display: inline-block; width: 90px; height: 4px; margin-left: .45rem; background: #21324a; border-radius: 2px; overflow: hidden; vertical-align: middle; }
 .track-progress-fill { display: block; height: 100%; background: #58a6ff; }
 .track-progress-pct { margin-left: .35rem; font-size: .75rem; color: #8b949e; }
-/* paranoia correction note beside the DAE badge (what the disc corrected) */
-.corr-note { margin-left: .45rem; font-size: .75rem; color: #6e7681; }
+/* paranoia correction strip beside the DAE badge + library album cell:
+   one segment per event class, width = share, tooltip = meaning */
+.corr-strip { display: inline-flex; width: 120px; height: 6px; margin-left: .45rem; border-radius: 3px; overflow: hidden; background: #21324a; vertical-align: middle; }
+.corr-seg { display: block; height: 100%; }
 /* failed-stage reason: inline next to the badge + in the track details */
 .stage-error { color: #ff7b72; font-size: .85em; margin-left: .4rem; }
 .details-error { color: #ff7b72; margin: .3rem 0; }
@@ -1785,6 +1814,40 @@ function applySettings(s) {
   updateParanoiaHint();
 }
 
+// correction strips: color per paranoia event class; segment tooltips carry
+// the meaning ("what each color means"). read = plain reads (the base),
+// verify = verify pass, the rest are the corrected reads.
+const CORR_COLORS = {
+  read: '#3fb950', verify: '#58a6ff', scratch: '#d29922', repair: '#f778ba',
+  jitter: '#bc8cff', correction: '#ff7b72', backoff: '#79c0ff', overlap: '#ffa657',
+  'cache error': '#8b949e', skip: '#6e7681', drift: '#6e7681',
+  dropped: '#6e7681', duped: '#6e7681',
+};
+const CORR_DESC = {
+  read: 'plain read', verify: 'verify pass', scratch: 'scratch detected',
+  repair: 'scratch repair', jitter: 'jitter fixup', correction: 'atom fixup',
+  backoff: 'retry backoff', overlap: 'overlap re-read', 'cache error': 'cache error',
+  skip: 'skip', drift: 'drift', dropped: 'dropped atom', duped: 'duped atom',
+};
+function corrStrip(counts) {
+  const strip = document.createElement('span');
+  strip.className = 'corr-strip';
+  const arr = Array.isArray(counts) ? counts : Object.entries(counts || {});
+  const tot = arr.reduce((s, x) => s + (Number(x[1]) || 0), 0);
+  if (!tot) return strip;
+  for (const x of arr) {
+    const n = Number(x[1]) || 0;
+    if (!n) continue;
+    const seg = document.createElement('span');
+    seg.className = 'corr-seg';
+    seg.style.background = CORR_COLORS[x[0]] || '#6e7681';
+    seg.style.width = (n / tot) * 100 + '%';
+    seg.title = x[0] + ': ' + n + ' — ' + (CORR_DESC[x[0]] || '');
+    strip.appendChild(seg);
+  }
+  return strip;
+}
+
 // the paranoia select's degraded-quality hint (shown when disable is on)
 function updateParanoiaHint() {
   const sel = document.getElementById('f-paranoia');
@@ -2165,15 +2228,9 @@ function renderProgress(s) {
       daeCell.appendChild(label);
     }
     if (t.dae === 'failed' && t.error) daeCell.appendChild(stageError(t.error));
-    // paranoia corrections this read needed (what the disc forced paranoia
-    // to correct); sticky after the track finishes
-    if (t.corrections) {
-      const corr = document.createElement('span');
-      corr.className = 'corr-note';
-      corr.textContent = t.corrections;
-      corr.title = t.corrections;
-      daeCell.appendChild(corr);
-    }
+    // paranoia correction strip (what the disc forced paranoia to correct);
+    // sticky after the track finishes, segment tooltips explain the colors
+    if (t.correction_counts) daeCell.appendChild(corrStrip(t.correction_counts));
     if (artifactExists(t.number, 'dae')) daeCell.appendChild(deleteButton(s.disc_id, t.number, 'dae'));
     // ENC (badge + inline failure reason + delete the encoded file, when it exists)
     const encCell = tr.insertCell();
@@ -2624,6 +2681,10 @@ function renderTracked() {
     for (const key of ['artist', 'album', 'year', 'genre']) {
       const td = document.createElement('td');
       td.textContent = a[key] || (key === 'year' || key === 'genre' ? '' : '\u2014');
+      // correction strip (aggregated per disc); segment tooltips explain
+      // what each color means
+      if (key === 'album' && a.corrections && Object.keys(a.corrections).length)
+        td.appendChild(corrStrip(a.corrections));
       tr.appendChild(td);
     }
     body.appendChild(tr);
@@ -2984,8 +3045,9 @@ mod tests {
         assert!(PAGE.contains("paranoia-chip"));
         // live DAE progress bar (sector fraction + % beside the badge)
         assert!(PAGE.contains("track-progress-fill"));
-        // paranoia correction note beside the DAE badge
-        assert!(PAGE.contains("corr-note"));
+        // paranoia correction strip (segment tooltips explain colors)
+        assert!(PAGE.contains("corr-strip"));
+        assert!(PAGE.contains("CORR_COLORS"));
         assert!(PAGE.contains("typeof t.progress === 'number'"));
         assert!(PAGE.contains("function selectTrack"));
         assert!(PAGE.contains("/api/select"));
@@ -4047,6 +4109,7 @@ mod tests {
                 enc: EncStatus::Pending,
                 progress: None,
                 corrections: None,
+                correction_counts: None,
                 selected: true,
                 error: Some("encoder failed for track 1: exit status: 127".into()),
                 path: None,
@@ -4063,6 +4126,7 @@ mod tests {
         assert!(json.contains("\"progress\":null"));
         // corrections summary is serialized (null when nothing corrected)
         assert!(json.contains("\"corrections\":null"));
+        assert!(json.contains("\"correction_counts\":null"));
         // the no-paranoia flag rides the snapshot for the UI hint
         assert!(json.contains("\"no_paranoia\":false"));
         // the per-track failure reason serialises (drives the UI error rows)

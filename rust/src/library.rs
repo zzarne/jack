@@ -242,13 +242,33 @@ pub fn album_images(snap: &ScanSnapshot, dir: &str) -> Vec<String> {
     v
 }
 
-/// Whether an album dir has at least one file (live vs. gone).
+/// Whether an album dir has at least one file (live vs. gone). Scan files
+/// are workdir-relative with the album-dir prefix, so a release row's dir
+/// (even nested, e.g. `Front 242/Rhythm of Time`) matches directly — pass it
+/// through [`rel_to_workdir`] first if the row stored an absolute path.
 pub fn album_has_files(snap: &ScanSnapshot, dir: &str) -> bool {
     let prefix = dir_prefix(dir);
     snap.albums
         .values()
         .flat_map(|a| a.files.iter())
         .any(|f| f.starts_with(&prefix))
+}
+
+/// Relativize a release-row dir against the workdir: rows may store
+/// absolute paths (the pipeline persists resolved paths) while the scan
+/// snapshot is workdir-relative. Already-relative dirs pass through; an
+/// absolute dir outside the workdir passes through unchanged.
+pub fn rel_to_workdir(dir: &str, workdir: &Path) -> String {
+    let p = Path::new(dir);
+    if !p.is_absolute() {
+        return dir.to_string();
+    }
+    let wd = workdir
+        .canonicalize()
+        .unwrap_or_else(|_| workdir.to_path_buf());
+    p.strip_prefix(&wd)
+        .map(|r| r.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| dir.to_string())
 }
 
 /// The path prefix an album dir's files start with (`dir`/empty → the root).
@@ -564,6 +584,35 @@ fn now_rfc3339() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn album_has_files_nested_row_dir() {
+        // a release row's dir nested inside a scanned album: scan files are
+        // workdir-relative with the album prefix, so the direct prefix
+        // matches the nested row dir too
+        let mut snap = ScanSnapshot::default();
+        snap.scanned_at = "t".into();
+        snap.albums.insert(
+            "Front 242".to_string(),
+            AlbumScan {
+                files: vec!["Front 242/Rhythm of Time/track_02.wav".to_string()],
+                images: vec![],
+            },
+        );
+        assert!(album_has_files(&snap, "Front 242/Rhythm of Time"));
+        assert!(album_has_files(&snap, "Front 242"));
+        assert!(!album_has_files(&snap, "Other Album"));
+    }
+
+    #[test]
+    fn rel_to_workdir_strips_absolute_prefix() {
+        let wd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let abs = format!("{}/Front 242/Rhythm of Time", wd.display());
+        assert_eq!(rel_to_workdir(&abs, &wd), "Front 242/Rhythm of Time");
+        // already-relative dirs pass through; outside the workdir too
+        assert_eq!(rel_to_workdir("Front 242", &wd), "Front 242");
+        assert_eq!(rel_to_workdir("/other/place", &wd), "/other/place");
+    }
+
     use super::*;
 
     fn snap(entries: &[(&str, &[&str])]) -> ScanSnapshot {
