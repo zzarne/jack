@@ -356,7 +356,7 @@ impl SessionManager {
         });
         // the fill stage (metadata + art) runs in the background; its handle
         // is stored so close() can cancel it
-        let fill = tokio::spawn(Self::fill(tab.clone()));
+        let fill = tokio::spawn(Self::fill(tab.clone(), self.db().clone()));
         *tab.handle.lock().unwrap() = Some(fill);
         Ok(tab)
     }
@@ -1012,7 +1012,7 @@ impl SessionManager {
     /// The fill stage: query metadata (cache-first) and fetch cover art (per
     /// the tab's options), seeding the tab's release + art. Best-effort — a
     /// failed query leaves the tab ready to start with working names.
-    async fn fill(tab: Arc<RipTab>) {
+    async fn fill(tab: Arc<RipTab>, db: Arc<Db>) {
         let (server, fetch_albumart, discogs_token, force_fresh) = {
             let opts = tab.opts.lock().unwrap();
             (
@@ -1045,7 +1045,7 @@ impl SessionManager {
         // emit an initial snapshot so the UI can render this tab (tracks, disc
         // id, release) before its rip starts — otherwise /api/status stays null
         // until the pipeline runs and the page keeps showing the previous tab
-        Self::emit_initial_snapshot(&tab);
+        Self::emit_initial_snapshot(&tab, db.as_ref());
         // fill done: ready to start (even if the query found nothing)
         *tab.state.lock().unwrap() = RipState::Ready;
     }
@@ -1054,7 +1054,7 @@ impl SessionManager {
     /// the web UI can render tracks, disc id and release right away. The
     /// workdir here is a placeholder (the root) — the rip finalizes the album
     /// dir and emits an updated snapshot.
-    fn emit_initial_snapshot(tab: &RipTab) {
+    fn emit_initial_snapshot(tab: &RipTab, db: &Db) {
         let (track_spec, opts) = {
             let opts = tab.opts.lock().unwrap();
             (opts.tracks.clone(), opts.clone())
@@ -1083,7 +1083,7 @@ impl SessionManager {
                 &disc_id,
             );
         }
-        let tracks = build_track_statuses(&tab.toc, &items, release.as_ref(), &disc_id);
+        let tracks = build_track_statuses(&tab.toc, &items, release.as_ref(), &disc_id, Some(db));
         let snap = StatusSnapshot {
             workdir,
             disc_id,
@@ -1591,8 +1591,9 @@ mod tests {
         // of the previously-selected tab) before the rip starts
         let tab = RipTab::new(sample_toc(), opts);
         let disc_id = tab.disc_id.clone();
+        let db = Arc::new(Db::open(&wd.join("jack.db")).unwrap());
         let mut rx = tab.status_tx.subscribe();
-        SessionManager::emit_initial_snapshot(&tab);
+        SessionManager::emit_initial_snapshot(&tab, db.as_ref());
         let snap = rx
             .recv()
             .await

@@ -552,14 +552,14 @@ pub const CORR_BUCKET_SECTORS: u64 = 75;
 /// bucket then label. The positional counterpart of the label histogram:
 /// x = track-relative sector (`bucket * 75`), so the UI can show *where*
 /// along the track paranoia corrected, not just how much.
-pub type CorrBuckets = Vec<(u64, Vec<(&'static str, usize)>)>;
+pub type CorrBuckets = Vec<(u64, Vec<(String, usize)>)>;
 
 /// Raw callback events `(track-relative bucket, label)` → [`CorrBuckets`].
 fn bucketize(events: &[(u64, &'static str)]) -> CorrBuckets {
-    let mut m: std::collections::BTreeMap<u64, std::collections::BTreeMap<&'static str, usize>> =
+    let mut m: std::collections::BTreeMap<u64, std::collections::BTreeMap<String, usize>> =
         std::collections::BTreeMap::new();
     for &(b, l) in events {
-        *m.entry(b).or_default().entry(l).or_default() += 1;
+        *m.entry(b).or_default().entry(l.to_string()).or_default() += 1;
     }
     m.into_iter()
         .map(|(b, labels)| (b, labels.into_iter().collect()))
@@ -567,11 +567,11 @@ fn bucketize(events: &[(u64, &'static str)]) -> CorrBuckets {
 }
 
 /// Flat label histogram over all buckets (the share strip + summaries).
-fn flat_counts(buckets: &CorrBuckets) -> Vec<(&'static str, usize)> {
-    let mut m: std::collections::BTreeMap<&'static str, usize> = std::collections::BTreeMap::new();
+fn flat_counts(buckets: &CorrBuckets) -> Vec<(String, usize)> {
+    let mut m: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     for (_, labels) in buckets {
-        for &(l, c) in labels {
-            *m.entry(l).or_default() += c;
+        for (l, c) in labels {
+            *m.entry(l.clone()).or_default() += c;
         }
     }
     m.into_iter().collect()
@@ -581,11 +581,11 @@ fn flat_counts(buckets: &CorrBuckets) -> Vec<(&'static str, usize)> {
 /// events *are* the corrected reads) as `label=count, …`, sorted by label.
 /// Empty input → empty string (nothing corrected).
 fn fmt_corrections(buckets: &CorrBuckets) -> String {
-    let mut v: Vec<(&str, usize)> = flat_counts(buckets)
+    let mut v: Vec<(String, usize)> = flat_counts(buckets)
         .into_iter()
-        .filter(|(l, _)| !matches!(*l, "read" | "verify"))
+        .filter(|(l, _)| !matches!(l.as_str(), "read" | "verify"))
         .collect();
-    v.sort_unstable_by_key(|(l, _)| *l);
+    v.sort_unstable_by_key(|(l, _)| l.clone());
     v.iter()
         .map(|(l, c)| format!("{l}={c}"))
         .collect::<Vec<_>>()
@@ -597,7 +597,7 @@ fn fmt_corrections(buckets: &CorrBuckets) -> String {
 fn worst_region(buckets: &CorrBuckets, worst: &str, total: u64) -> Option<(u64, u64)> {
     let bs: Vec<u64> = buckets
         .iter()
-        .filter(|(_, labels)| labels.iter().any(|(l, _)| *l == worst))
+        .filter(|(_, labels)| labels.iter().any(|(l, _)| l.as_str() == worst))
         .map(|&(b, _)| b)
         .collect();
     let first = *bs.iter().min()?;
@@ -768,6 +768,11 @@ pub struct TrackStatus {
     /// Track length from the TOC, formatted `MM:SS.FF` (CDDA frames as the
     /// fractional part) for display after the name.
     pub length: String,
+    /// TOC block offset of the track's audio start — the absolute axis
+    /// origin for the correction timeline's absolute-time axis.
+    pub start: u64,
+    /// Track length in TOC blocks — the timeline's x range.
+    pub sectors: u64,
     pub dae: DaeStatus,
     pub enc: EncStatus,
     /// Live DAE progress (0.0..=1.0, the sector fraction reported by the
@@ -780,7 +785,7 @@ pub struct TrackStatus {
     /// The full correction histogram as `[[label, count], …]` — the graphical
     /// strip's data (read included: the plain-read base). Same lifecycle as
     /// `corrections`; the library aggregates the persisted rows instead.
-    pub correction_counts: Option<Vec<(&'static str, usize)>>,
+    pub correction_counts: Option<Vec<(String, usize)>>,
     /// Binned correction timeline (`[[bucket, [[label, count], …]], …]`):
     /// where along the track each class happened (bucket × 75 sectors, the
     /// read's own callback positions). Same lifecycle as `correction_counts`;
@@ -789,7 +794,7 @@ pub struct TrackStatus {
     /// Worst correction class for this track's read (severity order,
     /// [`crate::cdda::SEVERITY`]) — colors the track's circle. `None` when
     /// nothing was recorded.
-    pub worst: Option<&'static str>,
+    pub worst: Option<String>,
     /// The most recent stage failure reason for this track (e.g. "encoder
     /// failed for track 1: exit status: 127"), so the UI can show *why* it
     /// failed, not just that it did. `None` while no stage has failed.
@@ -829,6 +834,7 @@ pub fn build_track_statuses(
     items: &[TodoItem],
     release: Option<&Release>,
     disc_id: &str,
+    db: Option<&crate::db::Db>,
 ) -> Vec<TrackStatus> {
     toc.entries
         .iter()
@@ -837,6 +843,23 @@ pub fn build_track_statuses(
             let number = e.number;
             let item = items.iter().find(|i| i.number == number);
             let title = track_meta(release, number, disc_id).title;
+            // seed persisted correction data (durable rows) so the circles
+            // and strips survive a reload instead of going gray
+            let (counts, timeline, worst) = db
+                .and_then(|db| db.correction_for(disc_id, number))
+                .map(|row| {
+                    let counts: Vec<(String, usize)> =
+                        serde_json::from_str(&row.counts).unwrap_or_default();
+                    let timeline: CorrBuckets = row
+                        .timeline
+                        .as_deref()
+                        .and_then(|t| serde_json::from_str(t).ok())
+                        .unwrap_or_default();
+                    let worst = crate::cdda::worst_label(counts.iter().map(|(l, _)| l.as_str()))
+                        .map(|w| w.to_string());
+                    (counts, timeline, worst)
+                })
+                .unwrap_or_default();
             TrackStatus {
                 number,
                 name: if title.is_empty() {
@@ -845,13 +868,15 @@ pub fn build_track_statuses(
                     title
                 },
                 length: CDTime::from_blocks(e.length).to_display_string(),
+                start: e.start,
+                sectors: e.length,
                 dae: item.map(|i| i.dae).unwrap_or_default(),
                 enc: item.map(|i| i.enc).unwrap_or_default(),
                 progress: None,
                 corrections: None,
-                correction_counts: None,
-                correction_timeline: None,
-                worst: None,
+                correction_counts: Some(counts).filter(|c| !c.is_empty()),
+                correction_timeline: Some(timeline).filter(|t| !t.is_empty()),
+                worst,
                 selected: item.is_some(),
                 error: None,
                 path: None,
@@ -1356,7 +1381,13 @@ impl<'a> Pipeline<'a> {
             workdir: self.workdir.to_path_buf(),
             disc_id: disc_id.clone(),
             release: release.clone(),
-            tracks: build_track_statuses(&self.toc, &items, release.as_ref(), &disc_id),
+            tracks: build_track_statuses(
+                &self.toc,
+                &items,
+                release.as_ref(),
+                &disc_id,
+                db.as_deref(),
+            ),
             no_paranoia: self.opts.paranoia == crate::config::ParanoiaMode::Disable,
             last_error: None,
         }));
@@ -1407,8 +1438,11 @@ impl<'a> Pipeline<'a> {
                                 if !buckets.is_empty() {
                                     t.correction_timeline = Some(buckets.clone());
                                     t.worst = crate::cdda::worst_label(
-                                        buckets.iter().flat_map(|(_, l)| l.iter().map(|(x, _)| *x)),
-                                    );
+                                        buckets
+                                            .iter()
+                                            .flat_map(|(_, l)| l.iter().map(|(x, _)| x.as_str())),
+                                    )
+                                    .map(|w| w.to_string());
                                 }
                             }
                         }
@@ -1657,8 +1691,10 @@ impl<'a> Pipeline<'a> {
                                             db.set_corrections(&disc_id, item.number, &cj, &tj);
                                     }
                                 }
-                                let worst =
-                                    crate::cdda::worst_label(flat.iter().map(|(l, _)| *l));
+                                let worst = crate::cdda::worst_label(
+                                    flat.iter().map(|(l, _)| l.as_str()),
+                                )
+                                .map(|w| w.to_string());
                                 // live/snapshot strips (rip view + library)
                                 let mut sh = shared.lock().unwrap();
                                 if let Some(t) = sh
@@ -1669,15 +1705,16 @@ impl<'a> Pipeline<'a> {
                                     t.corrections = Some(fmt_corrections(&buckets));
                                     t.correction_counts = Some(flat.clone());
                                     t.correction_timeline = Some(buckets.clone());
-                                    t.worst = worst;
+                                    t.worst = worst.clone();
                                 }
                                 drop(sh);
                                 let s = fmt_corrections(&buckets);
                                 if !s.is_empty() {
                                     let mut line = format!("corrections: {s}");
-                                    let region = worst
-                                        .and_then(|w| worst_region(&buckets, w, entry.region_length()));
-                                    if let (Some(w), Some((a, b))) = (worst, region) {
+                                    let region = worst.as_deref().and_then(|w| {
+                                        worst_region(&buckets, w, entry.region_length())
+                                    });
+                                    if let (Some(w), Some((a, b))) = (worst.as_deref(), region) {
                                         line += &format!(
                                             " | worst {w} @ sector {a}–{b} ({}–{})",
                                             mmss(a),
@@ -2859,11 +2896,14 @@ mod tests {
         // read/verify are the plain passes; the fixup events are the
         // corrected reads
         let b: CorrBuckets = vec![
-            (1, vec![("read", 9), ("verify", 3)]),
-            (2, vec![("scratch", 1), ("repair", 2)]),
+            (1, vec![("read".to_string(), 9), ("verify".to_string(), 3)]),
+            (
+                2,
+                vec![("scratch".to_string(), 1), ("repair".to_string(), 2)],
+            ),
         ];
         assert_eq!(fmt_corrections(&b), "repair=2, scratch=1");
-        let clean: CorrBuckets = vec![(0, vec![("read", 5)])];
+        let clean: CorrBuckets = vec![(0, vec![("read".to_string(), 5)])];
         assert_eq!(fmt_corrections(&clean), "");
     }
 
@@ -2876,14 +2916,18 @@ mod tests {
             (100u64, "scratch"),
         ];
         let b = bucketize(&events);
-        assert_eq!(b[0], (4, vec![("overlap", 2)]));
+        assert_eq!(b[0], (4, vec![("overlap".to_string(), 2)]));
         assert_eq!(
             flat_counts(&b),
-            vec![("overlap", 2), ("read", 1), ("scratch", 1)]
+            vec![
+                ("overlap".to_string(), 2),
+                ("read".to_string(), 1),
+                ("scratch".to_string(), 1)
+            ]
         );
         // scratch (rank 4) outranks overlap (rank 5) in SEVERITY
         assert_eq!(
-            crate::cdda::worst_label(flat_counts(&b).iter().map(|(l, _)| *l)),
+            crate::cdda::worst_label(flat_counts(&b).iter().map(|(l, _)| l.as_str())),
             Some("scratch")
         );
         assert_eq!(worst_region(&b, "overlap", 10_000), Some((300, 375)));

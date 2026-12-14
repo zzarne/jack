@@ -1316,6 +1316,25 @@ td, th { padding: .3rem .5rem; border-bottom: 1px solid #333; text-align: left; 
    one segment per event class, width = share, tooltip = meaning */
 .corr-strip { display: inline-flex; width: 120px; height: 6px; margin-left: .45rem; border-radius: 3px; overflow: hidden; background: #21324a; vertical-align: middle; }
 .corr-seg { display: block; height: 100%; }
+/* worst-color circle (track + album): severity color of the worst class */
+.corr-circle { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-left: .45rem; vertical-align: middle; cursor: pointer; }
+.corr-circle-gray { cursor: default; }
+/* positional timeline: uniform-width 1 s buckets, dominant-class color */
+.corr-timeline-wrap { display: inline-block; vertical-align: middle; margin-left: .45rem; }
+.corr-timeline { display: flex; height: 8px; border-radius: 2px; overflow: hidden; background: #161b22; }
+.corr-bucket { flex: 0 0 2px; width: 2px; height: 100%; }
+.corr-axes { margin-top: 2px; }
+.corr-axis { display: flex; align-items: baseline; gap: 4px; }
+.corr-axis-label { width: 42px; font-size: .65rem; color: #6e7681; }
+.corr-axis-ticks { display: flex; flex: 1; justify-content: space-between; font-size: .65rem; color: #6e7681; }
+/* full-data modal */
+.corr-modal { position: fixed; inset: 0; background: rgba(1, 4, 9, .6); display: flex; align-items: center; justify-content: center; z-index: 60; }
+.corr-modal-box { background: #0d1117; border: 1px solid #30363d; border-radius: 8px; padding: 1rem 1.2rem; max-width: 960px; max-height: 80vh; overflow: auto; }
+.corr-modal-head { display: flex; gap: .9rem; align-items: baseline; margin-bottom: .7rem; font-weight: 600; }
+.corr-modal-worst, .corr-modal-lc { font-size: .75rem; font-weight: 400; color: #8b949e; }
+.corr-modal-sec { margin-bottom: .9rem; }
+.corr-modal-sec-head { display: flex; gap: .6rem; align-items: baseline; font-size: .8rem; font-weight: 600; margin-bottom: .3rem; }
+.corr-modal-counts { font-size: .7rem; color: #8b949e; margin: .25rem 0; }
 /* failed-stage reason: inline next to the badge + in the track details */
 .stage-error { color: #ff7b72; font-size: .85em; margin-left: .4rem; }
 .details-error { color: #ff7b72; margin: .3rem 0; }
@@ -1541,6 +1560,7 @@ tr.track-details > td { background: #1a1a1a; border-bottom: 1px solid #333;
 </div>
 
 <div id="toast" class="toast" style="display:none" role="status"></div>
+<div id="corr-modal" class="corr-modal" style="display:none" role="dialog" aria-modal="true"><div class="corr-modal-box"></div></div>
 
 <div id="reload-banner" class="banner" style="display:none" role="alert">
   <span id="reload-msg"></span>
@@ -1915,6 +1935,164 @@ function corrStrip(counts) {
   }
   return strip;
 }
+
+// --- correction circles, positional timelines, full-data modal ------------
+const CORR_BUCKET = 75; // sectors per timeline bucket (1 s of CDDA audio)
+
+function mmss(sec) {
+  sec = Math.max(0, Math.round(sec));
+  return String(Math.floor(sec / 60)).padStart(2, '0') + ':' + String(sec % 60).padStart(2, '0');
+}
+
+function flatCounts(obj) {
+  return Array.isArray(obj) ? obj.map(x => [x[0], x[1]]) : Object.entries(obj || {});
+}
+
+function countsFromBuckets(buckets) {
+  const m = {};
+  for (const b of buckets || []) for (const l of b[1]) m[l[0]] = (m[l[0]] || 0) + l[1];
+  return Object.entries(m);
+}
+
+// worst-color circle: the severity color of the worst class; gray when no
+// data exists (never ripped). Hover = worst + counts, click = full-data modal.
+function corrCircle(info) {
+  const c = document.createElement('span');
+  c.className = 'corr-circle';
+  const has = info.worst || (info.counts || []).length;
+  c.style.background = has ? (CORR_COLORS[info.worst] || '#6e7681') : '#30363d';
+  if (has) {
+    c.title = 'worst: ' + info.worst + ' — ' + (CORR_DESC[info.worst] || '') +
+      ((info.counts || []).length
+        ? '\n' + info.counts.map(x => x[0] + ': ' + x[1]).join(', ')
+        : '');
+    c.addEventListener('click', ev => { ev.stopPropagation(); openCorrModal(info); });
+  } else {
+    c.classList.add('corr-circle-gray');
+    c.title = 'no correction data — never ripped';
+  }
+  return c;
+}
+
+// positional timeline: one uniform-width bucket per second, color = dominant
+// class, x = track-relative sector. `axes` adds sector/relative/absolute ticks.
+function corrTimeline(buckets, start, sectors, axes) {
+  const wrap = document.createElement('div');
+  wrap.className = 'corr-timeline-wrap';
+  const strip = document.createElement('div');
+  strip.className = 'corr-timeline';
+  const by = new Map((buckets || []).map(b => [b[0], b[1]]));
+  const n = Math.max(1, Math.ceil((sectors || 0) / CORR_BUCKET));
+  for (let i = 0; i < n; i++) {
+    const labels = by.get(i);
+    const seg = document.createElement('span');
+    seg.className = 'corr-bucket';
+    if (labels && labels.length) {
+      const dom = labels.slice().sort((a, b) => b[1] - a[1])[0];
+      seg.style.background = CORR_COLORS[dom[0]] || '#6e7681';
+      seg.title = 'sectors ' + (i * CORR_BUCKET) + '–' + ((i + 1) * CORR_BUCKET) +
+        ' (' + mmss(i) + '–' + mmss(i + 1) + '): ' +
+        labels.map(l => l[0] + ' ' + l[1]).join(', ');
+    } else {
+      seg.style.background = '#161b22';
+    }
+    strip.appendChild(seg);
+  }
+  wrap.appendChild(strip);
+  if (axes) wrap.appendChild(corrAxes(start || 0, sectors || 0));
+  return wrap;
+}
+
+// stacked axes: sector, relative time (mm:ss within the track), absolute time
+// (mm:ss from the disc start — the track's TOC offset)
+function corrAxes(start, sectors) {
+  const ax = document.createElement('div');
+  ax.className = 'corr-axes';
+  const mk = (label, fn) => {
+    const row = document.createElement('div');
+    row.className = 'corr-axis';
+    const l = document.createElement('span');
+    l.className = 'corr-axis-label';
+    l.textContent = label;
+    row.appendChild(l);
+    const ticks = document.createElement('div');
+    ticks.className = 'corr-axis-ticks';
+    for (let f = 0; f <= 4; f++) {
+      const t = document.createElement('span');
+      t.textContent = fn(start + (sectors * f) / 4);
+      ticks.appendChild(t);
+    }
+    row.appendChild(ticks);
+    ax.appendChild(row);
+  };
+  mk('sector', s => Math.round(s));
+  mk('rel', s => mmss(s / CORR_BUCKET));
+  mk('abs', s => mmss((s + start) / CORR_BUCKET));
+  return ax;
+}
+
+// full-data modal (circle click): per-class counts + histogram + positional
+// timeline with axes. `info.tracks` stacks one timeline per track (album
+// level); a track without data renders gray.
+let corrModalEsc = null;
+function openCorrModal(info) {
+  const ov = document.getElementById('corr-modal');
+  const box = ov.querySelector('.corr-modal-box');
+  box.innerHTML = '';
+  const h = document.createElement('div');
+  h.className = 'corr-modal-head';
+  h.textContent = info.title || 'corrections';
+  const w = document.createElement('span');
+  w.className = 'corr-modal-worst';
+  w.textContent = info.worst ? 'worst: ' + info.worst : 'clean';
+  w.style.color = info.worst ? (CORR_COLORS[info.worst] || '#8b949e') : '#3fb950';
+  h.appendChild(w);
+  if (info.last_changed) {
+    const lc = document.createElement('span');
+    lc.className = 'corr-modal-lc';
+    lc.textContent = (info.stale ? 'stale: ' : 'ripped: ') + info.last_changed;
+    h.appendChild(lc);
+  }
+  box.appendChild(h);
+  for (const s of info.tracks || [info]) {
+    const sec = document.createElement('div');
+    sec.className = 'corr-modal-sec';
+    if (info.tracks) {
+      const sh = document.createElement('div');
+      sh.className = 'corr-modal-sec-head';
+      sh.textContent = s.title || '';
+      const sw = document.createElement('span');
+      sw.className = 'corr-modal-worst';
+      sw.textContent = s.worst ? 'worst: ' + s.worst : 'clean';
+      sw.style.color = s.worst ? (CORR_COLORS[s.worst] || '#8b949e') : '#3fb950';
+      sh.appendChild(sw);
+      if (s.last_changed) {
+        const sl = document.createElement('span');
+        sl.className = 'corr-modal-lc';
+        sl.textContent = (s.stale ? 'stale: ' : 'ripped: ') + s.last_changed;
+        sh.appendChild(sl);
+      }
+      sec.appendChild(sh);
+    }
+    const counts = s.counts || [];
+    if (counts.length) {
+      sec.appendChild(corrStrip(counts));
+      const list = document.createElement('div');
+      list.className = 'corr-modal-counts';
+      list.textContent = counts.map(x => x[0] + ': ' + x[1]).join(' · ');
+      sec.appendChild(list);
+    }
+    sec.appendChild(corrTimeline(s.buckets, s.start, s.sectors, true));
+    box.appendChild(sec);
+  }
+  ov.style.display = 'flex';
+}
+document.getElementById('corr-modal').addEventListener('click', ev => {
+  if (ev.target.id === 'corr-modal') ev.target.style.display = 'none';
+});
+document.addEventListener('keydown', ev => {
+  if (ev.key === 'Escape') document.getElementById('corr-modal').style.display = 'none';
+});
 
 // the paranoia select's degraded-quality hint (shown when disable is on)
 function updateParanoiaHint() {
@@ -2299,6 +2477,19 @@ function renderProgress(s) {
     // paranoia correction strip (what the disc forced paranoia to correct);
     // sticky after the track finishes, segment tooltips explain the colors
     if (t.correction_counts) daeCell.appendChild(corrStrip(t.correction_counts));
+    // positional timeline (live while reading, sticky after): which part of
+    // the track paranoia corrected; plus the worst-color circle (click = modal)
+    if (t.correction_timeline) {
+      daeCell.appendChild(corrTimeline(t.correction_timeline, t.start, t.sectors, false));
+    }
+    daeCell.appendChild(corrCircle({
+      worst: t.worst,
+      counts: t.correction_counts,
+      title: 'track ' + t.number + ' (' + t.name + ')',
+      buckets: t.correction_timeline,
+      start: t.start,
+      sectors: t.sectors,
+    }));
     if (artifactExists(t.number, 'dae')) daeCell.appendChild(deleteButton(s.disc_id, t.number, 'dae'));
     // ENC (badge + inline failure reason + delete the encoded file, when it exists)
     const encCell = tr.insertCell();
@@ -2753,6 +2944,25 @@ function renderTracked() {
       // what each color means
       if (key === 'album' && a.corrections && Object.keys(a.corrections).length)
         td.appendChild(corrStrip(a.corrections));
+      // album-level worst circle (worst across tracks); click stacks one
+      // timeline per track in the modal; never-ripped tracks render gray
+      if (key === 'album') {
+        td.appendChild(corrCircle({
+          worst: a.worst,
+          counts: flatCounts(a.corrections),
+          title: (a.artist || '') + ' — ' + (a.album || ''),
+          tracks: (a.tracks || []).map(t => ({
+            title: 'track ' + t.number,
+            buckets: t.timeline,
+            start: t.start,
+            sectors: t.length,
+            counts: countsFromBuckets(t.timeline),
+            worst: t.worst,
+            last_changed: t.last_changed,
+            stale: !!t.last_changed && !!a.last_changed && a.last_changed > t.last_changed,
+          })),
+        }));
+      }
       tr.appendChild(td);
     }
     body.appendChild(tr);
@@ -3116,6 +3326,11 @@ mod tests {
         // paranoia correction strip (segment tooltips explain colors)
         assert!(PAGE.contains("corr-strip"));
         assert!(PAGE.contains("CORR_COLORS"));
+        // worst circles + positional timelines + full-data modal
+        assert!(PAGE.contains("corrCircle"));
+        assert!(PAGE.contains("corrTimeline"));
+        assert!(PAGE.contains("CORR_BUCKET"));
+        assert!(PAGE.contains("corr-modal"));
         assert!(PAGE.contains("typeof t.progress === 'number'"));
         assert!(PAGE.contains("function selectTrack"));
         assert!(PAGE.contains("/api/select"));
@@ -4173,6 +4388,8 @@ mod tests {
                 number: 1,
                 name: "track_01".into(),
                 length: "04:19.06".into(),
+                start: 0,
+                sectors: 0,
                 dae: DaeStatus::Reading,
                 enc: EncStatus::Pending,
                 progress: None,
@@ -4200,6 +4417,9 @@ mod tests {
         // positional timeline + worst class serialize (null when no read)
         assert!(json.contains("\"correction_timeline\":null"));
         assert!(json.contains("\"worst\":null"));
+        // axis origins serialize (TOC start + sector count)
+        assert!(json.contains("\"start\":0"));
+        assert!(json.contains("\"sectors\":0"));
         // the no-paranoia flag rides the snapshot for the UI hint
         assert!(json.contains("\"no_paranoia\":false"));
         // the per-track failure reason serialises (drives the UI error rows)

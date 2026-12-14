@@ -494,6 +494,28 @@ impl Db {
         Ok(())
     }
 
+    /// One track's correction row (durable histogram + positional timeline),
+    /// if present — seeds fresh snapshots so circles/strips survive a reload.
+    pub fn correction_for(&self, disc_id: &str, track: u32) -> Option<CorrRow> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT disc_id, track_number, counts, timeline, last_changed
+                 FROM track_corrections WHERE disc_id = ?1 AND track_number = ?2",
+            )
+            .ok()?;
+        stmt.query_row(params![disc_id, track as i64], |r| {
+            Ok(CorrRow {
+                disc_id: r.get(0)?,
+                track: r.get(1)?,
+                counts: r.get(2)?,
+                timeline: r.get(3)?,
+                last_changed: r.get(4)?,
+            })
+        })
+        .ok()
+    }
+
     /// All correction rows (durable histogram + positional timeline).
     pub fn all_corrections(&self) -> Result<Vec<CorrRow>, DbError> {
         let conn = self.conn.lock().unwrap();
